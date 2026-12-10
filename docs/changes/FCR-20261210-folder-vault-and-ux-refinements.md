@@ -1,8 +1,10 @@
 # [FCR-20261210-folder-vault-and-ux-refinements] 卡片顺序编号与批注小框、PDF 连续虚拟滚动、防误触交互与文件夹工作区重构
 
 - **日期**：2026-12-10
-- **状态**：Draft
-- **关联模块**：`gloss-core` / `gloss-storage` / `gloss-doc` / `gloss-ui` / `gloss-app`（`gloss-graph` 严格只读不改）
+- **状态**：Completed
+- **关联模块**：`gloss-core` / `gloss-storage` / `gloss-doc` / `gloss-ui` / `gloss-app`（`gloss-graph` 严格只读，0 改动）
+- **主线提交**：`e49b000`
+- **Windows Release**：[GlossGraph Latest Windows Build (e49b000)](https://github.com/shouchengcheng/glossgraph/releases/tag/latest)（CI Run `#48529935993`）
 
 ---
 
@@ -116,12 +118,33 @@
 
 ---
 
-## 6. 验证记录（Verification）
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] `cargo test --workspace`
-- [ ] Phase 3 双重门禁审计
-- [ ] Windows Release 自动构建与发布验证
+## 6. 实际修改文件与验证记录（Verification）
+
+### 6.1 实际修改文件清单（`e49b000`）
+- **`crates/gloss-core`**：`src/model.rs`、`src/command.rs`、`src/state.rs`
+- **`crates/gloss-storage`**：`src/migrations.rs`、`src/repository.rs`、`tests/storage_integration.rs`
+- **`crates/gloss-doc`**：`src/fingerprint.rs`、`src/worker.rs`、`src/lib.rs`、`tests/doc_pipeline.rs`
+- **`crates/gloss-graph`**：**0 改动**（严格只读）
+- **`crates/gloss-ui`**：`src/view_model.rs`、`src/reader_pane.rs`、`src/mindmap_pane.rs`、`src/lib.rs`、`src/doc_library.rs`、`src/inspector_pane.rs`、`src/command_palette.rs`、`src/shortcuts.rs`、`src/help_overlay.rs`
+- **`apps/gloss-app`**：`Cargo.toml`、`src/app_config.rs`（新增）、`src/lib.rs`、`src/main.rs`、`src/controller.rs`、`src/app.rs`、`tests/e2e_closed_loop.rs`
+- **`docs`**：`docs/architecture/ARCHITECTURE.md`、`docs/changes/FCR-20261210-folder-vault-and-ux-refinements.md`
+
+### 6.2 快捷键与交互变更速查
+| 操作 | 触发方式 / 快捷键 | 行为说明 |
+| :--- | :--- | :--- |
+| 全局显隐脑图批注小框 | `Ctrl/Cmd + Shift + N` 或脑图底部胶囊 `批注` 按钮 | 一键全局隐藏/显示所有节点下方批注小框 |
+| 单卡折叠/展开批注小框 | 批注框右上角 `▾` / 折叠态 `▸ 批注` 徽章 | 仅折叠或展开单张卡片的批注内容 |
+| 切换 PDF 工作文件夹 | 顶栏左侧 `📁 <文件夹名>` 按钮 | 后台选择工作文件夹，自动挂载 `<文件夹>/.glossgraph/` 并扫描 PDF |
+| 自动刷新工作文件夹 PDF | 点击顶栏 PDF 下拉列表或文档库 `刷新扫描` | 后台非阻塞扫描新 PDF、指纹自愈重命名文件、标注缺失文件 |
+| 脑图节点普通左键拖拽 | 左键拖拽节点 | 仅更新自由坐标 `(x, y)`；已移除拖拽改父子/兄弟顺序/脱离的误触逻辑 |
+| PDF 连续上下平滑滚动 | 左侧文档区滚轮上下滑动 | 连续垂直虚拟滚动跨页并自动同步页码，仅渲染视口可见页 ±1 页 |
+
+### 6.3 门禁与发布验证
+- [x] `cargo fmt --all -- --check`（PASS，0 差异）
+- [x] `cargo clippy --workspace --all-targets -- -D warnings`（PASS，0 警告）
+- [x] `cargo test --workspace`（PASS，共 **118 项测试 100% 通过**：`gloss-core` 24 / `gloss-storage` 16 / `gloss-doc` 19 / `gloss-graph` 17 / `gloss-ui` 29 / `gloss-app` 13）
+- [x] Phase 3 双重门禁审计：全 Workspace 零 `unsafe`（6 Crate 均含 `#![forbid(unsafe_code)]`）、`crates/gloss-ui` 零硬编码颜色/圆角、零 `"未命名卡片"` 残留、`crates/gloss-graph` 0 改动
+- [x] Windows Release 自动构建与发布验证：GitHub Actions Run `#48529935993` 全绿通过（含 Windows 测试），已发布 `gloss-app-windows-x86_64.exe`、`glossgraph-windows-x86_64.zip`、`SHA256SUMS.txt` 至 [`latest` Release](https://github.com/shouchengcheng/glossgraph/releases/tag/latest)
 
 ## 7. 回溯与回滚指引（Rollback）
-本变更包含 SQLite Schema `v2 -> v3` 向前兼容迁移（新增列与 `workspace_meta` 表，不破坏原有表数据）。如需回滚，执行 `git revert` 对应提交即可恢复基线（`b88d030`）。
+本变更包含 SQLite Schema `v2 -> v3` 向前兼容迁移（新增列与 `workspace_meta` 表，不破坏原有表数据）。如需回滚，执行 `git revert e49b000` 即可恢复基线（`b88d030`）。

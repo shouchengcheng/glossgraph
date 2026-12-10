@@ -56,29 +56,32 @@ Document (1) ──< (N) Anchor (N) >── (1) Card (1) ──< (N) MindMapNode
 - **区域摘录锚点**：`(doc_id, page_idx, norm_rect: NormRect, image_blob_hash)`。
 
 ### 3.2 知识卡片与双链（`Card` & `Edge`）
-- **Card**：承载显式标题（`title`，支持就地编辑）、5 组语义色板（`color`，与原文摘录高亮色双向同步）、摘录原文（只读快照）、用户 Markdown 批注、标签及 **`1 Card : N Anchors`** 锚点集合（主 `anchor_id` + 合并后的 `extra_anchor_ids`，持久化于 Schema v2 `card_anchors` 表）。
+- **Card**：承载持久化递增顺序编号（`seq_no`，从 `1` 起单调递增且删除不复用，未命名时在侧边栏/命令面板/双链选择器显示 `#1`、`#2`）、按需自定义标题（`custom_title: Option<String>`，为 `None` 时脑图节点不渲染顶部标题栏，消除“未命名卡片”噪点）、5 组语义色板（`color`，与原文摘录高亮色双向同步）、摘录原文（只读快照）、用户 Markdown 批注（非空时支持在脑图节点正下方直接展示批注小框并一键显隐）、标签及 **`1 Card : N Anchors`** 锚点集合（主 `anchor_id` + 合并后的 `extra_anchor_ids`，持久化于 Schema v2 `card_anchors` 表）。
 - **BidirectionalLink**：在内存中维护双向邻接表（`outgoing: HashMap<CardId, Vec<Edge>>` 与 `incoming: HashMap<CardId, Vec<Edge>>`），实现 $O(1)$ 复杂度的正链与反链查询，并在脑图画布以跨分支虚线贝塞尔曲线可视化与拖拽建链。
 
 ### 3.3 脑图森林（`MindMapNode`）
 - 脑图本质为**森林（Forest）**数据结构（多棵有根树），节点仅持有 `CardId` 引用、`parent_id`、局部坐标 $(x, y)$ 及持久化折叠状态 `collapsed`；支持框选批处理（移动/改色/成组/批量移出）、卡片合并（原子撤销）、分支专注（Hoist）与跨分支折叠路径自动展开。
-- 删除脑图节点默认仅移除拓扑引用，不销毁底层 `Card` 与原文 `Anchor`。
+- 为防止日常排版误触，普通鼠标拖拽节点仅调整自由坐标 $(x, y)$，结构调整统一通过微胶囊「重挂」「脱离」按钮与键盘快捷键完成。
+- 删除脑图节点默认仅移除拓扑引用，不销毁底层 `Card` 与原文 `Anchor`；同时支持从侧边栏卡片库执行单事务级联彻底删除（接入原子 Undo/Redo）。
 
 ---
 
 ## 4. 渲染与并发管线（`gloss-doc` & `gloss-ui`）
 
-### 4.1 线程模型与零拷贝数据流
+### 4.1 线程模型、连续虚拟滚动与零拷贝数据流
 ```text
-[UI 主线程 (winit + wgpu + egui/iced)]
-   │  1. 发送 RenderRequest(doc_id, page, zoom, cancel_token) -> 有界队列 (cap=16)
+[UI 主线程 (winit + wgpu + egui)]
+   │  1. 连续垂直虚拟滚动计算视口可见页 [first_vis..=last_vis] 与预取窗口 ±1 页
+   │  2. 发送 RenderRequest(doc_id, page, zoom, cancel_token) -> 有界队列 (cap=16)
+   │     （视口外过期页自动 cancel，GPU 纹理缓存仅保留当前文档可见页 ±2 页）
    ▼
 [Document Worker 线程池 (gloss-doc / 纯 Rust hayro)]
-   │  2. 渲染 RGBA 瓦片至内存缓冲区，封装为 Arc<[u8]>
-   │  3. 写入受控 LRU 缓存 (硬上限 256 MB)
+   │  3. 渲染 RGBA 瓦片至内存缓冲区，封装为 Arc<[u8]>
+   │  4. 写入受控 LRU 缓存 (硬上限 256 MB)
    ▼
 [UI 主线程纹理上传队列]
-   │  4. 直接通过 wgpu::Queue::write_texture 上传至显存（零序列化）
-   │  5. 同一 RenderPass 内合成：文档页面纹理 + 高亮/选区矢量层 + 无限画布脑图
+   │  5. 直接通过 wgpu::Queue::write_texture 上传至显存（零序列化）
+   │  6. 同一 RenderPass 内合成：连续虚拟页纹理 + 高亮/选区/8 控制柄矢量层 + 无限画布脑图（含截图预览与下方批注小框）
 ```
 
 ### 4.2 文本排版与 CJK/IME 处理
@@ -87,12 +90,15 @@ Document (1) ──< (N) Anchor (N) >── (1) Card (1) ──< (N) MindMapNode
 
 ---
 
-## 5. 持久化与文件自愈设计（`gloss-storage`）
+## 5. 文件夹工作区持久化与文件自愈设计（`gloss-storage` & `gloss-app`）
 
-- **存储引擎**：单文件 SQLite 数据库，强制开启 `PRAGMA journal_mode = WAL;` 与 `PRAGMA synchronous = NORMAL;`，保障读写并发不阻塞。
-- **全文检索**：使用 SQLite `FTS5` 虚拟表对卡片内容、批注与摘录文本建立倒排索引，支持毫秒级跨书检索。
+- **文件夹工作区（Folder-First Vault）自包含布局**：
+  - 应用级轻配置（`%LOCALAPPDATA%\glossgraph\app_config.json` / `$XDG_DATA_HOME/glossgraph/app_config.json`）仅记忆 `last_vault_dir`。
+  - 每个 PDF 工作文件夹 `<vault_dir>` 在 `<vault_dir>/.glossgraph/` 下自包含存储：`glossgraph.db`（SQLite WAL）、`blobs/`（区域截图 PNG）及可选 `trash/`（删除 PDF 时可选安全回收目录）。
+  - 点击顶部 PDF 下拉列表或切换工作文件夹时，后台通过 `DocRequest::ScanVaultFolder` 递归扫描 `.pdf`（跳过隐藏目录），自动发现新文档并写入相对路径 `documents.relative_path`，自动以指纹自愈重命名/移动的文档，并标注缺失文件。
+- **存储引擎与 Schema v3**：单文件 SQLite 数据库，强制开启 `PRAGMA journal_mode = WAL;`、`PRAGMA synchronous = NORMAL;` 与 `PRAGMA foreign_keys = ON;`，Schema v3 包含 `workspace_meta`（持久化 `next_card_seq_no`）、`cards.seq_no`、`cards.custom_title` 与 `documents.relative_path` 索引，并支持 `v1 -> v2 -> v3` 事务性幂等迁移。
 - **防抖落盘**：脑图拖拽等高频写操作先更新内存状态，通过后台异步通道聚合，经 $300\text{ ms}$ 防抖窗口后以单次事务批量刷盘。
-- **文件指纹自愈**：导入文档时计算文件大小与头尾各 $64\text{ KB}$ 的 `BLAKE3` 哈希作为文件指纹。当本地 PDF 被移动或重命名导致路径失效时，支持重新指定目录并通过指纹自动恢复所有历史摘录锚点。
+- **文件指纹自愈**：导入或扫描文档时计算文件大小与头尾各 $64\text{ KB}$ 的 `BLAKE3` 哈希作为文件指纹。当本地 PDF 被移动或重命名导致路径失效时，自动通过指纹执行 `RelocateDocument` 恢复全部历史摘录锚点。
 
 ---
 
