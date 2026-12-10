@@ -1,0 +1,688 @@
+//! Headless end-to-end closed-loop integration tests for `gloss-app`.
+
+use std::fs;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use gloss_app::{AppController, AppError};
+use gloss_core::{
+    AnchorPayload, AnnotationColor, AnnotationStyle, CoreError, DocumentId, NormRect,
+};
+use gloss_doc::create_minimal_test_pdf;
+use gloss_graph::{ForestIndex, LinkIndex};
+use gloss_storage::StorageEngine;
+use gloss_ui::UiIntent;
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "gloss-app-e2e-{tag}-{}-{}",
+            std::process::id(),
+            DocumentId::new()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn poll_until<F>(
+    controller: &mut AppController,
+    timeout: Duration,
+    description: &str,
+    mut predicate: F,
+) where
+    F: FnMut(&AppController) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        let _ = controller.poll_background_events();
+        if predicate(controller) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for '{description}' (status={:?})",
+            controller.status_message
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn e2e_closed_loop_pdf_excerpts_mindmap_links_undo_persist_and_relocate() {
+    let temp = TempDirGuard::new("closed-loop");
+    let data_dir = temp.path.join("workspace_data");
+    let pdf_dir = temp.path.join("pdfs");
+    fs::create_dir_all(&pdf_dir).unwrap();
+
+    let pdf_path = pdf_dir.join("research_paper.pdf");
+    let pdf_bytes =
+        create_minimal_test_pdf(&["GlossGraph Page One Anchor", "GlossGraph Page Two Target"]);
+    fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+    let mut controller = AppController::open_with_debounce(&data_dir, 40).unwrap();
+
+    // 1. Open PDF -> verify DocumentRegistered, page_count == 2, and pending_page_texture populated.
+    controller.open_pdf_path(&pdf_path);
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "initial PDF open and page 0 render",
+        |c| c.state.snapshot().documents.len() == 1 && c.pending_page_texture.is_some(),
+    );
+
+    let doc = controller
+        .state
+        .snapshot()
+        .documents
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let doc_id = doc.id;
+    assert_eq!(doc.title, "research_paper");
+    assert_eq!(doc.page_count, 2);
+    assert_eq!(doc.file_path, pdf_path.to_string_lossy());
+    assert_eq!(controller.active_doc_id, Some(doc_id));
+    assert_eq!(controller.active_page_idx, 0);
+
+    let initial_tex = controller.pending_page_texture.take().unwrap();
+    assert_eq!(initial_tex.doc_id, doc_id);
+    assert_eq!(initial_tex.page_idx, 0);
+    assert!(initial_tex.width > 0 && initial_tex.height > 0);
+    assert_eq!(
+        initial_tex.rgba.len(),
+        (initial_tex.width as usize) * (initial_tex.height as usize) * 4
+    );
+
+    // 2. Text excerpt (Highlight & Underline) -> verify Anchor, Card, auto-inserted MindMapNode.
+    controller.handle_intent(UiIntent::ExtractTextExcerpt {
+        doc_id,
+        page_idx: 0,
+        selection_rect: NormRect::new(0.05, 0.03, 0.50, 0.10).unwrap(),
+        style: AnnotationStyle::Highlight {
+            color: AnnotationColor::Yellow,
+        },
+        add_to_mindmap: true,
+    });
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "highlight text excerpt on page 1",
+        |c| c.state.snapshot().cards.len() == 1,
+    );
+
+    let anchor1_id = *controller.state.snapshot().anchors.keys().next().unwrap();
+    let card1_id = *controller.state.snapshot().cards.keys().next().unwrap();
+    let node1_id = *controller
+        .state
+        .snapshot()
+        .mindmap_nodes
+        .keys()
+        .next()
+        .unwrap();
+
+    let anchor1 = &controller.state.snapshot().anchors[&anchor1_id];
+    assert_eq!(anchor1.doc_id, doc_id);
+    assert_eq!(anchor1.page_idx, 0);
+    assert!(matches!(
+        &anchor1.payload,
+        AnchorPayload::Text {
+            style: AnnotationStyle::Highlight {
+                color: AnnotationColor::Yellow
+            },
+            quad_points,
+            ..
+        } if !quad_points.is_empty()
+    ));
+    let card1 = &controller.state.snapshot().cards[&card1_id];
+    assert!(card1.excerpt_text.contains("GlossGraph Page One Anchor"));
+    assert_eq!(card1.anchor_id, Some(anchor1_id));
+    assert_eq!(controller.forest.roots(), &[node1_id]);
+
+    // Switch to page 1 and extract an Underline excerpt on page 2.
+    controller.handle_intent(UiIntent::SetPage(1));
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "page 2 texture render",
+        |c| {
+            c.pending_page_texture
+                .as_ref()
+                .is_some_and(|t| t.page_idx == 1)
+        },
+    );
+    controller.pending_page_texture.take();
+
+    controller.handle_intent(UiIntent::SelectMindMapNode(node1_id));
+    controller.handle_intent(UiIntent::ExtractTextExcerpt {
+        doc_id,
+        page_idx: 1,
+        selection_rect: NormRect::new(0.05, 0.03, 0.55, 0.10).unwrap(),
+        style: AnnotationStyle::Underline {
+            color: AnnotationColor::Blue,
+        },
+        add_to_mindmap: true,
+    });
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "underline text excerpt on page 2",
+        |c| c.state.snapshot().cards.len() == 2,
+    );
+
+    let anchor2_id = *controller
+        .state
+        .snapshot()
+        .anchors
+        .keys()
+        .find(|&&id| id != anchor1_id)
+        .unwrap();
+    let card2_id = *controller
+        .state
+        .snapshot()
+        .cards
+        .keys()
+        .find(|&&id| id != card1_id)
+        .unwrap();
+    let node2_id = *controller
+        .state
+        .snapshot()
+        .mindmap_nodes
+        .keys()
+        .find(|&&id| id != node1_id)
+        .unwrap();
+
+    let anchor2 = &controller.state.snapshot().anchors[&anchor2_id];
+    assert_eq!(anchor2.page_idx, 1);
+    assert!(matches!(
+        &anchor2.payload,
+        AnchorPayload::Text {
+            style: AnnotationStyle::Underline {
+                color: AnnotationColor::Blue
+            },
+            quad_points,
+            ..
+        } if !quad_points.is_empty()
+    ));
+    let card2 = &controller.state.snapshot().cards[&card2_id];
+    assert!(card2.excerpt_text.contains("GlossGraph Page Two Target"));
+    assert_eq!(
+        controller.state.snapshot().mindmap_nodes[&node2_id].parent_id,
+        Some(node1_id)
+    );
+    assert_eq!(controller.forest.children(node1_id), &[node2_id]);
+
+    // Switch back to page 0 so Step 6 tests jumping from page 0 -> page 1.
+    controller.handle_intent(UiIntent::SetPage(0));
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "return to page 0",
+        |c| {
+            c.pending_page_texture
+                .as_ref()
+                .is_some_and(|t| t.page_idx == 0)
+        },
+    );
+    controller.pending_page_texture.take();
+
+    // 3. Region crop excerpt -> verify PNG blob file exists, Region anchor & Card & child node created.
+    controller.handle_intent(UiIntent::SelectMindMapNode(node1_id));
+    controller.handle_intent(UiIntent::CropRegionExcerpt {
+        doc_id,
+        page_idx: 0,
+        norm_rect: NormRect::new(0.10, 0.04, 0.35, 0.12).unwrap(),
+        caption: "Figure 1 Architecture".to_owned(),
+        add_to_mindmap: true,
+    });
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "region crop excerpt",
+        |c| c.state.snapshot().cards.len() == 3,
+    );
+
+    let anchor3_id = *controller
+        .state
+        .snapshot()
+        .anchors
+        .keys()
+        .find(|&&id| id != anchor1_id && id != anchor2_id)
+        .unwrap();
+    let card3_id = *controller
+        .state
+        .snapshot()
+        .cards
+        .keys()
+        .find(|&&id| id != card1_id && id != card2_id)
+        .unwrap();
+    let node3_id = *controller
+        .state
+        .snapshot()
+        .mindmap_nodes
+        .keys()
+        .find(|&&id| id != node1_id && id != node2_id)
+        .unwrap();
+
+    let blob_hash = match &controller.state.snapshot().anchors[&anchor3_id].payload {
+        AnchorPayload::Region {
+            image_blob_hash, ..
+        } => image_blob_hash.clone(),
+        other => panic!("expected Region anchor, got {other:?}"),
+    };
+    let blob_png_path = controller.blob_dir.join(format!("{blob_hash}.png"));
+    assert!(
+        blob_png_path.exists(),
+        "missing PNG blob at {blob_png_path:?}"
+    );
+    let png_header = fs::read(&blob_png_path).unwrap();
+    assert!(png_header.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let card3 = &controller.state.snapshot().cards[&card3_id];
+    assert_eq!(card3.excerpt_text, "Figure 1 Architecture");
+    assert_eq!(card3.anchor_id, Some(anchor3_id));
+    assert_eq!(
+        controller.state.snapshot().mindmap_nodes[&node3_id].parent_id,
+        Some(node1_id)
+    );
+
+    // Also verify non-blocking async region preview decode works without UI-thread disk I/O.
+    controller.handle_intent(UiIntent::SelectCard(card3_id));
+    controller.request_region_preview_if_needed();
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "async region preview decode",
+        |c| {
+            c.pending_region_textures
+                .iter()
+                .any(|tex| tex.blob_hash == blob_hash)
+        },
+    );
+    let region_tex = controller.pending_region_textures.pop().unwrap();
+    assert!(region_tex.width > 0 && region_tex.height > 0);
+
+    // 4. Drag mindmap node repeatedly via MoveMindMapNodeLive + CommitMindMapNodeMove -> verify debounce persistence.
+    let (orig_x, orig_y) = {
+        let n = &controller.state.snapshot().mindmap_nodes[&node3_id];
+        (n.x, n.y)
+    };
+    for step in 1..=5 {
+        let step_f = step as f32;
+        controller.handle_intent(UiIntent::MoveMindMapNodeLive {
+            node_id: node3_id,
+            x: orig_x + step_f * 25.0,
+            y: orig_y + step_f * 15.0,
+        });
+    }
+    controller.handle_intent(UiIntent::CommitMindMapNodeMove {
+        node_id: node3_id,
+        from_x: orig_x,
+        from_y: orig_y,
+        to_x: 720.0,
+        to_y: 360.0,
+    });
+    let moved_node = &controller.state.snapshot().mindmap_nodes[&node3_id];
+    assert_eq!((moved_node.x, moved_node.y), (720.0, 360.0));
+
+    // Wait past the 40ms debounce window and verify SQLite committed the coalesced position.
+    thread::sleep(Duration::from_millis(100));
+    controller.flush_storage().unwrap();
+    let db_path = data_dir.join("glossgraph.db");
+    {
+        let reader = StorageEngine::open(&db_path).unwrap();
+        let persisted = reader.load_snapshot().unwrap();
+        let persisted_node = &persisted.mindmap_nodes[&node3_id];
+        assert_eq!((persisted_node.x, persisted_node.y), (720.0, 360.0));
+    }
+
+    // 5. Reparent child node validly, then attempt illegal cycle reparent -> CoreError::CycleDetected.
+    controller
+        .try_handle_intent(UiIntent::ReparentMindMapNode {
+            node_id: node3_id,
+            new_parent_id: Some(node2_id),
+        })
+        .unwrap();
+    assert_eq!(controller.forest.parent(node3_id), Some(node2_id));
+    assert_eq!(controller.forest.children(node2_id), &[node3_id]);
+
+    let cycle_err = controller
+        .try_handle_intent(UiIntent::ReparentMindMapNode {
+            node_id: node1_id,
+            new_parent_id: Some(node3_id),
+        })
+        .unwrap_err();
+    assert!(
+        matches!(cycle_err, AppError::Core(CoreError::CycleDetected)),
+        "expected CycleDetected, got {cycle_err:?}"
+    );
+    // Valid hierarchy remains untouched after rejected cycle attempt.
+    assert_eq!(controller.forest.parent(node1_id), None);
+    assert_eq!(controller.forest.parent(node2_id), Some(node1_id));
+    assert_eq!(controller.forest.parent(node3_id), Some(node2_id));
+
+    // 6. Click mindmap node (JumpToCardSource) on Page 2 excerpt -> active_page_idx switches to 1 & focused_anchor_id matches.
+    assert_eq!(controller.active_page_idx, 0);
+    controller.pending_page_texture.take();
+    controller.handle_intent(UiIntent::JumpToCardSource { card_id: card2_id });
+    assert_eq!(controller.active_doc_id, Some(doc_id));
+    assert_eq!(controller.active_page_idx, 1);
+    assert_eq!(controller.focused_anchor_id, Some(anchor2_id));
+    assert_eq!(controller.selected_card_id, Some(card2_id));
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "jump-to-source page 2 render",
+        |c| {
+            c.pending_page_texture
+                .as_ref()
+                .is_some_and(|t| t.page_idx == 1)
+        },
+    );
+
+    // Update note & tags on card1 before testing node removal + link undo/redo.
+    controller.handle_intent(UiIntent::UpdateCardNote {
+        card_id: card1_id,
+        note_markdown: "Key architectural insight".to_owned(),
+    });
+    controller.handle_intent(UiIntent::UpdateCardTags {
+        card_id: card1_id,
+        tags: vec!["architecture".to_owned(), "core".to_owned()],
+    });
+
+    // 7. Remove mindmap node -> verify node gone from ForestIndex while Card & Anchor remain intact.
+    controller.handle_intent(UiIntent::RemoveMindMapNode {
+        node_id: node3_id,
+        reparent_children: true,
+    });
+    assert!(!controller.forest.contains(node3_id));
+    assert!(!controller
+        .state
+        .snapshot()
+        .mindmap_nodes
+        .contains_key(&node3_id));
+    assert!(controller.state.snapshot().cards.contains_key(&card3_id));
+    assert!(controller
+        .state
+        .snapshot()
+        .anchors
+        .contains_key(&anchor3_id));
+
+    // 8. Create bidirectional link between two cards -> verify outgoing, backlinks, self-link & duplicate rejection.
+    controller
+        .try_handle_intent(UiIntent::CreateCardLink {
+            source_id: card1_id,
+            target_id: card2_id,
+            label: Some("supports".to_owned()),
+        })
+        .unwrap();
+    let outgoing = controller.link_index.outgoing_links(card1_id);
+    assert_eq!(outgoing.len(), 1);
+    assert_eq!(outgoing[0].target_id, card2_id);
+    assert_eq!(outgoing[0].label.as_deref(), Some("supports"));
+
+    let backlinks = controller.link_index.incoming_links(card2_id);
+    assert_eq!(backlinks.len(), 1);
+    assert_eq!(backlinks[0].source_id, card1_id);
+    assert_eq!(backlinks[0].label.as_deref(), Some("supports"));
+
+    let self_link_err = controller
+        .try_handle_intent(UiIntent::CreateCardLink {
+            source_id: card1_id,
+            target_id: card1_id,
+            label: None,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        self_link_err,
+        AppError::Core(CoreError::SelfLinkNotAllowed(id)) if id == card1_id
+    ));
+
+    let dup_link_err = controller
+        .try_handle_intent(UiIntent::CreateCardLink {
+            source_id: card1_id,
+            target_id: card2_id,
+            label: Some("duplicate".to_owned()),
+        })
+        .unwrap_err();
+    assert!(matches!(
+        dup_link_err,
+        AppError::Core(CoreError::DuplicateLink {
+            source_id,
+            target_id,
+        }) if source_id == card1_id && target_id == card2_id
+    ));
+
+    // 9. Undo & Redo -> verify WorkspaceState, LinkIndex, ForestIndex, and SQLite stay synchronized.
+    // Undo #1: CreateCardLink
+    controller.handle_intent(UiIntent::Undo);
+    assert!(controller.link_index.outgoing_links(card1_id).is_empty());
+    assert!(controller.link_index.incoming_links(card2_id).is_empty());
+    assert_eq!(
+        controller.link_index,
+        LinkIndex::rebuild(controller.state.snapshot())
+    );
+    assert_eq!(
+        controller.forest,
+        ForestIndex::rebuild(controller.state.snapshot())
+    );
+    controller.flush_storage().unwrap();
+    {
+        let reader = StorageEngine::open(&db_path).unwrap();
+        assert_eq!(
+            &reader.load_snapshot().unwrap(),
+            controller.state.snapshot()
+        );
+    }
+
+    // Undo #2: RemoveMindMapNode(node3_id)
+    controller.handle_intent(UiIntent::Undo);
+    assert!(controller.forest.contains(node3_id));
+    assert_eq!(controller.forest.parent(node3_id), Some(node2_id));
+    assert_eq!(
+        controller.forest,
+        ForestIndex::rebuild(controller.state.snapshot())
+    );
+    controller.flush_storage().unwrap();
+    {
+        let reader = StorageEngine::open(&db_path).unwrap();
+        assert_eq!(
+            &reader.load_snapshot().unwrap(),
+            controller.state.snapshot()
+        );
+    }
+
+    // Redo #1: RemoveMindMapNode(node3_id)
+    controller.handle_intent(UiIntent::Redo);
+    assert!(!controller.forest.contains(node3_id));
+    assert!(controller.state.snapshot().cards.contains_key(&card3_id));
+    assert_eq!(
+        controller.forest,
+        ForestIndex::rebuild(controller.state.snapshot())
+    );
+
+    // Redo #2: CreateCardLink
+    controller.handle_intent(UiIntent::Redo);
+    assert_eq!(controller.link_index.outgoing_links(card1_id).len(), 1);
+    assert_eq!(controller.link_index.incoming_links(card2_id).len(), 1);
+    assert_eq!(
+        controller.link_index,
+        LinkIndex::rebuild(controller.state.snapshot())
+    );
+    controller.flush_storage().unwrap();
+    {
+        let reader = StorageEngine::open(&db_path).unwrap();
+        assert_eq!(
+            &reader.load_snapshot().unwrap(),
+            controller.state.snapshot()
+        );
+    }
+
+    // 10. Shutdown & reopen AppController::open on the SAME data_dir -> full WAL restore.
+    let pre_shutdown_snapshot = controller.state.snapshot().clone();
+    drop(controller);
+
+    let mut reopened = AppController::open(&data_dir).unwrap();
+    assert_eq!(reopened.state.snapshot(), &pre_shutdown_snapshot);
+    assert_eq!(
+        reopened.link_index,
+        LinkIndex::rebuild(reopened.state.snapshot())
+    );
+    assert_eq!(
+        reopened.forest,
+        ForestIndex::rebuild(reopened.state.snapshot())
+    );
+    assert_eq!(reopened.active_doc_id, Some(doc_id));
+
+    poll_until(
+        &mut reopened,
+        Duration::from_secs(5),
+        "reopened workspace transparent PDF load and render",
+        |c| {
+            c.pending_page_texture
+                .as_ref()
+                .is_some_and(|t| t.doc_id == doc_id && t.page_idx == 0)
+        },
+    );
+
+    // 11. Move/rename PDF into subfolder -> relocate_doc_from_dir -> verify auto-heal & subsequent renders.
+    let archive_root = temp.path.join("archive");
+    let nested_dir = archive_root.join("2026");
+    fs::create_dir_all(&nested_dir).unwrap();
+    let relocated_pdf = nested_dir.join("renamed_paper.pdf");
+    fs::rename(&pdf_path, &relocated_pdf).unwrap();
+
+    reopened.pending_page_texture = None;
+    reopened.relocate_doc_from_dir(doc_id, &archive_root);
+    let expected_relocated_str = relocated_pdf.to_string_lossy().into_owned();
+    poll_until(
+        &mut reopened,
+        Duration::from_secs(5),
+        "PDF relocation and re-render",
+        |c| {
+            c.state
+                .snapshot()
+                .documents
+                .get(&doc_id)
+                .is_some_and(|d| d.file_path == expected_relocated_str)
+                && c.pending_page_texture
+                    .as_ref()
+                    .is_some_and(|t| t.doc_id == doc_id && t.page_idx == 0)
+        },
+    );
+
+    // Jump to Page 2 source anchor on the relocated document and confirm rendering works.
+    reopened.pending_page_texture = None;
+    reopened.handle_intent(UiIntent::JumpToCardSource { card_id: card2_id });
+    assert_eq!(reopened.active_page_idx, 1);
+    assert_eq!(reopened.focused_anchor_id, Some(anchor2_id));
+    poll_until(
+        &mut reopened,
+        Duration::from_secs(5),
+        "relocated document page 2 render",
+        |c| {
+            c.pending_page_texture
+                .as_ref()
+                .is_some_and(|t| t.doc_id == doc_id && t.page_idx == 1)
+        },
+    );
+
+    // All historical anchors, cards, mindmap nodes, and bidirectional links remain intact.
+    assert_eq!(reopened.state.snapshot().anchors.len(), 3);
+    assert_eq!(reopened.state.snapshot().cards.len(), 3);
+    assert_eq!(reopened.state.snapshot().mindmap_nodes.len(), 2);
+    assert_eq!(reopened.state.snapshot().card_links.len(), 1);
+
+    reopened.flush_storage().unwrap();
+    drop(reopened);
+
+    let reader = StorageEngine::open(&db_path).unwrap();
+    let final_persisted = reader.load_snapshot().unwrap();
+    assert_eq!(
+        final_persisted.documents[&doc_id].file_path,
+        expected_relocated_str
+    );
+    assert_eq!(final_persisted.anchors.len(), 3);
+    assert_eq!(final_persisted.cards.len(), 3);
+    assert_eq!(final_persisted.mindmap_nodes.len(), 2);
+    assert_eq!(final_persisted.card_links.len(), 1);
+}
+
+#[test]
+fn standalone_cards_auto_layout_collapse_and_zoom_cancellation() {
+    let temp = TempDirGuard::new("layout-and-zoom");
+    let data_dir = temp.path.join("data");
+    let pdf_path = temp.path.join("two_page.pdf");
+    fs::write(&pdf_path, create_minimal_test_pdf(&["Page A", "Page B"])).unwrap();
+
+    let mut controller = AppController::open_with_debounce(&data_dir, 20).unwrap();
+    controller.open_pdf_path(&pdf_path);
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "open two_page pdf",
+        |c| c.pending_page_texture.is_some(),
+    );
+    controller.pending_page_texture.take();
+
+    // Rapid zoom change cancels previous zoom token and renders final zoom level.
+    controller.handle_intent(UiIntent::SetZoom(1.5));
+    controller.handle_intent(UiIntent::SetZoom(2.0));
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "zoom 2.0 page render",
+        |c| {
+            c.pending_page_texture
+                .as_ref()
+                .is_some_and(|t| t.zoom_thousandths == 2000)
+        },
+    );
+
+    // Create standalone root and child cards, collapse, auto-layout, and unlink.
+    controller.handle_intent(UiIntent::CreateStandaloneCard {
+        title_or_excerpt: "Root Concept".to_owned(),
+        parent_node_id: None,
+    });
+    let root_node = controller.selected_node_id.unwrap();
+
+    controller.handle_intent(UiIntent::CreateStandaloneCard {
+        title_or_excerpt: "Child Concept".to_owned(),
+        parent_node_id: Some(root_node),
+    });
+    let child_node = controller.selected_node_id.unwrap();
+
+    controller.handle_intent(UiIntent::ToggleMindMapNodeCollapse { node_id: root_node });
+    assert_eq!(
+        controller
+            .forest
+            .visible_node_ids(controller.state.snapshot()),
+        vec![root_node]
+    );
+    controller.handle_intent(UiIntent::ToggleMindMapNodeCollapse { node_id: root_node });
+    assert_eq!(
+        controller
+            .forest
+            .visible_node_ids(controller.state.snapshot()),
+        vec![root_node, child_node]
+    );
+
+    controller.handle_intent(UiIntent::AutoLayoutMindMap);
+    let r = &controller.state.snapshot().mindmap_nodes[&root_node];
+    let c = &controller.state.snapshot().mindmap_nodes[&child_node];
+    assert!(c.x > r.x);
+
+    controller.flush_storage().unwrap();
+}

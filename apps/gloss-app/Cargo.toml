@@ -6,3 +6,10 @@ license.workspace = true
 
 [dependencies]
 gloss-core = { workspace = true }
+gloss-storage = { workspace = true }
+gloss-doc = { workspace = true }
+gloss-graph = { workspace = true }
+gloss-ui = { workspace = true }
+eframe = { workspace = true }
+egui = { workspace = true }
+rfd = { workspace = true }
