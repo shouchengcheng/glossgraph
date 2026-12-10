@@ -1,0 +1,342 @@
+//! Core domain entities and normalized page-space geometry types.
+
+use serde::{Deserialize, Serialize};
+
+use crate::command::CoreError;
+use crate::id::{AnchorId, CardId, DocumentId, LinkId, MindMapNodeId};
+
+const COORD_EPS: f32 = 1.0e-5;
+
+fn normalize_unit_coord(value: f32, axis: &str) -> Result<f32, CoreError> {
+    if !value.is_finite() {
+        return Err(CoreError::InvalidNormalizedCoord(format!(
+            "{axis} must be finite, got {value}"
+        )));
+    }
+    if (-COORD_EPS..=0.0).contains(&value) {
+        return Ok(0.0);
+    }
+    if (1.0..=1.0 + COORD_EPS).contains(&value) {
+        return Ok(1.0);
+    }
+    if (0.0..=1.0).contains(&value) {
+        return Ok(value);
+    }
+    Err(CoreError::InvalidNormalizedCoord(format!(
+        "{axis} must be within [0.0, 1.0], got {value}"
+    )))
+}
+
+/// A 2D point in normalized page coordinates `[0.0, 1.0] x [0.0, 1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NormPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl NormPoint {
+    /// Creates a validated normalized point, clamping minor floating-point epsilon overshoot.
+    pub fn new(x: f32, y: f32) -> Result<Self, CoreError> {
+        Ok(Self {
+            x: normalize_unit_coord(x, "x")?,
+            y: normalize_unit_coord(y, "y")?,
+        })
+    }
+}
+
+/// An axis-aligned rectangle in normalized page coordinates `[0.0, 1.0] x [0.0, 1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NormRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl NormRect {
+    /// Creates a validated normalized rectangle with strictly positive dimensions inside `[0.0, 1.0]`.
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Result<Self, CoreError> {
+        if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+            return Err(CoreError::InvalidNormalizedCoord(
+                "rectangle coordinates and dimensions must be finite".to_string(),
+            ));
+        }
+        if x < -COORD_EPS || y < -COORD_EPS {
+            return Err(CoreError::InvalidNormalizedCoord(format!(
+                "rectangle origin ({x}, {y}) must be >= 0.0"
+            )));
+        }
+        if x > 1.0 + COORD_EPS || y > 1.0 + COORD_EPS {
+            return Err(CoreError::InvalidNormalizedCoord(format!(
+                "rectangle origin ({x}, {y}) must be <= 1.0"
+            )));
+        }
+        if width <= 0.0 || height <= 0.0 {
+            return Err(CoreError::InvalidNormalizedCoord(format!(
+                "rectangle dimensions ({width} x {height}) must be > 0.0"
+            )));
+        }
+        let right = x + width;
+        let bottom = y + height;
+        if right > 1.0 + COORD_EPS || bottom > 1.0 + COORD_EPS {
+            return Err(CoreError::InvalidNormalizedCoord(format!(
+                "rectangle extent ({right}, {bottom}) exceeds 1.0"
+            )));
+        }
+
+        let nx = if x <= 0.0 { 0.0 } else { x.min(1.0) };
+        let ny = if y <= 0.0 { 0.0 } else { y.min(1.0) };
+        let nwidth = if nx + width > 1.0 { 1.0 - nx } else { width };
+        let nheight = if ny + height > 1.0 { 1.0 - ny } else { height };
+
+        if nwidth <= 0.0 || nheight <= 0.0 {
+            return Err(CoreError::InvalidNormalizedCoord(
+                "rectangle has zero area after normalization".to_string(),
+            ));
+        }
+
+        Ok(Self {
+            x: nx,
+            y: ny,
+            width: nwidth,
+            height: nheight,
+        })
+    }
+
+    /// Constructs a normalized rectangle from two opposite corner points, rejecting zero-area rects.
+    pub fn from_corners(a: NormPoint, b: NormPoint) -> Result<Self, CoreError> {
+        let a = NormPoint::new(a.x, a.y)?;
+        let b = NormPoint::new(b.x, b.y)?;
+        let min_x = a.x.min(b.x);
+        let max_x = a.x.max(b.x);
+        let min_y = a.y.min(b.y);
+        let max_y = a.y.max(b.y);
+        let width = max_x - min_x;
+        let height = max_y - min_y;
+        if width <= 0.0 || height <= 0.0 {
+            return Err(CoreError::InvalidNormalizedCoord(
+                "rectangle from corners must have non-zero width and height".to_string(),
+            ));
+        }
+        Self::new(min_x, min_y, width, height)
+    }
+
+    /// Returns `true` if `p` lies inside or on the boundary of this rectangle.
+    #[must_use]
+    pub fn contains(&self, p: NormPoint) -> bool {
+        p.x >= self.x && p.x <= self.x + self.width && p.y >= self.y && p.y <= self.y + self.height
+    }
+
+    /// Returns `true` if `self` and `other` share positive overlapping area.
+    #[must_use]
+    pub fn intersects(&self, other: &Self) -> bool {
+        self.x < other.x + other.width
+            && other.x < self.x + self.width
+            && self.y < other.y + other.height
+            && other.y < self.y + self.height
+    }
+
+    /// Returns the smallest bounding rectangle covering both `self` and `other`.
+    #[must_use]
+    pub fn union(&self, other: &Self) -> Self {
+        let min_x = self.x.min(other.x);
+        let min_y = self.y.min(other.y);
+        let max_x = (self.x + self.width).max(other.x + other.width).min(1.0);
+        let max_y = (self.y + self.height).max(other.y + other.height).min(1.0);
+        Self {
+            x: min_x,
+            y: min_y,
+            width: (max_x - min_x).clamp(0.0, 1.0 - min_x),
+            height: (max_y - min_y).clamp(0.0, 1.0 - min_y),
+        }
+    }
+
+    /// Returns the geometric center of this rectangle.
+    #[must_use]
+    pub fn center(&self) -> NormPoint {
+        NormPoint {
+            x: (self.x + self.width * 0.5).clamp(0.0, 1.0),
+            y: (self.y + self.height * 0.5).clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// A four-corner quadrilateral in normalized page coordinates `[0.0, 1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NormQuad {
+    pub corners: [NormPoint; 4],
+}
+
+impl NormQuad {
+    /// Creates a validated normalized quadrilateral from four corner points.
+    pub fn new(corners: [NormPoint; 4]) -> Result<Self, CoreError> {
+        let c0 = NormPoint::new(corners[0].x, corners[0].y)?;
+        let c1 = NormPoint::new(corners[1].x, corners[1].y)?;
+        let c2 = NormPoint::new(corners[2].x, corners[2].y)?;
+        let c3 = NormPoint::new(corners[3].x, corners[3].y)?;
+        Ok(Self {
+            corners: [c0, c1, c2, c3],
+        })
+    }
+
+    /// Builds a clockwise normalized quadrilateral from an axis-aligned [`NormRect`].
+    #[must_use]
+    pub fn from_rect(rect: NormRect) -> Self {
+        let right = (rect.x + rect.width).clamp(0.0, 1.0);
+        let bottom = (rect.y + rect.height).clamp(0.0, 1.0);
+        Self {
+            corners: [
+                NormPoint {
+                    x: rect.x,
+                    y: rect.y,
+                },
+                NormPoint {
+                    x: right,
+                    y: rect.y,
+                },
+                NormPoint {
+                    x: right,
+                    y: bottom,
+                },
+                NormPoint {
+                    x: rect.x,
+                    y: bottom,
+                },
+            ],
+        }
+    }
+
+    /// Computes the axis-aligned bounding [`NormRect`] enclosing all four corners.
+    #[must_use]
+    pub fn bounding_rect(&self) -> NormRect {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for c in &self.corners {
+            min_x = min_x.min(c.x);
+            min_y = min_y.min(c.y);
+            max_x = max_x.max(c.x);
+            max_y = max_y.max(c.y);
+        }
+        let min_x = min_x.clamp(0.0, 1.0);
+        let min_y = min_y.clamp(0.0, 1.0);
+        let max_x = max_x.clamp(min_x, 1.0);
+        let max_y = max_y.clamp(min_y, 1.0);
+        NormRect {
+            x: min_x,
+            y: min_y,
+            width: (max_x - min_x).min(1.0 - min_x),
+            height: (max_y - min_y).min(1.0 - min_y),
+        }
+    }
+}
+
+/// Palette color used for text annotations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AnnotationColor {
+    Yellow,
+    Green,
+    Blue,
+    Pink,
+    Purple,
+}
+
+/// Visual annotation style attached to a text anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AnnotationStyle {
+    Highlight { color: AnnotationColor },
+    Underline { color: AnnotationColor },
+}
+
+/// Geometry and style payload of an immutable document anchor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AnchorPayload {
+    Text {
+        char_start: u32,
+        char_end: u32,
+        quad_points: Vec<NormQuad>,
+        style: AnnotationStyle,
+    },
+    Region {
+        norm_rect: NormRect,
+        image_blob_hash: String,
+    },
+}
+
+/// An immutable source-page anchor bound to a document excerpt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Anchor {
+    pub id: AnchorId,
+    pub doc_id: DocumentId,
+    pub page_idx: u32,
+    pub payload: AnchorPayload,
+    pub created_at_ms: i64,
+}
+
+impl Anchor {
+    /// Returns the normalized bounding rectangle to focus when jumping to this anchor.
+    #[must_use]
+    pub fn focus_rect(&self) -> Option<NormRect> {
+        match &self.payload {
+            AnchorPayload::Text { quad_points, .. } => {
+                let mut iter = quad_points.iter().map(NormQuad::bounding_rect);
+                let first = iter.next()?;
+                Some(iter.fold(first, |acc, rect| acc.union(&rect)))
+            }
+            AnchorPayload::Region { norm_rect, .. } => Some(*norm_rect),
+        }
+    }
+}
+
+/// Content fingerprint used to match relocated document files across paths.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DocumentFingerprint {
+    pub file_size: u64,
+    pub head_tail_blake3: String,
+}
+
+/// A registered PDF document in the workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Document {
+    pub id: DocumentId,
+    pub title: String,
+    pub file_path: String,
+    pub page_count: u32,
+    pub fingerprint: DocumentFingerprint,
+    pub created_at_ms: i64,
+}
+
+/// A knowledge card holding an optional immutable excerpt anchor and user Markdown notes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Card {
+    pub id: CardId,
+    pub anchor_id: Option<AnchorId>,
+    pub excerpt_text: String,
+    pub note_markdown: String,
+    pub tags: Vec<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// A node in the mind map forest referencing a [`Card`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MindMapNode {
+    pub id: MindMapNodeId,
+    pub card_id: CardId,
+    pub parent_id: Option<MindMapNodeId>,
+    pub x: f32,
+    pub y: f32,
+    pub collapsed: bool,
+    pub order_index: i32,
+}
+
+/// A directed semantic link from one [`Card`] to another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardLink {
+    pub id: LinkId,
+    pub source_id: CardId,
+    pub target_id: CardId,
+    pub label: Option<String>,
+    pub created_at_ms: i64,
+}
