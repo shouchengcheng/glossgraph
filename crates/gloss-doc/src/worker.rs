@@ -1,0 +1,894 @@
+//! Bounded-queue document worker pool with cooperative cancellation and tile caching.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender, TrySendError};
+use gloss_core::{AnnotationStyle, DocumentFingerprint, DocumentId, MindMapInsertSpec, NormRect};
+
+use crate::backend::{BackendKind, LoadedPdfDocument, PdfEngine};
+use crate::coords::{extract_text_selection, TextSelectionResult};
+use crate::crop::crop_rgba_to_png_blob;
+use crate::error::DocError;
+use crate::fingerprint::{compute_file_fingerprint, find_relocated_file};
+use crate::tile_cache::{RenderedTile, TileCache, TileKey, DEFAULT_TILE_CACHE_MAX_BYTES};
+
+/// Bounded request queue capacity (`cap = 16`) providing backpressure during rapid scrolling.
+pub const RENDER_QUEUE_CAPACITY: usize = 16;
+
+const CROP_RENDER_ZOOM: f32 = 2.0;
+
+/// Cooperative cancellation token attached to queued rendering tasks.
+#[derive(Debug, Clone, Default)]
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancellationToken {
+    /// Creates an active (non-cancelled) token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks this token as cancelled; all cloned handles observe cancellation immediately.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if [`Self::cancel`] has been called on this token or a clone.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+/// Asynchronous requests submitted to [`DocWorkerPool`].
+#[derive(Debug, Clone)]
+pub enum DocRequest {
+    OpenDocument {
+        doc_id: Option<DocumentId>,
+        path: PathBuf,
+    },
+    RenderPage {
+        doc_id: DocumentId,
+        page_idx: u32,
+        zoom: f32,
+        cancel: CancellationToken,
+    },
+    ExtractText {
+        doc_id: DocumentId,
+        page_idx: u32,
+        selection_rect: NormRect,
+        style: AnnotationStyle,
+        mindmap: Option<MindMapInsertSpec>,
+        now_ms: i64,
+    },
+    CropRegion {
+        doc_id: DocumentId,
+        page_idx: u32,
+        norm_rect: NormRect,
+        caption: String,
+        note_markdown: String,
+        mindmap: Option<MindMapInsertSpec>,
+        now_ms: i64,
+    },
+    RelocateScan {
+        doc_id: DocumentId,
+        search_dir: PathBuf,
+        target: DocumentFingerprint,
+    },
+}
+
+/// Asynchronous responses emitted by [`DocWorkerPool`].
+#[derive(Debug, Clone)]
+pub enum DocResponse {
+    DocumentOpened {
+        doc_id: Option<DocumentId>,
+        path: PathBuf,
+        title: String,
+        page_count: u32,
+        fingerprint: DocumentFingerprint,
+        backend: BackendKind,
+    },
+    PageRendered {
+        doc_id: DocumentId,
+        page_idx: u32,
+        zoom_thousandths: u32,
+        width: u32,
+        height: u32,
+        rgba: Arc<[u8]>,
+        cache_hit: bool,
+    },
+    TextExtracted {
+        doc_id: DocumentId,
+        page_idx: u32,
+        style: AnnotationStyle,
+        mindmap: Option<MindMapInsertSpec>,
+        now_ms: i64,
+        selection: TextSelectionResult,
+    },
+    RegionCropped {
+        doc_id: DocumentId,
+        page_idx: u32,
+        norm_rect: NormRect,
+        blob_hash: String,
+        caption: String,
+        note_markdown: String,
+        mindmap: Option<MindMapInsertSpec>,
+        now_ms: i64,
+    },
+    RelocateResult {
+        doc_id: DocumentId,
+        matched_path: Option<PathBuf>,
+    },
+    RequestFailed {
+        context: String,
+        error: String,
+    },
+}
+
+/// Background document worker pool with bounded queue (`cap = 16`), cancellation, and LRU tile cache.
+pub struct DocWorkerPool {
+    req_tx: Option<Sender<DocRequest>>,
+    resp_rx: Receiver<DocResponse>,
+    tile_cache: Arc<Mutex<TileCache>>,
+    backend_kind: BackendKind,
+    backend_status: String,
+    worker_handle: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for DocWorkerPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocWorkerPool")
+            .field("backend_kind", &self.backend_kind)
+            .field("backend_status", &self.backend_status)
+            .field("cache_bytes", &self.cache_bytes())
+            .finish()
+    }
+}
+
+impl DocWorkerPool {
+    /// Spawns a document worker pool storing region crop PNGs in `blob_dir` with a 256 MB tile cache.
+    #[must_use]
+    pub fn new(blob_dir: impl Into<PathBuf>) -> Self {
+        Self::with_max_cache_bytes(blob_dir, DEFAULT_TILE_CACHE_MAX_BYTES)
+    }
+
+    /// Spawns a document worker pool with an explicit LRU tile cache byte limit.
+    #[must_use]
+    pub fn with_max_cache_bytes(blob_dir: impl Into<PathBuf>, max_cache_bytes: usize) -> Self {
+        Self::with_engine(blob_dir, max_cache_bytes, PdfEngine::new())
+    }
+
+    /// Spawns a document worker pool backed by a specific [`PdfEngine`].
+    #[must_use]
+    pub fn with_engine(
+        blob_dir: impl Into<PathBuf>,
+        max_cache_bytes: usize,
+        engine: PdfEngine,
+    ) -> Self {
+        let blob_dir = blob_dir.into();
+        let backend_kind = engine.backend_kind();
+        let backend_status = engine.status_message().to_string();
+        let tile_cache = Arc::new(Mutex::new(TileCache::new(max_cache_bytes)));
+        let worker_cache = Arc::clone(&tile_cache);
+
+        let (req_tx, req_rx) = bounded::<DocRequest>(RENDER_QUEUE_CAPACITY);
+        let (resp_tx, resp_rx) = unbounded::<DocResponse>();
+
+        let worker_handle = thread::Builder::new()
+            .name("gloss-doc-worker".to_string())
+            .spawn(move || {
+                run_worker_loop(req_rx, resp_tx, engine, worker_cache, blob_dir);
+            })
+            .expect("failed to spawn gloss-doc worker thread");
+
+        Self {
+            req_tx: Some(req_tx),
+            resp_rx,
+            tile_cache,
+            backend_kind,
+            backend_status,
+            worker_handle: Some(worker_handle),
+        }
+    }
+
+    /// Non-blocking submission to the bounded request queue (`cap = 16`).
+    ///
+    /// Pre-cancelled [`DocRequest::RenderPage`] requests are dropped cleanly without occupying
+    /// a queue slot. Returns [`DocError::QueueFull`] when the queue is at capacity.
+    pub fn try_submit(&self, req: DocRequest) -> Result<(), DocError> {
+        if let DocRequest::RenderPage { ref cancel, .. } = req {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+        }
+
+        let tx = self.req_tx.as_ref().ok_or(DocError::DocumentNotLoaded)?;
+        match tx.try_send(req) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(DocError::QueueFull),
+            Err(TrySendError::Disconnected(_)) => Err(DocError::DocumentNotLoaded),
+        }
+    }
+
+    /// Non-blocking poll for the next completed [`DocResponse`].
+    #[must_use]
+    pub fn try_recv(&self) -> Option<DocResponse> {
+        self.resp_rx.try_recv().ok()
+    }
+
+    /// Waits up to `timeout` for the next completed [`DocResponse`].
+    #[must_use]
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<DocResponse> {
+        self.resp_rx.recv_timeout(timeout).ok()
+    }
+
+    /// Returns the total heap bytes currently used by cached page tiles.
+    #[must_use]
+    pub fn cache_bytes(&self) -> usize {
+        self.tile_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_bytes()
+    }
+
+    /// Returns the active [`BackendKind`] used by this worker pool.
+    #[must_use]
+    pub fn backend_kind(&self) -> BackendKind {
+        self.backend_kind
+    }
+
+    /// Returns the diagnostic status message for the active backend.
+    #[must_use]
+    pub fn backend_status(&self) -> &str {
+        &self.backend_status
+    }
+}
+
+impl Drop for DocWorkerPool {
+    fn drop(&mut self) {
+        drop(self.req_tx.take());
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn zoom_to_thousandths(zoom: f32) -> u32 {
+    let clamped = if zoom.is_finite() {
+        zoom.clamp(0.05, 16.0)
+    } else {
+        1.0
+    };
+    (clamped * 1000.0).round().max(1.0) as u32
+}
+
+fn title_from_path(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Untitled")
+        .to_string()
+}
+
+fn run_worker_loop(
+    req_rx: Receiver<DocRequest>,
+    resp_tx: Sender<DocResponse>,
+    engine: PdfEngine,
+    tile_cache: Arc<Mutex<TileCache>>,
+    blob_dir: PathBuf,
+) {
+    let mut open_docs: HashMap<DocumentId, Box<dyn LoadedPdfDocument>> = HashMap::new();
+
+    while let Ok(req) = req_rx.recv() {
+        match req {
+            DocRequest::OpenDocument { doc_id, path } => {
+                let response =
+                    match handle_open_document(doc_id, &path, &engine, &tile_cache, &mut open_docs)
+                    {
+                        Ok(resp) => resp,
+                        Err(err) => DocResponse::RequestFailed {
+                            context: format!("open_document({})", path.display()),
+                            error: err.to_string(),
+                        },
+                    };
+                if resp_tx.send(response).is_err() {
+                    break;
+                }
+            }
+            DocRequest::RenderPage {
+                doc_id,
+                page_idx,
+                zoom,
+                cancel,
+            } => {
+                if cancel.is_cancelled() {
+                    continue;
+                }
+                if let Some(response) =
+                    handle_render_page(doc_id, page_idx, zoom, &cancel, &tile_cache, &open_docs)
+                {
+                    if resp_tx.send(response).is_err() {
+                        break;
+                    }
+                }
+            }
+            DocRequest::ExtractText {
+                doc_id,
+                page_idx,
+                selection_rect,
+                style,
+                mindmap,
+                now_ms,
+            } => {
+                let response = match handle_extract_text(
+                    doc_id,
+                    page_idx,
+                    selection_rect,
+                    style,
+                    mindmap,
+                    now_ms,
+                    &open_docs,
+                ) {
+                    Ok(resp) => resp,
+                    Err(err) => DocResponse::RequestFailed {
+                        context: format!("extract_text(doc={doc_id}, page={page_idx})"),
+                        error: err.to_string(),
+                    },
+                };
+                if resp_tx.send(response).is_err() {
+                    break;
+                }
+            }
+            DocRequest::CropRegion {
+                doc_id,
+                page_idx,
+                norm_rect,
+                caption,
+                note_markdown,
+                mindmap,
+                now_ms,
+            } => {
+                let response = match handle_crop_region(
+                    doc_id,
+                    page_idx,
+                    norm_rect,
+                    caption,
+                    note_markdown,
+                    mindmap,
+                    now_ms,
+                    &tile_cache,
+                    &open_docs,
+                    &blob_dir,
+                ) {
+                    Ok(resp) => resp,
+                    Err(err) => DocResponse::RequestFailed {
+                        context: format!("crop_region(doc={doc_id}, page={page_idx})"),
+                        error: err.to_string(),
+                    },
+                };
+                if resp_tx.send(response).is_err() {
+                    break;
+                }
+            }
+            DocRequest::RelocateScan {
+                doc_id,
+                search_dir,
+                target,
+            } => {
+                let response = match find_relocated_file(&search_dir, &target) {
+                    Ok(matched_path) => DocResponse::RelocateResult {
+                        doc_id,
+                        matched_path,
+                    },
+                    Err(err) => DocResponse::RequestFailed {
+                        context: format!("relocate_scan({})", search_dir.display()),
+                        error: err.to_string(),
+                    },
+                };
+                if resp_tx.send(response).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn handle_open_document(
+    doc_id: Option<DocumentId>,
+    path: &Path,
+    engine: &PdfEngine,
+    tile_cache: &Arc<Mutex<TileCache>>,
+    open_docs: &mut HashMap<DocumentId, Box<dyn LoadedPdfDocument>>,
+) -> Result<DocResponse, DocError> {
+    let loaded = engine.open_file(path)?;
+    let fingerprint = compute_file_fingerprint(path)?;
+    let page_count = loaded.page_count();
+    let title = title_from_path(path);
+    let resolved_id = doc_id.unwrap_or_default();
+
+    tile_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .invalidate_doc(resolved_id);
+    open_docs.insert(resolved_id, loaded);
+
+    Ok(DocResponse::DocumentOpened {
+        doc_id: Some(resolved_id),
+        path: path.to_path_buf(),
+        title,
+        page_count,
+        fingerprint,
+        backend: engine.backend_kind(),
+    })
+}
+
+fn handle_render_page(
+    doc_id: DocumentId,
+    page_idx: u32,
+    zoom: f32,
+    cancel: &CancellationToken,
+    tile_cache: &Arc<Mutex<TileCache>>,
+    open_docs: &HashMap<DocumentId, Box<dyn LoadedPdfDocument>>,
+) -> Option<DocResponse> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+
+    let zoom_thousandths = zoom_to_thousandths(zoom);
+    let key = TileKey {
+        doc_id,
+        page_idx,
+        zoom_thousandths,
+    };
+
+    if let Some(hit) = tile_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+    {
+        return Some(DocResponse::PageRendered {
+            doc_id,
+            page_idx,
+            zoom_thousandths,
+            width: hit.width,
+            height: hit.height,
+            rgba: hit.rgba,
+            cache_hit: true,
+        });
+    }
+
+    let Some(doc) = open_docs.get(&doc_id) else {
+        return Some(DocResponse::RequestFailed {
+            context: format!("render_page(doc={doc_id}, page={page_idx})"),
+            error: DocError::DocumentNotLoaded.to_string(),
+        });
+    };
+
+    if cancel.is_cancelled() {
+        return None;
+    }
+
+    let rendered = match doc.render_page(page_idx, zoom) {
+        Ok(r) => r,
+        Err(err) => {
+            return Some(DocResponse::RequestFailed {
+                context: format!("render_page(doc={doc_id}, page={page_idx})"),
+                error: err.to_string(),
+            });
+        }
+    };
+
+    if cancel.is_cancelled() {
+        return None;
+    }
+
+    let tile = RenderedTile {
+        width: rendered.width,
+        height: rendered.height,
+        rgba: Arc::clone(&rendered.rgba),
+    };
+    tile_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, tile);
+
+    Some(DocResponse::PageRendered {
+        doc_id,
+        page_idx,
+        zoom_thousandths,
+        width: rendered.width,
+        height: rendered.height,
+        rgba: rendered.rgba,
+        cache_hit: false,
+    })
+}
+
+fn handle_extract_text(
+    doc_id: DocumentId,
+    page_idx: u32,
+    selection_rect: NormRect,
+    style: AnnotationStyle,
+    mindmap: Option<MindMapInsertSpec>,
+    now_ms: i64,
+    open_docs: &HashMap<DocumentId, Box<dyn LoadedPdfDocument>>,
+) -> Result<DocResponse, DocError> {
+    let valid_rect = NormRect::new(
+        selection_rect.x,
+        selection_rect.y,
+        selection_rect.width,
+        selection_rect.height,
+    )
+    .map_err(|err| DocError::InvalidNormRect(err.to_string()))?;
+
+    let doc = open_docs.get(&doc_id).ok_or(DocError::DocumentNotLoaded)?;
+    let chars = doc.extract_chars(page_idx)?;
+    let selection = extract_text_selection(&chars, valid_rect).ok_or_else(|| {
+        DocError::InvalidNormRect("no characters matched selection rectangle".to_string())
+    })?;
+
+    Ok(DocResponse::TextExtracted {
+        doc_id,
+        page_idx,
+        style,
+        mindmap,
+        now_ms,
+        selection,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_crop_region(
+    doc_id: DocumentId,
+    page_idx: u32,
+    norm_rect: NormRect,
+    caption: String,
+    note_markdown: String,
+    mindmap: Option<MindMapInsertSpec>,
+    now_ms: i64,
+    tile_cache: &Arc<Mutex<TileCache>>,
+    open_docs: &HashMap<DocumentId, Box<dyn LoadedPdfDocument>>,
+    blob_dir: &Path,
+) -> Result<DocResponse, DocError> {
+    let valid_rect = NormRect::new(norm_rect.x, norm_rect.y, norm_rect.width, norm_rect.height)
+        .map_err(|err| DocError::InvalidNormRect(err.to_string()))?;
+
+    let doc = open_docs.get(&doc_id).ok_or(DocError::DocumentNotLoaded)?;
+
+    let zoom_thousandths = zoom_to_thousandths(CROP_RENDER_ZOOM);
+    let key = TileKey {
+        doc_id,
+        page_idx,
+        zoom_thousandths,
+    };
+
+    let (width, height, rgba) = {
+        let cached = tile_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key);
+        if let Some(tile) = cached {
+            (tile.width, tile.height, tile.rgba)
+        } else {
+            let rendered = doc.render_page(page_idx, CROP_RENDER_ZOOM)?;
+            (rendered.width, rendered.height, rendered.rgba)
+        }
+    };
+
+    let blob = crop_rgba_to_png_blob(&rgba, width, height, valid_rect, blob_dir)?;
+
+    Ok(DocResponse::RegionCropped {
+        doc_id,
+        page_idx,
+        norm_rect: valid_rect,
+        blob_hash: blob.hash,
+        caption,
+        note_markdown,
+        mindmap,
+        now_ms,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::mpsc;
+
+    use gloss_core::{AnnotationColor, NormRect};
+
+    use crate::backend::{create_minimal_test_pdf, PageMetrics, PdfBackend, RenderedPage};
+    use crate::coords::CharBox;
+    use crate::crop::load_blob_rgba;
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gloss-doc-{tag}-{}-{}",
+            std::process::id(),
+            DocumentId::new()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    struct BlockingMockBackend {
+        started_tx: mpsc::Sender<()>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl PdfBackend for BlockingMockBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::FallbackPureRust
+        }
+
+        fn open_file(&self, _path: &Path) -> Result<Box<dyn LoadedPdfDocument>, DocError> {
+            let _ = self.started_tx.send(());
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            Ok(Box::new(MockDoc))
+        }
+    }
+
+    struct MockDoc;
+    impl LoadedPdfDocument for MockDoc {
+        fn page_count(&self) -> u32 {
+            1
+        }
+        fn page_metrics(&self, _page_idx: u32) -> Result<PageMetrics, DocError> {
+            Ok(PageMetrics {
+                width_pt: 100.0,
+                height_pt: 100.0,
+            })
+        }
+        fn render_page(&self, _page_idx: u32, _zoom: f32) -> Result<RenderedPage, DocError> {
+            Ok(RenderedPage {
+                width: 100,
+                height: 100,
+                rgba: Arc::from(vec![255u8; 100 * 100 * 4]),
+            })
+        }
+        fn extract_chars(&self, _page_idx: u32) -> Result<Vec<CharBox>, DocError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn worker_drops_precancelled_and_enforces_bounded_queue_capacity_16() {
+        let dir = temp_test_dir("worker-cap");
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mock = BlockingMockBackend {
+            started_tx,
+            release_rx: Mutex::new(Some(release_rx)),
+        };
+        let engine = PdfEngine::with_backend(Box::new(mock), "blocking mock");
+        let pool = DocWorkerPool::with_engine(&dir, DEFAULT_TILE_CACHE_MAX_BYTES, engine);
+
+        let dummy_pdf = dir.join("dummy.pdf");
+        fs::write(&dummy_pdf, create_minimal_test_pdf(&["Mock page"])).unwrap();
+
+        let doc_id = DocumentId::new();
+        // Job 0 blocks the worker inside open_file
+        pool.try_submit(DocRequest::OpenDocument {
+            doc_id: Some(doc_id),
+            path: dummy_pdf,
+        })
+        .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Pre-cancelled requests are dropped cleanly without taking queue slots
+        for _ in 0..5 {
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            pool.try_submit(DocRequest::RenderPage {
+                doc_id,
+                page_idx: 0,
+                zoom: 1.0,
+                cancel,
+            })
+            .unwrap();
+        }
+
+        // Fill all 16 bounded queue slots
+        let mut active_tokens = Vec::new();
+        for _ in 0..RENDER_QUEUE_CAPACITY {
+            let cancel = CancellationToken::new();
+            pool.try_submit(DocRequest::RenderPage {
+                doc_id,
+                page_idx: 0,
+                zoom: 1.0,
+                cancel: cancel.clone(),
+            })
+            .unwrap();
+            active_tokens.push(cancel);
+        }
+
+        // 17th submission must fail with QueueFull
+        let overflow_cancel = CancellationToken::new();
+        let overflow_res = pool.try_submit(DocRequest::RenderPage {
+            doc_id,
+            page_idx: 0,
+            zoom: 1.0,
+            cancel: overflow_cancel,
+        });
+        assert!(matches!(overflow_res, Err(DocError::QueueFull)));
+
+        // Cancel all 16 queued requests before unblocking worker
+        for token in active_tokens {
+            token.cancel();
+        }
+        let _ = release_tx.send(());
+
+        // Expect DocumentOpened, and ZERO PageRendered messages for cancelled tokens
+        let first = pool.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(first, DocResponse::DocumentOpened { .. }));
+        assert!(pool.recv_timeout(Duration::from_millis(100)).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_end_to_end_open_render_extract_crop_and_relocate() {
+        let dir = temp_test_dir("worker-e2e");
+        let blob_dir = dir.join("blobs");
+        let docs_dir = dir.join("docs");
+        fs::create_dir_all(&docs_dir).unwrap();
+
+        let pdf_path = docs_dir.join("paper.pdf");
+        let pdf_bytes = create_minimal_test_pdf(&["GlossGraph Research\nSecond line"]);
+        fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+        let pool = DocWorkerPool::with_engine(
+            &blob_dir,
+            DEFAULT_TILE_CACHE_MAX_BYTES,
+            PdfEngine::fallback_only(),
+        );
+        assert_eq!(pool.backend_kind(), BackendKind::FallbackPureRust);
+        assert!(!pool.backend_status().is_empty());
+
+        let doc_id = DocumentId::new();
+        pool.try_submit(DocRequest::OpenDocument {
+            doc_id: Some(doc_id),
+            path: pdf_path.clone(),
+        })
+        .unwrap();
+
+        let opened = pool.recv_timeout(Duration::from_secs(2)).unwrap();
+        let fp = match opened {
+            DocResponse::DocumentOpened {
+                doc_id: opened_id,
+                title,
+                page_count,
+                fingerprint,
+                backend,
+                ..
+            } => {
+                assert_eq!(opened_id, Some(doc_id));
+                assert_eq!(title, "paper");
+                assert_eq!(page_count, 1);
+                assert_eq!(backend, BackendKind::FallbackPureRust);
+                fingerprint
+            }
+            other => panic!("unexpected response: {other:?}"),
+        };
+
+        // Pre-cancelled render emits nothing
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+        pool.try_submit(DocRequest::RenderPage {
+            doc_id,
+            page_idx: 0,
+            zoom: 1.0,
+            cancel: pre_cancel,
+        })
+        .unwrap();
+        assert!(pool.recv_timeout(Duration::from_millis(60)).is_none());
+
+        // First render -> cache miss, populates LRU cache
+        pool.try_submit(DocRequest::RenderPage {
+            doc_id,
+            page_idx: 0,
+            zoom: 1.0,
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+        match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+            DocResponse::PageRendered {
+                cache_hit,
+                width,
+                height,
+                rgba,
+                zoom_thousandths,
+                ..
+            } => {
+                assert!(!cache_hit);
+                assert_eq!(zoom_thousandths, 1000);
+                assert_eq!(width, 612);
+                assert_eq!(height, 792);
+                assert_eq!(rgba.len(), 612 * 792 * 4);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert!(pool.cache_bytes() > 0);
+
+        // Second render -> cache hit
+        pool.try_submit(DocRequest::RenderPage {
+            doc_id,
+            page_idx: 0,
+            zoom: 1.0,
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+        match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+            DocResponse::PageRendered { cache_hit, .. } => assert!(cache_hit),
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // ExtractText
+        pool.try_submit(DocRequest::ExtractText {
+            doc_id,
+            page_idx: 0,
+            selection_rect: NormRect::new(0.05, 0.03, 0.6, 0.12).unwrap(),
+            style: AnnotationStyle::Highlight {
+                color: AnnotationColor::Yellow,
+            },
+            mindmap: None,
+            now_ms: 42,
+        })
+        .unwrap();
+        match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+            DocResponse::TextExtracted { selection, .. } => {
+                assert_eq!(selection.text, "GlossGraph Research\nSecond line");
+                assert_eq!(selection.quads.len(), 2);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // CropRegion
+        pool.try_submit(DocRequest::CropRegion {
+            doc_id,
+            page_idx: 0,
+            norm_rect: NormRect::new(0.1, 0.04, 0.3, 0.08).unwrap(),
+            caption: "Title crop".to_string(),
+            note_markdown: "Note".to_string(),
+            mindmap: None,
+            now_ms: 99,
+        })
+        .unwrap();
+        match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+            DocResponse::RegionCropped { blob_hash, .. } => {
+                let (cw, ch, rgba) = load_blob_rgba(&blob_dir, &blob_hash).unwrap();
+                assert!(cw > 0 && ch > 0);
+                assert_eq!(rgba.len(), (cw * ch * 4) as usize);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // RelocateScan
+        let moved_path = docs_dir.join("moved_paper.pdf");
+        fs::rename(&pdf_path, &moved_path).unwrap();
+        pool.try_submit(DocRequest::RelocateScan {
+            doc_id,
+            search_dir: dir.clone(),
+            target: fp,
+        })
+        .unwrap();
+        match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+            DocResponse::RelocateResult { matched_path, .. } => {
+                assert_eq!(matched_path, Some(moved_path));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        drop(pool);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
