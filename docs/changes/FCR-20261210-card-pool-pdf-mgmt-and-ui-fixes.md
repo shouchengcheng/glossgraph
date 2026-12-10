@@ -1,7 +1,7 @@
 # [FCR-20261210-card-pool-pdf-mgmt-and-ui-fixes] 卡片库彻底删除、PDF 框选调整、脑图截图渲染、浮层防裁切与文档库管理
 
 - **日期**：2026-12-10
-- **状态**：Draft
+- **状态**：Completed
 - **关联模块**：`gloss-core` / `gloss-storage` / `gloss-doc` / `gloss-graph` / `gloss-ui` / `gloss-app`
 
 ---
@@ -72,17 +72,21 @@
 ---
 
 ## 3. 验证记录（Verification）
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] `cargo test --workspace`
-- [ ] Phase 3 双重门禁审计（工程红线 + Apple HIG/60FPS/防裁切）
-- **核心测试用例规划（待 Phase 2/3 执行填报）**：
-  1. `gloss-core`：`DeleteCardPermanently` 级联删除与原子 Undo/Redo、`UpdateRegionAnchorRect` 与原子 Undo/Redo、`SetCardsColor` 同步 `Region` 锚点颜色、`ReparentMindMapNode` 兄弟 `order_index` 重排、`RemoveDocument` 级联清理（含跨文档合并卡片保护）。
-  2. `gloss-storage`：`DeleteCardPermanently`、`UpdateRegionAnchorRect`、`RemoveDocument` 单事务落盘与重启恢复一致性测试。
-  3. `gloss-doc`：`RecropRegionAnchor` 异步重裁新哈希、`CloseDocument` 卸载并淘汰对应文档 LRU 瓦片缓存测试。
-  4. `gloss-graph`：同级前后插入索引计算与防环校验单元测试。
-  5. `gloss-ui`：`clamp_to_viewport` 边界钳制单元测试（上下左右越界与超宽/超高视口）、8 控制柄拖拽几何计算、脑图拖拽上/中/下热区判定、帮助面板 `F1`/`Shift+?` 与 `Esc`、文档库管理统计与删除确认流无头测试。
-  6. `gloss-app`：端到端闭环集成测试覆盖卡片彻底删除+撤销、PDF 区域重裁刷新截图哈希、脑图节点按 `card_id` 缓存纹理、删除 PDF 清理数据库与缓存并安全切换当前文档。
+- [x] `cargo fmt --all -- --check`（本地 & Windows CI 通过）
+- [x] `cargo clippy --workspace --all-targets -- -D warnings`（本地 & Windows CI 零警告通过）
+- [x] `cargo test --workspace`（本地 & Windows CI 全部通过：**109 passed, 0 failed, 0 ignored**）
+- [x] Phase 3 双重门禁审计（全库零 `unsafe`、`crates/gloss-ui` 零硬编码色/圆角、零主线程阻塞 I/O）
+- **各 Crate 测试结果**：
+  1. `gloss-core`（23 passed）：覆盖 `DeleteCardPermanently`、`UpdateRegionAnchorRect`、`SetCardsColor` 区域同步、`ReparentMindMapNode` 连续 `order_index` 重排、`RemoveDocument`（含跨文档合并卡片保护与影响计数）及全部原子 Undo/Redo。
+  2. `gloss-storage`（14 passed：3 unit + 11 integration）：覆盖单事务 `DeleteCardPermanently` + `Undo`/`Redo`、`UpdateRegionAnchorRect`、`RemoveDocument` 落盘与重启恢复一致性。
+  3. `gloss-doc`（17 passed：14 unit + 3 integration）：覆盖 `RecropRegionAnchor` 异步重裁新哈希与 `CloseDocument` 卸载句柄并清零对应文档 LRU 瓦片缓存。
+  4. `gloss-graph`（17 passed）：覆盖 `SiblingInsertSlot` 兄弟插入索引计算与防环校验。
+  5. `gloss-ui`（28 passed）：覆盖 `clamp_to_viewport` 四边及超限视口钳制、8 控制柄拖拽几何、脑图拖拽上/中/下热区判定、`compute_mindmap_node_size` 240pt 限宽等比计算、帮助速查面板与文档库管理无头渲染及 `Esc` 退出。
+  6. `gloss-app`（10 passed：6 unit + 4 E2E integration）：覆盖按 `card_id` 缓存 GPU 纹理、区域重裁刷新哈希、卡片彻底删除+撤销、拖拽排序持久化与删除 PDF 级联清理并自动切换文档（本地原 PDF 文件完好）。
+- **Windows 自动构建与 Releases 验证**：
+  - **Workflow Run**：https://github.com/shouchengcheng/glossgraph/actions/runs/48517738736 （`windows-latest` / `x86_64-pc-windows-msvc`，耗时 `2m54s`，全步骤通过）
+  - **Published Release**：https://github.com/shouchengcheng/glossgraph/releases/tag/latest （Tag: `latest`，基于提交 `7e5f4a4`）
+  - **产物**：`glossgraph-windows-x86_64.zip`（`10,605,292` bytes，纯 Rust 零 DLL）、`gloss-app-windows-x86_64.exe`（`24,656,384` bytes）、`SHA256SUMS.txt`（`193` bytes）。
 
 ## 4. 回溯与回滚指引（Rollback）
 本次变更零 SQLite Schema 版本升级（沿用 Schema v2，`Region.color` 向后兼容）。如需回滚，直接 `git revert` 对应提交即可无损恢复至前一基线（`d5ee490`）。
