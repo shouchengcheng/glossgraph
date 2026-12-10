@@ -96,7 +96,9 @@ pub fn filter_palette_cards<'a>(
             if q.is_empty() {
                 return true;
             }
-            card.excerpt_text.to_lowercase().contains(&q)
+            card.display_label().to_lowercase().contains(&q)
+                || card.seq_label().to_lowercase().contains(&q)
+                || card.excerpt_text.to_lowercase().contains(&q)
                 || card.note_markdown.to_lowercase().contains(&q)
                 || card.tags.iter().any(|t| t.to_lowercase().contains(&q))
         })
@@ -314,12 +316,19 @@ pub fn render_command_palette(
                                 let idx = commands.len() + offset;
                                 let is_selected = local.command_palette_selected_idx == idx;
                                 let in_deg = vm.link_index.in_degree(card.id);
-                                let title = {
-                                    let t = truncate_preview(&card.excerpt_text, 28);
-                                    if t.is_empty() {
-                                        "未命名卡片".to_owned()
-                                    } else {
-                                        t
+                                let title = match card.custom_title_trimmed() {
+                                    Some(custom) => format!(
+                                        "{} {}",
+                                        card.seq_label(),
+                                        truncate_preview(custom, 24)
+                                    ),
+                                    None => {
+                                        let excerpt = truncate_preview(&card.excerpt_text, 24);
+                                        if excerpt.is_empty() {
+                                            card.display_label()
+                                        } else {
+                                            format!("{} {}", card.seq_label(), excerpt)
+                                        }
                                     }
                                 };
 
@@ -468,6 +477,7 @@ mod tests {
         let links = LinkIndex::rebuild(state.snapshot());
         let empty_region_tex = std::collections::HashMap::new();
         let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
         let vm = UiViewModel {
             snapshot: state.snapshot(),
             forest: &forest,
@@ -475,12 +485,17 @@ mod tests {
             active_doc_id: None,
             active_page_idx: 0,
             active_page_size_pt: None,
+            active_doc_page_sizes_pt: &[],
             fit_to_width: true,
             zoom: 1.0,
             active_page_texture: None,
+            active_page_textures: &empty_page_tex,
             region_preview: None,
             card_region_textures: &empty_region_tex,
             doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
             focused_anchor_id: None,
             selected_card_id: Some(card_a),
             selected_node_id: None,

@@ -110,6 +110,50 @@ pub fn render_doc_library_overlay(
                     ui.add(egui::Separator::default().horizontal());
                     ui.add_space(theme::SPACE_SM);
 
+                    // Current vault folder bar
+                    theme::card_group_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new("当前 PDF 工作文件夹")
+                                        .size(theme::FONT_CAPTION)
+                                        .color(theme::TEXT_TERTIARY),
+                                );
+                                let folder_display = vm
+                                    .vault_dir_path
+                                    .or(vm.vault_dir_name)
+                                    .unwrap_or("尚未选择工作文件夹");
+                                ui.label(
+                                    egui::RichText::new(truncate_preview(folder_display, 44))
+                                        .size(theme::FONT_BODY)
+                                        .color(theme::TEXT_PRIMARY),
+                                )
+                                .on_hover_text(folder_display);
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("刷新扫描")
+                                        .on_hover_text("后台重新扫描当前工作文件夹中的 PDF 文件")
+                                        .clicked()
+                                    {
+                                        intents.push(UiIntent::RefreshVaultFolder);
+                                    }
+                                    if ui
+                                        .small_button("切换文件夹")
+                                        .on_hover_text("选择或切换本地 PDF 工作文件夹")
+                                        .clicked()
+                                    {
+                                        intents.push(UiIntent::RequestOpenVaultFolderDialog);
+                                    }
+                                },
+                            );
+                        });
+                    });
+                    ui.add_space(theme::SPACE_SM);
+
                     // In-panel delete confirmation card
                     if let Some(pending_id) = local.pending_delete_doc_id {
                         if let Some(doc) = vm.snapshot.documents.get(&pending_id) {
@@ -134,15 +178,26 @@ pub fn render_doc_library_overlay(
                                     ui.add_space(theme::SPACE_XS);
                                     ui.label(
                                         egui::RichText::new(format!(
-                                            "将同时清理 {anchors} 条原文摘录锚点与 {cards} 张关联卡片（不会删除电脑本地原始 PDF 文件）。"
+                                            "将同时清理 {anchors} 条原文摘录锚点与 {cards} 张关联卡片。"
                                         ))
                                         .size(theme::FONT_BODY)
                                         .color(theme::TEXT_SECONDARY),
+                                    );
+                                    ui.add_space(theme::SPACE_XS);
+                                    ui.checkbox(
+                                        &mut local.delete_doc_move_to_trash,
+                                        "同时将本地 PDF 文件移入回收目录（.glossgraph/trash/）",
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("未勾选时不会删除电脑本地原始 PDF 文件")
+                                            .size(theme::FONT_CAPTION)
+                                            .color(theme::TEXT_TERTIARY),
                                     );
                                     ui.add_space(theme::SPACE_SM);
                                     ui.horizontal(|ui| {
                                         if ui.button("取消").clicked() {
                                             local.pending_delete_doc_id = None;
+                                            local.delete_doc_move_to_trash = false;
                                         }
                                         let confirm_btn = egui::Button::new(
                                             egui::RichText::new("确认移除")
@@ -154,8 +209,10 @@ pub fn render_doc_library_overlay(
                                         if ui.add(confirm_btn).clicked() {
                                             intents.push(UiIntent::RemoveDocument {
                                                 doc_id: pending_id,
+                                                move_to_trash: local.delete_doc_move_to_trash,
                                             });
                                             local.pending_delete_doc_id = None;
+                                            local.delete_doc_move_to_trash = false;
                                         }
                                     });
                                 });
@@ -231,6 +288,19 @@ pub fn render_doc_library_overlay(
                                                                 .color(theme::STATUS_WARNING),
                                                         );
                                                     }
+                                                    if let Some(rel) = doc
+                                                        .relative_path
+                                                        .as_deref()
+                                                        .filter(|p| p.contains('/'))
+                                                    {
+                                                        ui.label(
+                                                            egui::RichText::new(truncate_preview(
+                                                                rel, 26,
+                                                            ))
+                                                            .size(theme::FONT_CAPTION)
+                                                            .color(theme::TEXT_TERTIARY),
+                                                        );
+                                                    }
                                                 });
                                             });
 
@@ -245,11 +315,12 @@ pub fn render_doc_library_overlay(
                                                     if ui
                                                         .add(del_btn)
                                                         .on_hover_text(
-                                                            "从文档库移除该 PDF（不删除本地原文件）",
+                                                            "移除文档记录（可选将本地 PDF 移入回收目录）",
                                                         )
                                                         .clicked()
                                                     {
                                                         local.pending_delete_doc_id = Some(doc.id);
+                                                        local.delete_doc_move_to_trash = false;
                                                     }
 
                                                     if ui

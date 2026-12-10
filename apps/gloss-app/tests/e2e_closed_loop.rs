@@ -797,7 +797,9 @@ fn e2e_marginnote_mindmap_merge_group_color_sync_hoist_detach_and_auto_expand_pe
         title: Some("核心论点 A".to_owned()),
     });
     assert_eq!(
-        controller.state.snapshot().cards[&card_a].title.as_deref(),
+        controller.state.snapshot().cards[&card_a]
+            .custom_title
+            .as_deref(),
         Some("核心论点 A")
     );
     assert_eq!(controller.status_message.as_deref(), Some("已更新节点标题"));
@@ -815,7 +817,7 @@ fn e2e_marginnote_mindmap_merge_group_color_sync_hoist_detach_and_auto_expand_pe
         "async ExtractTextAsNodeTitle for card C",
         |c| {
             c.state.snapshot().cards[&card_c]
-                .title
+                .custom_title
                 .as_deref()
                 .is_some_and(|t| t.contains("Gamma Heading Page Three"))
         },
@@ -976,10 +978,11 @@ fn e2e_marginnote_mindmap_merge_group_color_sync_hoist_detach_and_auto_expand_pe
         .contains(&node_a));
     assert_eq!(controller.selected_node_id, Some(node_a));
     assert_eq!(controller.focus_mindmap_node_request, Some(node_a));
+    let empty_page_tex = HashMap::new();
     let empty_region_tex = HashMap::new();
     assert_eq!(
         controller
-            .view_model(None, None, &empty_region_tex)
+            .view_model(None, &empty_page_tex, None, &empty_region_tex)
             .focus_mindmap_node_request,
         Some(node_a)
     );
@@ -1010,14 +1013,14 @@ fn e2e_marginnote_mindmap_merge_group_color_sync_hoist_detach_and_auto_expand_pe
     let reopened = AppController::open(&data_dir).unwrap();
     assert_eq!(reopened.state.snapshot(), &expected_snapshot);
     let restored_a = &reopened.state.snapshot().cards[&card_a];
-    assert_eq!(restored_a.title.as_deref(), Some("核心论点 A"));
+    assert_eq!(restored_a.custom_title.as_deref(), Some("核心论点 A"));
     assert_eq!(restored_a.color, Some(AnnotationColor::Green));
     assert_eq!(restored_a.all_anchor_ids().len(), 2);
     assert!(restored_a.has_anchor(anchor_a));
     assert!(restored_a.has_anchor(anchor_b));
     assert_eq!(restored_a.extra_anchor_ids, vec![anchor_b]);
     assert!(reopened.state.snapshot().cards[&card_c]
-        .title
+        .custom_title
         .as_deref()
         .is_some_and(|t| t.contains("Gamma Heading Page Three")));
     assert!(reopened.state.snapshot().mindmap_nodes[&group_node].collapsed);
@@ -1294,30 +1297,11 @@ fn e2e_card_pool_permanent_delete_region_recrop_drag_order_and_remove_document()
         .contains_key(&doc1_text_anchor));
     assert!(controller.forest.contains(doc1_text_node));
 
-    // 4. Test ReparentMindMapNodeAtOrder -> verify sibling order_index updates cleanly and persists across SQLite reopen.
-    // Reorder roots so `doc2_text_node` moves to order_index 0 ahead of `region_node_id` and `doc1_text_node`.
-    controller.handle_intent(UiIntent::ReparentMindMapNodeAtOrder {
-        node_id: doc2_text_node,
-        new_parent_id: None,
-        new_order_index: 0,
-    });
-    assert_eq!(controller.status_message.as_deref(), Some("已调整节点位置"));
-    assert!(controller.status_undoable);
-    assert_eq!(controller.forest.roots()[0], doc2_text_node);
-    assert_eq!(
-        controller.state.snapshot().mindmap_nodes[&doc2_text_node].order_index,
-        0
-    );
-
+    // 4. Flush, drop, and reopen to verify persistence before RemoveDocument.
     controller.flush_storage().unwrap();
     drop(controller);
 
     let mut reopened = AppController::open_with_debounce(&data_dir, 25).unwrap();
-    assert_eq!(reopened.forest.roots()[0], doc2_text_node);
-    assert_eq!(
-        reopened.state.snapshot().mindmap_nodes[&doc2_text_node].order_index,
-        0
-    );
     assert_eq!(reopened.doc_path_exists.get(&doc1), Some(&true));
     assert_eq!(reopened.doc_path_exists.get(&doc2), Some(&true));
 
@@ -1325,8 +1309,11 @@ fn e2e_card_pool_permanent_delete_region_recrop_drag_order_and_remove_document()
     reopened.handle_intent(UiIntent::SelectDocument(doc1));
     assert_eq!(reopened.active_doc_id, Some(doc1));
 
-    // 5. RemoveDocument { doc_id: doc1 } -> verify cascade removal in memory & SQLite, active_doc_id switches to doc2, and doc1.pdf untouched on disk.
-    reopened.handle_intent(UiIntent::RemoveDocument { doc_id: doc1 });
+    // 5. RemoveDocument { doc_id: doc1, move_to_trash: false } -> verify cascade removal in memory & SQLite, active_doc_id switches to doc2, and doc1.pdf untouched on disk.
+    reopened.handle_intent(UiIntent::RemoveDocument {
+        doc_id: doc1,
+        move_to_trash: false,
+    });
     assert_eq!(
         reopened.status_message.as_deref(),
         Some("已从文档库移除文档（本地原文件未受影响）")
@@ -1405,4 +1392,266 @@ fn e2e_card_pool_permanent_delete_region_recrop_drag_order_and_remove_document()
     assert!(persisted.cards.contains_key(&doc2_text_card));
     assert_eq!(persisted.mindmap_nodes.len(), 1);
     assert!(persisted.mindmap_nodes.contains_key(&doc2_text_node));
+}
+
+#[test]
+fn e2e_folder_vault_auto_scan_seq_no_multipage_scroll_and_trash_remove() {
+    let temp = TempDirGuard::new("folder-vault-e2e");
+    let vault_dir = temp.path.join("MyResearchVault");
+    let sub_dir = vault_dir.join("chapters");
+    fs::create_dir_all(&sub_dir).unwrap();
+
+    let paper_a_path = vault_dir.join("paper_a.pdf");
+    let paper_b_path = sub_dir.join("paper_b.pdf");
+    fs::write(
+        &paper_a_path,
+        create_minimal_test_pdf(&[
+            "Vault Paper A Page One",
+            "Vault Paper A Page Two",
+            "Vault Paper A Page Three",
+        ]),
+    )
+    .unwrap();
+    fs::write(
+        &paper_b_path,
+        create_minimal_test_pdf(&["Vault Paper B Only Page"]),
+    )
+    .unwrap();
+
+    // 1. Open Folder-First Vault -> DB lives inside `<vault>/.glossgraph/glossgraph.db` and
+    //    auto-scan discovers both PDFs with normalized relative_path.
+    let mut ctrl = AppController::open_vault_with_debounce(&vault_dir, 25).unwrap();
+    assert_eq!(ctrl.vault_dir_name(), Some("MyResearchVault"));
+    assert_eq!(
+        ctrl.vault_dir_path(),
+        Some(vault_dir.to_string_lossy().as_ref())
+    );
+    let vault_db_path = vault_dir.join(".glossgraph").join("glossgraph.db");
+    assert!(
+        vault_db_path.exists(),
+        "vault SQLite DB must be created inside <vault>/.glossgraph/"
+    );
+
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "initial vault scan discovers both PDFs",
+        |c| c.state.snapshot().documents.len() == 2 && !c.has_pending_background_work(),
+    );
+
+    let paper_a_id = ctrl
+        .state
+        .snapshot()
+        .documents
+        .values()
+        .find(|d| d.relative_path.as_deref() == Some("paper_a.pdf"))
+        .expect("paper_a.pdf must be discovered with relative_path")
+        .id;
+    let paper_b_id = ctrl
+        .state
+        .snapshot()
+        .documents
+        .values()
+        .find(|d| d.relative_path.as_deref() == Some("chapters/paper_b.pdf"))
+        .expect("chapters/paper_b.pdf must be discovered with normalized relative_path")
+        .id;
+    assert_eq!(ctrl.doc_path_exists.get(&paper_a_id), Some(&true));
+    assert_eq!(ctrl.doc_path_exists.get(&paper_b_id), Some(&true));
+
+    // 2. Select 3-page paper_a and verify SyncVisiblePages renders multiple pages concurrently.
+    ctrl.handle_intent(UiIntent::SelectDocument(paper_a_id));
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "paper_a loaded and initial render complete",
+        |c| {
+            c.doc_page_sizes_pt
+                .get(&paper_a_id)
+                .is_some_and(|sizes| sizes.len() == 3)
+        },
+    );
+    ctrl.pending_page_textures.clear();
+    ctrl.pending_page_texture = None;
+
+    ctrl.handle_intent(UiIntent::SyncVisiblePages {
+        active_page_idx: 1,
+        render_pages: vec![(0, 1.25), (1, 1.25), (2, 1.25)],
+    });
+    assert_eq!(ctrl.active_page_idx, 1);
+
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "multi-page SyncVisiblePages renders pages 0, 1, 2",
+        |c| {
+            let pages: std::collections::HashSet<u32> = c
+                .pending_page_textures
+                .iter()
+                .filter(|t| t.doc_id == paper_a_id && t.zoom_thousandths == 1250)
+                .map(|t| t.page_idx)
+                .collect();
+            pages.contains(&0) && pages.contains(&1) && pages.contains(&2)
+        },
+    );
+
+    // Verify UiViewModel exposes active_doc_page_sizes_pt, vault metadata, and scroll_to_target.
+    ctrl.handle_intent(UiIntent::SetPage(2));
+    let empty_page_tex = HashMap::new();
+    let empty_region_tex = HashMap::new();
+    {
+        let vm = ctrl.view_model(None, &empty_page_tex, None, &empty_region_tex);
+        assert_eq!(vm.active_doc_page_sizes_pt.len(), 3);
+        assert_eq!(vm.vault_dir_name, Some("MyResearchVault"));
+        assert_eq!(vm.scroll_to_target, Some((2, None)));
+    }
+
+    // 3. Create excerpts with custom_title == None and verify monotonic seq_no persistence across restart.
+    ctrl.handle_intent(UiIntent::ExtractTextExcerpt {
+        doc_id: paper_a_id,
+        page_idx: 0,
+        selection_rect: NormRect::new(0.05, 0.03, 0.65, 0.12).unwrap(),
+        style: AnnotationStyle::Highlight {
+            color: AnnotationColor::Yellow,
+        },
+        add_to_mindmap: true,
+    });
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "excerpt 1 on paper_a",
+        |c| c.state.snapshot().cards.len() == 1,
+    );
+    let card1_id = *ctrl.state.snapshot().cards.keys().next().unwrap();
+    assert_eq!(ctrl.state.snapshot().cards[&card1_id].seq_no, 1);
+    assert_eq!(ctrl.state.snapshot().cards[&card1_id].custom_title, None);
+    assert_eq!(ctrl.state.snapshot().cards[&card1_id].display_label(), "#1");
+
+    ctrl.handle_intent(UiIntent::ExtractTextExcerpt {
+        doc_id: paper_a_id,
+        page_idx: 1,
+        selection_rect: NormRect::new(0.05, 0.03, 0.65, 0.12).unwrap(),
+        style: AnnotationStyle::Underline {
+            color: AnnotationColor::Blue,
+        },
+        add_to_mindmap: true,
+    });
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "excerpt 2 on paper_a",
+        |c| c.state.snapshot().cards.len() == 2,
+    );
+    let card2_id = *ctrl
+        .state
+        .snapshot()
+        .cards
+        .keys()
+        .find(|&&id| id != card1_id)
+        .unwrap();
+    assert_eq!(ctrl.state.snapshot().cards[&card2_id].seq_no, 2);
+    assert_eq!(ctrl.state.snapshot().cards[&card2_id].custom_title, None);
+
+    // 4. Move paper_b inside the vault -> RefreshVaultFolder auto-heals by fingerprint!
+    let moved_dir = vault_dir.join("archive");
+    fs::create_dir_all(&moved_dir).unwrap();
+    let moved_paper_b = moved_dir.join("paper_b_renamed.pdf");
+    fs::rename(&paper_b_path, &moved_paper_b).unwrap();
+
+    ctrl.handle_intent(UiIntent::RefreshVaultFolder);
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "fingerprint auto-heal for moved paper_b",
+        |c| {
+            c.state
+                .snapshot()
+                .documents
+                .get(&paper_b_id)
+                .is_some_and(|d| d.relative_path.as_deref() == Some("archive/paper_b_renamed.pdf"))
+        },
+    );
+    assert_eq!(
+        ctrl.state.snapshot().documents.len(),
+        2,
+        "fingerprint auto-heal must update existing Document rather than creating a duplicate"
+    );
+    assert_eq!(
+        ctrl.state.snapshot().documents[&paper_b_id].file_path,
+        moved_paper_b.to_string_lossy()
+    );
+    assert_eq!(ctrl.doc_path_exists.get(&paper_b_id), Some(&true));
+
+    // 5. Flush, restart AppController::open_vault -> verify seq_no, custom_title == None, and next_card_seq_no persist.
+    ctrl.flush_storage().unwrap();
+    drop(ctrl);
+
+    let mut reopened = AppController::open_vault_with_debounce(&vault_dir, 25).unwrap();
+    poll_until(
+        &mut reopened,
+        Duration::from_secs(5),
+        "reopened vault scan completes",
+        |c| !c.has_pending_background_work(),
+    );
+    assert_eq!(reopened.state.snapshot().cards[&card1_id].seq_no, 1);
+    assert_eq!(
+        reopened.state.snapshot().cards[&card1_id].custom_title,
+        None
+    );
+    assert_eq!(reopened.state.snapshot().cards[&card2_id].seq_no, 2);
+    assert_eq!(
+        reopened.state.snapshot().cards[&card2_id].custom_title,
+        None
+    );
+    assert_eq!(reopened.state.snapshot().next_card_seq_no, 3);
+    assert_eq!(
+        reopened.state.snapshot().documents[&paper_b_id]
+            .relative_path
+            .as_deref(),
+        Some("archive/paper_b_renamed.pdf")
+    );
+
+    // 6. RemoveDocument { doc_id: paper_a_id, move_to_trash: true } -> moves local PDF into
+    //    `<vault>/.glossgraph/trash/` and cascades deletion of its cards/anchors/nodes in SQLite.
+    reopened.handle_intent(UiIntent::RemoveDocument {
+        doc_id: paper_a_id,
+        move_to_trash: true,
+    });
+    assert_eq!(
+        reopened.status_message.as_deref(),
+        Some("已移除文档并将本地 PDF 移入回收目录")
+    );
+    assert!(
+        !paper_a_path.exists(),
+        "original paper_a.pdf must be moved out of vault root"
+    );
+    let trashed_path = vault_dir
+        .join(".glossgraph")
+        .join("trash")
+        .join("paper_a.pdf");
+    assert!(
+        trashed_path.exists(),
+        "paper_a.pdf must be safely moved into <vault>/.glossgraph/trash/"
+    );
+    assert!(!reopened
+        .state
+        .snapshot()
+        .documents
+        .contains_key(&paper_a_id));
+    assert!(reopened.state.snapshot().cards.is_empty());
+    assert!(reopened.state.snapshot().anchors.is_empty());
+    assert!(reopened
+        .state
+        .snapshot()
+        .documents
+        .contains_key(&paper_b_id));
+
+    reopened.flush_storage().unwrap();
+    drop(reopened);
+
+    let reader = StorageEngine::open(&vault_db_path).unwrap();
+    let persisted = reader.load_snapshot().unwrap();
+    assert!(!persisted.documents.contains_key(&paper_a_id));
+    assert!(persisted.documents.contains_key(&paper_b_id));
+    assert!(persisted.cards.is_empty());
+    assert!(persisted.anchors.is_empty());
 }

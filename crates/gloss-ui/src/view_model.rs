@@ -1,6 +1,6 @@
 //! Pure view-model projection, intent capture types, local transient UI state, and coordinate math.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use gloss_core::{
     AnchorId, AnnotationColor, AnnotationStyle, CardId, DocumentId, LinkId, MindMapNodeId,
@@ -148,6 +148,137 @@ pub fn compute_reader_page_layout(
     }
 }
 
+/// Vertical spacing (in logical points) between consecutive PDF pages in continuous scroll mode.
+pub const PAGE_VERTICAL_GAP_PT: f32 = 16.0;
+
+/// Extra bottom padding (in logical points) at the end of the continuous PDF document so the
+/// floating bottom page/zoom pill never obscures the last page.
+pub const READER_BOTTOM_PADDING_PT: f32 = 72.0;
+
+/// Vertical layout slot for a single PDF page inside a continuous scrolling document.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageLayoutSlot {
+    pub page_idx: u32,
+    pub top_y: f32,
+    pub size: egui::Vec2,
+    pub render_scale: f32,
+}
+
+/// Cumulative vertical layout for all pages in the active PDF document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContinuousDocLayout {
+    pub pages: Vec<PageLayoutSlot>,
+    pub total_height: f32,
+    pub max_width: f32,
+}
+
+/// Computes cumulative vertical offsets, logical dimensions, and HiDPI render scales for all pages
+/// in a continuous scrolling PDF document.
+#[must_use]
+pub fn compute_continuous_doc_layout(
+    pane_width: f32,
+    page_sizes_pt: &[[f32; 2]],
+    fit_to_width: bool,
+    zoom: f32,
+    pixels_per_point: f32,
+) -> ContinuousDocLayout {
+    if page_sizes_pt.is_empty() {
+        return ContinuousDocLayout {
+            pages: Vec::new(),
+            total_height: PAGE_VERTICAL_GAP_PT + READER_BOTTOM_PADDING_PT,
+            max_width: 0.0,
+        };
+    }
+
+    let mut pages = Vec::with_capacity(page_sizes_pt.len());
+    let mut y = PAGE_VERTICAL_GAP_PT;
+    let mut max_width: f32 = 0.0;
+    let mut last_bottom = PAGE_VERTICAL_GAP_PT;
+
+    for (idx, &size_pt) in page_sizes_pt.iter().enumerate() {
+        let slot =
+            compute_reader_page_layout(pane_width, size_pt, fit_to_width, zoom, pixels_per_point);
+        pages.push(PageLayoutSlot {
+            page_idx: idx as u32,
+            top_y: y,
+            size: slot.logical_size,
+            render_scale: slot.render_scale,
+        });
+        max_width = max_width.max(slot.logical_size.x);
+        last_bottom = y + slot.logical_size.y;
+        y = last_bottom + PAGE_VERTICAL_GAP_PT;
+    }
+
+    ContinuousDocLayout {
+        pages,
+        total_height: last_bottom + READER_BOTTOM_PADDING_PT,
+        max_width,
+    }
+}
+
+/// Computes `(first_visible, last_visible, center_active_page)` for the viewport interval
+/// `[scroll_top, scroll_top + viewport_height]` inside `layout`.
+///
+/// `center_active_page` is the page containing (or vertically closest to) the viewport midpoint
+/// `scroll_top + viewport_height * 0.5`.
+#[must_use]
+pub fn compute_visible_page_window(
+    layout: &ContinuousDocLayout,
+    scroll_top: f32,
+    viewport_height: f32,
+) -> (u32, u32, u32) {
+    if layout.pages.is_empty() {
+        return (0, 0, 0);
+    }
+
+    let top = if scroll_top.is_finite() {
+        scroll_top.max(0.0)
+    } else {
+        0.0
+    };
+    let vh = if viewport_height.is_finite() && viewport_height > 0.0 {
+        viewport_height
+    } else {
+        1.0
+    };
+    let bottom = top + vh;
+    let center = top + vh * 0.5;
+
+    let mut first_vis: Option<u32> = None;
+    let mut last_vis: Option<u32> = None;
+    let mut best_center_page = layout.pages[0].page_idx;
+    let mut best_center_dist = f32::INFINITY;
+
+    for slot in &layout.pages {
+        let slot_top = slot.top_y;
+        let slot_bottom = slot.top_y + slot.size.y;
+
+        if slot_bottom >= top && slot_top <= bottom {
+            if first_vis.is_none() {
+                first_vis = Some(slot.page_idx);
+            }
+            last_vis = Some(slot.page_idx);
+        }
+
+        let dist = if center < slot_top {
+            slot_top - center
+        } else if center > slot_bottom {
+            center - slot_bottom
+        } else {
+            0.0
+        };
+        if dist < best_center_dist {
+            best_center_dist = dist;
+            best_center_page = slot.page_idx;
+        }
+    }
+
+    match (first_vis, last_vis) {
+        (Some(f), Some(l)) => (f, l, best_center_page),
+        _ => (best_center_page, best_center_page, best_center_page),
+    }
+}
+
 /// Active pointer tool mode in the PDF reader pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ReaderToolMode {
@@ -264,12 +395,17 @@ pub struct UiViewModel<'a> {
     pub active_doc_id: Option<DocumentId>,
     pub active_page_idx: u32,
     pub active_page_size_pt: Option<[f32; 2]>,
+    pub active_doc_page_sizes_pt: &'a [[f32; 2]],
     pub fit_to_width: bool,
     pub zoom: f32,
     pub active_page_texture: Option<PageTextureView>,
+    pub active_page_textures: &'a HashMap<u32, PageTextureView>,
     pub region_preview: Option<RegionPreview<'a>>,
     pub card_region_textures: &'a HashMap<CardId, CardRegionTexture>,
     pub doc_path_exists: &'a HashMap<DocumentId, bool>,
+    pub vault_dir_name: Option<&'a str>,
+    pub vault_dir_path: Option<&'a str>,
+    pub scroll_to_target: Option<(u32, Option<f32>)>,
     pub focused_anchor_id: Option<AnchorId>,
     pub selected_card_id: Option<CardId>,
     pub selected_node_id: Option<MindMapNodeId>,
@@ -284,6 +420,8 @@ pub struct UiViewModel<'a> {
 /// User actions emitted by `gloss-ui` for execution by the application controller.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiIntent {
+    RequestOpenVaultFolderDialog,
+    RefreshVaultFolder,
     RequestOpenDocumentDialog,
     RequestRelocateDocumentDialog {
         doc_id: DocumentId,
@@ -294,6 +432,10 @@ pub enum UiIntent {
     SetFitToWidth(bool),
     RequestRenderScale {
         scale: f32,
+    },
+    SyncVisiblePages {
+        active_page_idx: u32,
+        render_pages: Vec<(u32, f32)>,
     },
     ExtractTextExcerpt {
         doc_id: DocumentId,
@@ -339,11 +481,6 @@ pub enum UiIntent {
     ReparentMindMapNode {
         node_id: MindMapNodeId,
         new_parent_id: Option<MindMapNodeId>,
-    },
-    ReparentMindMapNodeAtOrder {
-        node_id: MindMapNodeId,
-        new_parent_id: Option<MindMapNodeId>,
-        new_order_index: i32,
     },
     ToggleMindMapNodeCollapse {
         node_id: MindMapNodeId,
@@ -421,6 +558,7 @@ pub enum UiIntent {
     },
     RemoveDocument {
         doc_id: DocumentId,
+        move_to_trash: bool,
     },
     Undo,
     Redo,
@@ -463,15 +601,6 @@ pub struct ActiveRegionResize {
     pub preview_rect: NormRect,
 }
 
-/// Semantic drop target computed during single-node drag on the mind map canvas.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MindMapDragDropTarget {
-    InsertBefore(MindMapNodeId),
-    InsertAfter(MindMapNodeId),
-    MountAsChild(MindMapNodeId),
-    DetachToRoot,
-}
-
 /// Active drag state for a mind map node being repositioned on the canvas.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ActiveNodeDrag {
@@ -499,6 +628,7 @@ pub struct UiLocalState {
     pub region_caption_draft: String,
     pub reader_drag_start: Option<egui::Pos2>,
     pub reader_drag_current: Option<egui::Pos2>,
+    pub reader_drag_page_idx: Option<u32>,
     pub pending_reader_selection: Option<PendingReaderSelection>,
     pub pan_offset: egui::Vec2,
     pub canvas_zoom: f32,
@@ -510,6 +640,8 @@ pub struct UiLocalState {
     pub merge_target_node_id: Option<MindMapNodeId>,
     pub hoist_root_node_id: Option<MindMapNodeId>,
     pub show_mindmap_links: bool,
+    pub show_node_notes: bool,
+    pub hidden_note_card_ids: HashSet<CardId>,
     pub active_link_drag: Option<(MindMapNodeId, egui::Pos2)>,
     pub inline_edit_node_id: Option<MindMapNodeId>,
     pub inline_edit_draft: String,
@@ -532,8 +664,9 @@ pub struct UiLocalState {
     pub help_overlay_open: bool,
     pub doc_library_open: bool,
     pub pending_delete_doc_id: Option<DocumentId>,
+    pub delete_doc_move_to_trash: bool,
+    pub pdf_dropdown_was_open: bool,
     pub active_region_resize: Option<ActiveRegionResize>,
-    pub mindmap_drop_target: Option<MindMapDragDropTarget>,
     pub focus_pulse: Option<AnchorPulse>,
     pub last_seen_focused_anchor: Option<AnchorId>,
     pub toast: ToastState,
@@ -547,7 +680,11 @@ pub struct UiLocalState {
     pub last_requested_render_scale: Option<f32>,
     pub last_reader_pane_width: Option<f32>,
     pub last_reader_resize_time_secs: Option<f64>,
+    pub last_synced_visible_pages: Option<SyncedVisiblePagesSignature>,
 }
+
+/// Deduplication signature `(doc_id, center_page, [(page_idx, quantized_scale)])` for visible-page sync.
+pub type SyncedVisiblePagesSignature = (DocumentId, u32, Vec<(u32, u32)>);
 
 impl Default for UiLocalState {
     fn default() -> Self {
@@ -558,6 +695,7 @@ impl Default for UiLocalState {
             region_caption_draft: String::new(),
             reader_drag_start: None,
             reader_drag_current: None,
+            reader_drag_page_idx: None,
             pending_reader_selection: None,
             pan_offset: DEFAULT_PAN_OFFSET,
             canvas_zoom: 1.0,
@@ -569,6 +707,8 @@ impl Default for UiLocalState {
             merge_target_node_id: None,
             hoist_root_node_id: None,
             show_mindmap_links: true,
+            show_node_notes: true,
+            hidden_note_card_ids: HashSet::new(),
             active_link_drag: None,
             inline_edit_node_id: None,
             inline_edit_draft: String::new(),
@@ -591,8 +731,9 @@ impl Default for UiLocalState {
             help_overlay_open: false,
             doc_library_open: false,
             pending_delete_doc_id: None,
+            delete_doc_move_to_trash: false,
+            pdf_dropdown_was_open: false,
             active_region_resize: None,
-            mindmap_drop_target: None,
             focus_pulse: None,
             last_seen_focused_anchor: None,
             toast: ToastState::new(),
@@ -606,6 +747,7 @@ impl Default for UiLocalState {
             last_requested_render_scale: None,
             last_reader_pane_width: None,
             last_reader_resize_time_secs: None,
+            last_synced_visible_pages: None,
         }
     }
 }
@@ -1040,33 +1182,6 @@ pub fn apply_region_resize_handle(
     NormRect::new(left, top, right - left, bottom - top).ok()
 }
 
-/// Classifies where `pointer_pos` falls vertically inside `node_rect` during mind map drag-and-drop:
-/// top 25% -> `InsertBefore`, bottom 25% -> `InsertAfter`, middle 50% -> `MountAsChild`.
-#[must_use]
-pub fn classify_node_drop_zone(
-    target_node_id: MindMapNodeId,
-    node_rect: egui::Rect,
-    pointer_pos: egui::Pos2,
-) -> Option<MindMapDragDropTarget> {
-    if !node_rect.is_finite()
-        || !pointer_pos.x.is_finite()
-        || !pointer_pos.y.is_finite()
-        || node_rect.height() <= 0.0
-        || !node_rect.contains(pointer_pos)
-    {
-        return None;
-    }
-
-    let rel_y = (pointer_pos.y - node_rect.min.y) / node_rect.height();
-    if rel_y < 0.25 {
-        Some(MindMapDragDropTarget::InsertBefore(target_node_id))
-    } else if rel_y > 0.75 {
-        Some(MindMapDragDropTarget::InsertAfter(target_node_id))
-    } else {
-        Some(MindMapDragDropTarget::MountAsChild(target_node_id))
-    }
-}
-
 /// Computes the proportionally scaled display size (in logical points) for a region screenshot
 /// inside a mind map node, capped at `240.0 x 150.0` pt without upscaling beyond native pixels.
 #[must_use]
@@ -1307,6 +1422,7 @@ mod tests {
                 doc_id: None,
                 title: "适宽测试文档".to_owned(),
                 file_path: "/tmp/fit.pdf".to_owned(),
+                relative_path: Some("fit.pdf".to_owned()),
                 page_count: 3,
                 fingerprint: DocumentFingerprint {
                     file_size: 256,
@@ -1324,6 +1440,8 @@ mod tests {
         let links = LinkIndex::new();
         let empty_region_tex = HashMap::new();
         let empty_doc_exists = HashMap::new();
+        let empty_page_tex = HashMap::new();
+        let page_sizes = [[612.0, 792.0]; 3];
         let vm = UiViewModel {
             snapshot: state.snapshot(),
             forest: &forest,
@@ -1331,12 +1449,17 @@ mod tests {
             active_doc_id: Some(doc_id),
             active_page_idx: 0,
             active_page_size_pt: Some([612.0, 792.0]),
+            active_doc_page_sizes_pt: &page_sizes,
             fit_to_width: true,
             zoom: 1.0,
             active_page_texture: None,
+            active_page_textures: &empty_page_tex,
             region_preview: None,
             card_region_textures: &empty_region_tex,
             doc_path_exists: &empty_doc_exists,
+            vault_dir_name: Some("论文库"),
+            vault_dir_path: Some("/tmp/论文库"),
+            scroll_to_target: None,
             focused_anchor_id: None,
             selected_card_id: None,
             selected_node_id: None,
@@ -1366,15 +1489,17 @@ mod tests {
             intents
         };
 
-        // Initial render at pane width 548.0 -> logical width 500.0 -> immediate RequestRenderScale
+        // Initial render at pane width 548.0 -> logical width 500.0 -> immediate SyncVisiblePages
         let first_intents = run_pane(548.0, 1.0, &mut local);
         let first_scale = first_intents
             .iter()
             .find_map(|intent| match intent {
-                UiIntent::RequestRenderScale { scale } => Some(*scale),
+                UiIntent::SyncVisiblePages { render_pages, .. } => {
+                    render_pages.first().map(|&(_, s)| s)
+                }
                 _ => None,
             })
-            .expect("initial render must request crisp render scale");
+            .expect("initial render must emit SyncVisiblePages with crisp render scale");
         let expected_first = compute_reader_page_layout(548.0, [612.0, 792.0], true, 1.0, 1.0);
         assert!((first_scale - expected_first.render_scale).abs() < 1e-4);
 
@@ -1383,19 +1508,21 @@ mod tests {
         assert!(
             !during_drag_intents
                 .iter()
-                .any(|i| matches!(i, UiIntent::RequestRenderScale { .. })),
+                .any(|i| matches!(i, UiIntent::SyncVisiblePages { .. })),
             "active divider drag should debounce render requests"
         );
 
-        // After quiet window (>80ms), emits RequestRenderScale with higher scale for 748.0 width
+        // After quiet window (>80ms), emits SyncVisiblePages with higher scale for 748.0 width
         let settled_intents = run_pane(748.0, 1.15, &mut local);
         let second_scale = settled_intents
             .iter()
             .find_map(|intent| match intent {
-                UiIntent::RequestRenderScale { scale } => Some(*scale),
+                UiIntent::SyncVisiblePages { render_pages, .. } => {
+                    render_pages.first().map(|&(_, s)| s)
+                }
                 _ => None,
             })
-            .expect("settled divider resize must emit updated RequestRenderScale");
+            .expect("settled divider resize must emit updated SyncVisiblePages");
         let expected_second = compute_reader_page_layout(748.0, [612.0, 792.0], true, 1.0, 1.0);
         assert!((second_scale - expected_second.render_scale).abs() < 1e-4);
         assert!(second_scale > first_scale);
@@ -1562,26 +1689,51 @@ mod tests {
     }
 
     #[test]
-    fn mindmap_drop_zone_classifies_top_middle_bottom_accurately() {
-        let target = MindMapNodeId::new();
-        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 200.0), egui::vec2(220.0, 100.0));
+    fn continuous_doc_layout_and_visible_page_window_accuracy() {
+        // 3 pages with varying aspect ratios: portrait A4, landscape slide, tall poster
+        let sizes = [[600.0, 800.0], [800.0, 400.0], [500.0, 1000.0]];
+        // pane_width = 648.0 -> available_w = 600.0 in fit_to_width mode
+        let layout = compute_continuous_doc_layout(648.0, &sizes, true, 1.0, 2.0);
+        assert_eq!(layout.pages.len(), 3);
+        assert!((layout.max_width - 600.0).abs() < 1e-3);
 
+        // Page 0: top = 16, size = (600, 800), bottom = 816
+        assert_eq!(layout.pages[0].page_idx, 0);
+        assert!((layout.pages[0].top_y - PAGE_VERTICAL_GAP_PT).abs() < 1e-3);
+        assert!((layout.pages[0].size.x - 600.0).abs() < 1e-3);
+        assert!((layout.pages[0].size.y - 800.0).abs() < 1e-3);
+
+        // Page 1: top = 816 + 16 = 832, size = (600, 300), bottom = 1132
+        assert_eq!(layout.pages[1].page_idx, 1);
+        assert!((layout.pages[1].top_y - 832.0).abs() < 1e-3);
+        assert!((layout.pages[1].size.y - 300.0).abs() < 1e-3);
+
+        // Page 2: top = 1132 + 16 = 1148, size = (600, 1200), bottom = 2348
+        assert_eq!(layout.pages[2].page_idx, 2);
+        assert!((layout.pages[2].top_y - 1148.0).abs() < 1e-3);
+        assert!((layout.pages[2].size.y - 1200.0).abs() < 1e-3);
+
+        // Total height = last_bottom + READER_BOTTOM_PADDING_PT = 2348 + 72 = 2420
+        assert!((layout.total_height - (2348.0 + READER_BOTTOM_PADDING_PT)).abs() < 1e-3);
+
+        // Viewport [0, 700]: only page 0 visible, center at 350 -> page 0
+        assert_eq!(compute_visible_page_window(&layout, 0.0, 700.0), (0, 0, 0));
+
+        // Viewport [600, 1200]: intersects pages 0, 1, 2; center at 900 -> inside page 1 [832, 1132]
         assert_eq!(
-            classify_node_drop_zone(target, rect, egui::pos2(150.0, 210.0)),
-            Some(MindMapDragDropTarget::InsertBefore(target))
+            compute_visible_page_window(&layout, 600.0, 600.0),
+            (0, 2, 1)
         );
+
+        // Viewport [1400, 2100]: only page 2 visible, center at 1750 -> page 2
         assert_eq!(
-            classify_node_drop_zone(target, rect, egui::pos2(150.0, 250.0)),
-            Some(MindMapDragDropTarget::MountAsChild(target))
+            compute_visible_page_window(&layout, 1400.0, 700.0),
+            (2, 2, 2)
         );
-        assert_eq!(
-            classify_node_drop_zone(target, rect, egui::pos2(150.0, 290.0)),
-            Some(MindMapDragDropTarget::InsertAfter(target))
-        );
-        assert_eq!(
-            classify_node_drop_zone(target, rect, egui::pos2(50.0, 250.0)),
-            None
-        );
+
+        // Empty layout returns (0, 0, 0)
+        let empty = compute_continuous_doc_layout(648.0, &[], true, 1.0, 1.0);
+        assert_eq!(compute_visible_page_window(&empty, 0.0, 600.0), (0, 0, 0));
     }
 
     #[test]

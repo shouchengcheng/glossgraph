@@ -158,15 +158,21 @@ pub struct AppController {
     pub docs: DocWorkerPool,
     pub data_dir: PathBuf,
     pub blob_dir: PathBuf,
+    pub vault_dir: Option<PathBuf>,
+    vault_dir_name: Option<String>,
+    vault_dir_path: Option<String>,
     pub active_doc_id: Option<DocumentId>,
     pub active_page_idx: u32,
     pub doc_page_metrics: HashMap<DocumentId, Vec<PageMetrics>>,
+    pub doc_page_sizes_pt: HashMap<DocumentId, Vec<[f32; 2]>>,
     pub fit_to_width: bool,
     pub zoom: f32,
     pub render_scale: f32,
     pub active_render_cancel: Option<CancellationToken>,
     pub pending_page_texture: Option<PendingTextureUpdate>,
+    pub pending_page_textures: Vec<PendingTextureUpdate>,
     pub pending_region_textures: Vec<PendingRegionTexture>,
+    pub scroll_to_target: Option<(u32, Option<f32>)>,
     pub focused_anchor_id: Option<AnchorId>,
     pub selected_card_id: Option<CardId>,
     pub selected_node_id: Option<MindMapNodeId>,
@@ -177,6 +183,10 @@ pub struct AppController {
     pub doc_path_exists: HashMap<DocumentId, bool>,
     loaded_doc_ids: HashSet<DocumentId>,
     last_requested_render_key: Option<(DocumentId, u32, u32)>,
+    inflight_page_renders: HashMap<u32, (u32, CancellationToken)>,
+    desired_render_pages: HashMap<u32, (u32, f32)>,
+    rendered_page_scales: HashMap<(DocumentId, u32), u32>,
+    pending_vault_relative_paths: HashMap<PathBuf, String>,
     pending_doc_tasks: usize,
     pending_title_extracts: HashMap<i64, CardId>,
     waiting_active_page_render: bool,
@@ -199,7 +209,33 @@ impl AppController {
         data_dir: impl AsRef<Path>,
         debounce_ms: u64,
     ) -> Result<Self, AppError> {
-        let data_dir = data_dir.as_ref().to_path_buf();
+        Self::open_internal(data_dir.as_ref().to_path_buf(), None, debounce_ms)
+    }
+
+    /// Opens or creates a Folder-First Vault workspace backed by `<vault_dir>/.glossgraph/`
+    /// and immediately starts a non-blocking background PDF folder scan.
+    pub fn open_vault(vault_dir: impl AsRef<Path>) -> Result<Self, AppError> {
+        Self::open_vault_with_debounce(vault_dir, DEFAULT_DEBOUNCE_MS)
+    }
+
+    /// Opens or creates a Folder-First Vault workspace with an explicit storage debounce window
+    /// and immediately starts a non-blocking background PDF folder scan.
+    pub fn open_vault_with_debounce(
+        vault_dir: impl AsRef<Path>,
+        debounce_ms: u64,
+    ) -> Result<Self, AppError> {
+        let vault_path = vault_dir.as_ref().to_path_buf();
+        let data_dir = crate::app_config::vault_data_dir(&vault_path);
+        let mut controller = Self::open_internal(data_dir, Some(vault_path), debounce_ms)?;
+        controller.refresh_vault_folder();
+        Ok(controller)
+    }
+
+    fn open_internal(
+        data_dir: PathBuf,
+        vault_dir: Option<PathBuf>,
+        debounce_ms: u64,
+    ) -> Result<Self, AppError> {
         std::fs::create_dir_all(&data_dir)?;
         let blob_dir = data_dir.join("blobs");
         std::fs::create_dir_all(&blob_dir)?;
@@ -221,6 +257,14 @@ impl AppController {
             .map(|doc| (doc.id, Path::new(&doc.file_path).exists()))
             .collect();
 
+        let vault_dir_name = vault_dir.as_ref().map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned())
+        });
+        let vault_dir_path = vault_dir.as_ref().map(|p| p.to_string_lossy().into_owned());
+
         let mut controller = Self {
             state,
             link_index,
@@ -229,15 +273,21 @@ impl AppController {
             docs,
             data_dir,
             blob_dir,
+            vault_dir,
+            vault_dir_name,
+            vault_dir_path,
             active_doc_id: None,
             active_page_idx: 0,
             doc_page_metrics: HashMap::new(),
+            doc_page_sizes_pt: HashMap::new(),
             fit_to_width: true,
             zoom: 1.0,
             render_scale: 1.0,
             active_render_cancel: None,
             pending_page_texture: None,
+            pending_page_textures: Vec::new(),
             pending_region_textures: Vec::new(),
+            scroll_to_target: None,
             focused_anchor_id: None,
             selected_card_id: None,
             selected_node_id: None,
@@ -248,6 +298,10 @@ impl AppController {
             doc_path_exists,
             loaded_doc_ids: HashSet::new(),
             last_requested_render_key: None,
+            inflight_page_renders: HashMap::new(),
+            desired_render_pages: HashMap::new(),
+            rendered_page_scales: HashMap::new(),
+            pending_vault_relative_paths: HashMap::new(),
             pending_doc_tasks: 0,
             pending_title_extracts: HashMap::new(),
             waiting_active_page_render: false,
@@ -273,6 +327,27 @@ impl AppController {
         }
 
         Ok(controller)
+    }
+
+    /// Returns the display name of the active vault folder, if any.
+    #[must_use]
+    pub fn vault_dir_name(&self) -> Option<&str> {
+        self.vault_dir_name.as_deref()
+    }
+
+    /// Returns the full path string of the active vault folder, if any.
+    #[must_use]
+    pub fn vault_dir_path(&self) -> Option<&str> {
+        self.vault_dir_path.as_deref()
+    }
+
+    /// Returns the inclusive `(min_page, max_page)` bounds of the currently requested continuous-scroll window.
+    #[must_use]
+    pub fn desired_render_page_bounds(&self) -> Option<(u32, u32)> {
+        let mut iter = self.desired_render_pages.keys().copied();
+        let first = iter.next()?;
+        let (min_p, max_p) = iter.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
+        Some((min_p, max_p))
     }
 
     /// Current Unix epoch timestamp in milliseconds.
@@ -328,6 +403,7 @@ impl AppController {
     pub fn has_pending_background_work(&self) -> bool {
         self.pending_doc_tasks > 0
             || self.waiting_active_page_render
+            || !self.inflight_page_renders.is_empty()
             || self.pending_render_retry
             || self.inflight_blob_count > 0
     }
@@ -353,12 +429,16 @@ impl AppController {
                     self.doc_path_exists
                         .insert(doc.id, Path::new(&doc.file_path).exists());
                 }
-                DomainEvent::DocumentRelocated { doc_id, new_path } => {
+                DomainEvent::DocumentRelocated {
+                    doc_id, new_path, ..
+                } => {
                     self.doc_path_exists
                         .insert(*doc_id, Path::new(new_path).exists());
                 }
                 DomainEvent::DocumentRemoved(doc_id) => {
                     self.doc_page_metrics.remove(doc_id);
+                    self.doc_page_sizes_pt.remove(doc_id);
+                    self.rendered_page_scales.retain(|&(d, _), _| d != *doc_id);
                     self.loaded_doc_ids.remove(doc_id);
                     self.open_requested_doc_ids.remove(doc_id);
                     self.doc_path_exists.remove(doc_id);
@@ -412,11 +492,18 @@ impl AppController {
                     doc_id,
                     page_idx,
                     anchor_id,
-                    ..
+                    focus_rect,
                 } => {
+                    if self.active_doc_id != Some(*doc_id) {
+                        self.cancel_all_page_renders();
+                        self.desired_render_pages.clear();
+                        self.pending_page_textures.clear();
+                        self.pending_page_texture = None;
+                    }
                     self.active_doc_id = Some(*doc_id);
                     self.active_page_idx = *page_idx;
                     self.focused_anchor_id = Some(*anchor_id);
+                    self.scroll_to_target = Some((*page_idx, focus_rect.map(|r| r.y)));
                     if let Some(card) = self.state.card_for_anchor(*anchor_id) {
                         self.selected_card_id = Some(card.id);
                         self.selected_node_id =
@@ -433,13 +520,14 @@ impl AppController {
         }
 
         if active_doc_removed {
-            if let Some(prev) = self.active_render_cancel.take() {
-                prev.cancel();
-            }
+            self.cancel_all_page_renders();
+            self.desired_render_pages.clear();
             self.waiting_active_page_render = false;
             self.active_page_idx = 0;
             self.focused_anchor_id = None;
+            self.scroll_to_target = None;
             self.pending_page_texture = None;
+            self.pending_page_textures.clear();
             let next_doc_id = self.state.snapshot().documents.keys().next().copied();
             self.active_doc_id = next_doc_id;
             if let Some(next_id) = next_doc_id {
@@ -473,6 +561,12 @@ impl AppController {
     /// Processes a [`UiIntent`], returning any validation, core, or worker submission error.
     pub fn try_handle_intent(&mut self, intent: UiIntent) -> Result<(), AppError> {
         match intent {
+            UiIntent::RequestOpenVaultFolderDialog => {
+                self.set_status("正在请求选择 PDF 工作文件夹…", false);
+            }
+            UiIntent::RefreshVaultFolder => {
+                self.refresh_vault_folder();
+            }
             UiIntent::RequestOpenDocumentDialog => {
                 self.set_status("正在请求打开 PDF 文档…", false);
             }
@@ -484,10 +578,14 @@ impl AppController {
                     return Err(CoreError::DocumentNotFound(doc_id).into());
                 }
                 if self.active_doc_id != Some(doc_id) {
+                    self.cancel_all_page_renders();
+                    self.desired_render_pages.clear();
                     self.active_doc_id = Some(doc_id);
                     self.active_page_idx = 0;
                     self.focused_anchor_id = None;
+                    self.scroll_to_target = None;
                     self.pending_page_texture = None;
+                    self.pending_page_textures.clear();
                     self.request_active_page_render_or_open(doc_id);
                 }
             }
@@ -502,6 +600,7 @@ impl AppController {
                     return Ok(());
                 }
                 let clamped = page_idx.min(doc.page_count - 1);
+                self.scroll_to_target = Some((clamped, None));
                 if self.active_page_idx != clamped {
                     self.active_page_idx = clamped;
                     if let Some(aid) = self.focused_anchor_id {
@@ -568,6 +667,65 @@ impl AppController {
                         self.request_active_page_render_or_open(doc_id);
                     }
                 }
+            }
+            UiIntent::SyncVisiblePages {
+                active_page_idx,
+                render_pages,
+            } => {
+                let Some(doc_id) = self.active_doc_id else {
+                    return Ok(());
+                };
+                let Some(doc) = self.state.snapshot().documents.get(&doc_id) else {
+                    return Err(CoreError::DocumentNotFound(doc_id).into());
+                };
+                if doc.page_count == 0 {
+                    return Ok(());
+                }
+                let clamped_active = active_page_idx.min(doc.page_count - 1);
+                self.active_page_idx = clamped_active;
+
+                let mut next_desired: HashMap<u32, (u32, f32)> =
+                    HashMap::with_capacity(render_pages.len());
+                for (page_idx, raw_scale) in render_pages {
+                    if page_idx >= doc.page_count {
+                        continue;
+                    }
+                    let clamped_scale = if raw_scale.is_finite() {
+                        raw_scale.clamp(0.25, 6.0)
+                    } else {
+                        1.0
+                    };
+                    let scale_t = Self::zoom_to_thousandths(clamped_scale);
+                    next_desired.insert(page_idx, (scale_t, clamped_scale));
+                    if page_idx == clamped_active {
+                        self.render_scale = clamped_scale;
+                    }
+                }
+                self.desired_render_pages = next_desired;
+
+                // Cancel in-flight renders for pages outside the requested window or at stale scales.
+                let stale_pages: Vec<u32> = self
+                    .inflight_page_renders
+                    .iter()
+                    .filter(|(page_idx, (scale_t, _))| {
+                        self.desired_render_pages
+                            .get(page_idx)
+                            .is_none_or(|(want_t, _)| want_t != scale_t)
+                    })
+                    .map(|(&page_idx, _)| page_idx)
+                    .collect();
+                for page_idx in stale_pages {
+                    if let Some((_, token)) = self.inflight_page_renders.remove(&page_idx) {
+                        token.cancel();
+                    }
+                }
+
+                if !self.loaded_doc_ids.contains(&doc_id) {
+                    self.ensure_doc_open(doc_id);
+                    return Ok(());
+                }
+
+                self.submit_desired_page_renders(doc_id);
             }
             UiIntent::ExtractTextExcerpt {
                 doc_id,
@@ -742,18 +900,6 @@ impl AppController {
                     new_order_index,
                 })?;
                 self.set_status("已调整节点父级关系", true);
-            }
-            UiIntent::ReparentMindMapNodeAtOrder {
-                node_id,
-                new_parent_id,
-                new_order_index,
-            } => {
-                self.dispatch_command(Command::ReparentMindMapNode {
-                    node_id,
-                    new_parent_id,
-                    new_order_index,
-                })?;
-                self.set_status("已调整节点位置", true);
             }
             UiIntent::ToggleMindMapNodeCollapse { node_id } => {
                 self.dispatch_command(Command::ToggleMindMapNodeCollapse { node_id })?;
@@ -933,9 +1079,35 @@ impl AppController {
                 })?;
                 self.pending_doc_tasks += 1;
             }
-            UiIntent::RemoveDocument { doc_id } => {
+            UiIntent::RemoveDocument {
+                doc_id,
+                move_to_trash,
+            } => {
+                let file_path = self
+                    .state
+                    .snapshot()
+                    .documents
+                    .get(&doc_id)
+                    .map(|doc| PathBuf::from(&doc.file_path));
+
+                let mut moved_to_trash = false;
+                if move_to_trash {
+                    if let Some(src) = file_path {
+                        let trash_dir = self.data_dir.join("trash");
+                        moved_to_trash = move_file_to_trash(&src, &trash_dir)?.is_some();
+                    }
+                }
+
                 self.dispatch_command(Command::RemoveDocument { doc_id })?;
-                self.set_status("已从文档库移除文档（本地原文件未受影响）", false);
+                if move_to_trash {
+                    if moved_to_trash {
+                        self.set_status("已移除文档并将本地 PDF 移入回收目录", false);
+                    } else {
+                        self.set_status("已从文档库移除文档（本地原文件已不存在）", false);
+                    }
+                } else {
+                    self.set_status("已从文档库移除文档（本地原文件未受影响）", false);
+                }
             }
             UiIntent::Undo => {
                 self.dispatch_command(Command::Undo)?;
@@ -1015,6 +1187,25 @@ impl AppController {
         }
     }
 
+    /// Non-blockingly scans the active vault folder on the background worker to discover new,
+    /// moved, or missing PDF files.
+    pub fn refresh_vault_folder(&mut self) {
+        let Some(vault_dir) = self.vault_dir.clone() else {
+            return;
+        };
+        match self
+            .docs
+            .try_submit(DocRequest::ScanVaultFolder { vault_dir })
+        {
+            Ok(()) => {
+                self.pending_doc_tasks += 1;
+            }
+            Err(err) => {
+                self.set_status(format!("提交工作文件夹扫描失败：{err}"), false);
+            }
+        }
+    }
+
     /// Drains all completed background document and blob events without blocking.
     ///
     /// Returns `true` if domain state, selections, status, or pending GPU textures changed.
@@ -1034,6 +1225,9 @@ impl AppController {
                     backend: _,
                 } => {
                     self.pending_doc_tasks = self.pending_doc_tasks.saturating_sub(1);
+                    let vault_rel_path = self.pending_vault_relative_paths.remove(&path);
+                    let was_vault_discovered = vault_rel_path.is_some();
+
                     if page_count == 0 || page_metrics.is_empty() {
                         if let Some(id) = doc_id {
                             self.open_requested_doc_ids.remove(&id);
@@ -1041,6 +1235,11 @@ impl AppController {
                         self.set_status("无法打开文档：PDF 页数为 0 或内容已损坏", false);
                         continue;
                     }
+
+                    let page_sizes_pt: Vec<[f32; 2]> = page_metrics
+                        .iter()
+                        .map(|m| [m.width_pt, m.height_pt])
+                        .collect();
                     let path_str = path.to_string_lossy().into_owned();
                     let existing_id = doc_id
                         .and_then(|id| self.state.snapshot().documents.get(&id).map(|doc| doc.id))
@@ -1072,6 +1271,7 @@ impl AppController {
                         self.open_requested_doc_ids.insert(existing_id);
                         self.loaded_doc_ids.insert(existing_id);
                         self.doc_page_metrics.insert(existing_id, page_metrics);
+                        self.doc_page_sizes_pt.insert(existing_id, page_sizes_pt);
                         if self.active_doc_id.is_none() {
                             self.active_doc_id = Some(existing_id);
                             self.active_page_idx = 0;
@@ -1084,14 +1284,21 @@ impl AppController {
                                 .get(&existing_id)
                                 .map_or(0, |d| d.page_count.saturating_sub(1));
                             self.active_page_idx = self.active_page_idx.min(max_page);
-                            self.request_active_page_render();
+                            if !self.desired_render_pages.is_empty() {
+                                self.submit_desired_page_renders(existing_id);
+                            } else {
+                                self.request_active_page_render();
+                            }
                         }
                         self.set_status(format!("已打开文档「{title}」"), false);
                     } else {
+                        let relative_path = vault_rel_path
+                            .or_else(|| self.compute_relative_path_if_in_vault(&path));
                         match self.dispatch_command(Command::RegisterDocument {
                             doc_id,
                             title: title.clone(),
                             file_path: path_str,
+                            relative_path,
                             page_count,
                             fingerprint,
                             now_ms: Self::now_ms(),
@@ -1105,12 +1312,25 @@ impl AppController {
                                     self.open_requested_doc_ids.insert(new_doc_id);
                                     self.loaded_doc_ids.insert(new_doc_id);
                                     self.doc_page_metrics.insert(new_doc_id, page_metrics);
-                                    self.active_doc_id = Some(new_doc_id);
-                                    self.active_page_idx = 0;
-                                    self.focused_anchor_id = None;
-                                    self.request_active_page_render();
+                                    self.doc_page_sizes_pt.insert(new_doc_id, page_sizes_pt);
+                                    if !was_vault_discovered || self.active_doc_id.is_none() {
+                                        self.cancel_all_page_renders();
+                                        self.desired_render_pages.clear();
+                                        self.active_doc_id = Some(new_doc_id);
+                                        self.active_page_idx = 0;
+                                        self.focused_anchor_id = None;
+                                        self.scroll_to_target = None;
+                                        self.request_active_page_render();
+                                    }
                                 }
-                                self.set_status(format!("已打开文档「{title}」"), false);
+                                if was_vault_discovered {
+                                    self.set_status(
+                                        format!("已同步工作文件夹文档「{title}」"),
+                                        false,
+                                    );
+                                } else {
+                                    self.set_status(format!("已打开文档「{title}」"), false);
+                                }
                             }
                             Err(err) => {
                                 self.set_status(format!("注册文档失败：{err}"), false);
@@ -1127,19 +1347,41 @@ impl AppController {
                     rgba,
                     ..
                 } => {
-                    if self.active_doc_id == Some(doc_id)
-                        && self.active_page_idx == page_idx
-                        && zoom_thousandths == self.render_scale_thousandths()
-                    {
-                        self.waiting_active_page_render = false;
-                        self.pending_page_texture = Some(PendingTextureUpdate {
-                            doc_id,
-                            page_idx,
-                            zoom_thousandths,
-                            width,
-                            height,
-                            rgba,
-                        });
+                    if self.active_doc_id == Some(doc_id) {
+                        let matches_inflight = self
+                            .inflight_page_renders
+                            .get(&page_idx)
+                            .is_some_and(|(t, _)| *t == zoom_thousandths);
+                        let matches_desired = self
+                            .desired_render_pages
+                            .get(&page_idx)
+                            .is_some_and(|(t, _)| *t == zoom_thousandths);
+                        let matches_active = self.active_page_idx == page_idx
+                            && zoom_thousandths == self.render_scale_thousandths();
+
+                        if matches_inflight {
+                            self.inflight_page_renders.remove(&page_idx);
+                        }
+                        if matches_inflight || matches_desired || matches_active {
+                            self.rendered_page_scales
+                                .insert((doc_id, page_idx), zoom_thousandths);
+                            let update = PendingTextureUpdate {
+                                doc_id,
+                                page_idx,
+                                zoom_thousandths,
+                                width,
+                                height,
+                                rgba,
+                            };
+                            self.pending_page_textures.retain(|item| {
+                                !(item.doc_id == doc_id && item.page_idx == page_idx)
+                            });
+                            self.pending_page_textures.push(update.clone());
+                            if page_idx == self.active_page_idx {
+                                self.waiting_active_page_render = false;
+                                self.pending_page_texture = Some(update);
+                            }
+                        }
                     }
                 }
                 DocResponse::TextExtracted {
@@ -1257,9 +1499,12 @@ impl AppController {
                     match matched_path {
                         Some(path) => {
                             let new_path = path.to_string_lossy().into_owned();
-                            match self
-                                .dispatch_command(Command::RelocateDocument { doc_id, new_path })
-                            {
+                            let new_relative_path = self.compute_relative_path_if_in_vault(&path);
+                            match self.dispatch_command(Command::RelocateDocument {
+                                doc_id,
+                                new_path,
+                                new_relative_path,
+                            }) {
                                 Ok(_) => {
                                     self.loaded_doc_ids.remove(&doc_id);
                                     self.open_requested_doc_ids.insert(doc_id);
@@ -1289,13 +1534,150 @@ impl AppController {
                         }
                     }
                 }
+                DocResponse::VaultFolderScanned { vault_dir, pdfs } => {
+                    self.pending_doc_tasks = self.pending_doc_tasks.saturating_sub(1);
+                    if self.vault_dir.as_deref() != Some(vault_dir.as_path()) {
+                        continue;
+                    }
+
+                    let discovered_abs_paths: HashSet<String> = pdfs
+                        .iter()
+                        .map(|pdf| pdf.abs_path.to_string_lossy().into_owned())
+                        .collect();
+                    let mut matched_doc_ids: HashSet<DocumentId> = HashSet::new();
+                    let mut healed_count: usize = 0;
+
+                    for pdf in pdfs {
+                        let abs_str = pdf.abs_path.to_string_lossy().into_owned();
+
+                        let existing_by_path = self
+                            .state
+                            .snapshot()
+                            .documents
+                            .values()
+                            .find(|doc| {
+                                doc.file_path == abs_str
+                                    || doc.relative_path.as_deref()
+                                        == Some(pdf.relative_path.as_str())
+                            })
+                            .map(|doc| (doc.id, doc.file_path.clone(), doc.relative_path.clone()));
+
+                        if let Some((doc_id, old_path, old_rel)) = existing_by_path {
+                            matched_doc_ids.insert(doc_id);
+                            self.doc_path_exists.insert(doc_id, true);
+                            if old_path != abs_str
+                                || old_rel.as_deref() != Some(pdf.relative_path.as_str())
+                            {
+                                let _ = self.dispatch_command(Command::RelocateDocument {
+                                    doc_id,
+                                    new_path: abs_str,
+                                    new_relative_path: Some(pdf.relative_path),
+                                });
+                            }
+                            continue;
+                        }
+
+                        let existing_by_fp = self
+                            .state
+                            .snapshot()
+                            .documents
+                            .values()
+                            .find(|doc| {
+                                doc.fingerprint == pdf.fingerprint
+                                    && !matched_doc_ids.contains(&doc.id)
+                                    && !discovered_abs_paths.contains(&doc.file_path)
+                            })
+                            .map(|doc| doc.id);
+
+                        if let Some(doc_id) = existing_by_fp {
+                            matched_doc_ids.insert(doc_id);
+                            if self
+                                .dispatch_command(Command::RelocateDocument {
+                                    doc_id,
+                                    new_path: abs_str,
+                                    new_relative_path: Some(pdf.relative_path),
+                                })
+                                .is_ok()
+                            {
+                                self.doc_path_exists.insert(doc_id, true);
+                                self.loaded_doc_ids.remove(&doc_id);
+                                self.open_requested_doc_ids.remove(&doc_id);
+                                if self.active_doc_id == Some(doc_id) {
+                                    self.ensure_doc_open(doc_id);
+                                }
+                                healed_count += 1;
+                            }
+                            continue;
+                        }
+
+                        if !self
+                            .pending_vault_relative_paths
+                            .contains_key(&pdf.abs_path)
+                        {
+                            self.pending_vault_relative_paths
+                                .insert(pdf.abs_path.clone(), pdf.relative_path);
+                            if self
+                                .docs
+                                .try_submit(DocRequest::OpenDocument {
+                                    doc_id: None,
+                                    path: pdf.abs_path.clone(),
+                                })
+                                .is_ok()
+                            {
+                                self.pending_doc_tasks += 1;
+                            } else {
+                                self.pending_vault_relative_paths.remove(&pdf.abs_path);
+                            }
+                        }
+                    }
+
+                    // Refresh existence flags for all documents so missing vault files display "缺失".
+                    let doc_checks: Vec<(DocumentId, bool)> = self
+                        .state
+                        .snapshot()
+                        .documents
+                        .values()
+                        .map(|doc| {
+                            let in_vault = Path::new(&doc.file_path).starts_with(&vault_dir)
+                                || doc.relative_path.is_some();
+                            let exists = if in_vault {
+                                discovered_abs_paths.contains(&doc.file_path)
+                            } else {
+                                Path::new(&doc.file_path).exists()
+                            };
+                            (doc.id, exists)
+                        })
+                        .collect();
+                    for (doc_id, exists) in doc_checks {
+                        self.doc_path_exists.insert(doc_id, exists);
+                    }
+
+                    if healed_count > 0 {
+                        self.set_status(
+                            format!("已自动修复 {healed_count} 份移动的 PDF 路径"),
+                            false,
+                        );
+                    }
+                }
                 DocResponse::RequestFailed { context, error } => {
                     if context.starts_with("render_page(") {
                         self.waiting_active_page_render = false;
+                        if let Some(page_idx) = parse_failed_render_page_idx(&context) {
+                            self.inflight_page_renders.remove(&page_idx);
+                        } else {
+                            self.inflight_page_renders.clear();
+                        }
                     } else {
                         self.pending_doc_tasks = self.pending_doc_tasks.saturating_sub(1);
                     }
                     if context.starts_with("open_document(") {
+                        if let Some(path_str) = context
+                            .strip_prefix("open_document(")
+                            .and_then(|s| s.strip_suffix(')'))
+                        {
+                            self.pending_vault_relative_paths
+                                .remove(Path::new(path_str));
+                        }
                         // Allow future selection attempts to retry opening if file appears later.
                         if let Some(active_id) = self.active_doc_id {
                             if !self.loaded_doc_ids.contains(&active_id) {
@@ -1344,7 +1726,13 @@ impl AppController {
 
         if self.pending_render_retry {
             self.pending_render_retry = false;
-            self.request_active_page_render();
+            if let Some(doc_id) = self.active_doc_id {
+                if !self.desired_render_pages.is_empty() {
+                    self.submit_desired_page_renders(doc_id);
+                } else {
+                    self.request_active_page_render();
+                }
+            }
         }
 
         changed
@@ -1401,6 +1789,7 @@ impl AppController {
     pub fn view_model<'a>(
         &'a self,
         page_tex: Option<PageTextureView>,
+        active_page_textures: &'a HashMap<u32, PageTextureView>,
         region_tex: Option<RegionPreview<'a>>,
         card_region_textures: &'a HashMap<CardId, CardRegionTexture>,
     ) -> UiViewModel<'a> {
@@ -1410,6 +1799,10 @@ impl AppController {
                 .and_then(|metrics| metrics.get(self.active_page_idx as usize))
                 .map(|m| [m.width_pt, m.height_pt])
         });
+        let active_doc_page_sizes_pt: &[[f32; 2]] = self
+            .active_doc_id
+            .and_then(|doc_id| self.doc_page_sizes_pt.get(&doc_id))
+            .map_or(&[], Vec::as_slice);
 
         UiViewModel {
             snapshot: self.state.snapshot(),
@@ -1418,12 +1811,17 @@ impl AppController {
             active_doc_id: self.active_doc_id,
             active_page_idx: self.active_page_idx,
             active_page_size_pt,
+            active_doc_page_sizes_pt,
             fit_to_width: self.fit_to_width,
             zoom: self.zoom,
             active_page_texture: page_tex,
+            active_page_textures,
             region_preview: region_tex,
             card_region_textures,
             doc_path_exists: &self.doc_path_exists,
+            vault_dir_name: self.vault_dir_name.as_deref(),
+            vault_dir_path: self.vault_dir_path.as_deref(),
+            scroll_to_target: self.scroll_to_target,
             focused_anchor_id: self.focused_anchor_id,
             selected_card_id: self.selected_card_id,
             selected_node_id: self.selected_node_id,
@@ -1466,6 +1864,67 @@ impl AppController {
         }
     }
 
+    fn cancel_all_page_renders(&mut self) {
+        if let Some(prev) = self.active_render_cancel.take() {
+            prev.cancel();
+        }
+        for (_, (_, token)) in self.inflight_page_renders.drain() {
+            token.cancel();
+        }
+    }
+
+    fn submit_desired_page_renders(&mut self, doc_id: DocumentId) {
+        if !self.loaded_doc_ids.contains(&doc_id) {
+            return;
+        }
+        let mut pages: Vec<(u32, u32, f32)> = self
+            .desired_render_pages
+            .iter()
+            .map(|(&page_idx, &(scale_t, scale))| (page_idx, scale_t, scale))
+            .collect();
+        pages.sort_unstable_by_key(|&(page_idx, _, _)| page_idx);
+
+        for (page_idx, scale_t, scale) in pages {
+            if self.rendered_page_scales.get(&(doc_id, page_idx)) == Some(&scale_t) {
+                continue;
+            }
+            if self
+                .inflight_page_renders
+                .get(&page_idx)
+                .is_some_and(|(t, _)| *t == scale_t)
+            {
+                continue;
+            }
+            if let Some((_, old_token)) = self.inflight_page_renders.remove(&page_idx) {
+                old_token.cancel();
+            }
+            let cancel = CancellationToken::new();
+            match self.docs.try_submit(DocRequest::RenderPage {
+                doc_id,
+                page_idx,
+                zoom: scale,
+                cancel: cancel.clone(),
+            }) {
+                Ok(()) => {
+                    self.inflight_page_renders
+                        .insert(page_idx, (scale_t, cancel.clone()));
+                    if page_idx == self.active_page_idx {
+                        self.active_render_cancel = Some(cancel);
+                        self.last_requested_render_key = Some((doc_id, page_idx, scale_t));
+                        self.waiting_active_page_render = true;
+                    }
+                }
+                Err(DocError::QueueFull) => {
+                    self.pending_render_retry = true;
+                    break;
+                }
+                Err(err) => {
+                    self.set_status(format!("请求渲染页面失败：{err}"), false);
+                }
+            }
+        }
+    }
+
     fn request_active_page_render(&mut self) {
         let Some(doc_id) = self.active_doc_id else {
             return;
@@ -1477,6 +1936,9 @@ impl AppController {
         if let Some(prev) = self.active_render_cancel.take() {
             prev.cancel();
         }
+        if let Some((_, prev_inflight)) = self.inflight_page_renders.remove(&self.active_page_idx) {
+            prev_inflight.cancel();
+        }
         let cancel = CancellationToken::new();
         self.active_render_cancel = Some(cancel.clone());
         let scale = self.effective_render_scale();
@@ -1486,9 +1948,11 @@ impl AppController {
             doc_id,
             page_idx: self.active_page_idx,
             zoom: scale,
-            cancel,
+            cancel: cancel.clone(),
         }) {
             Ok(()) => {
+                self.inflight_page_renders
+                    .insert(self.active_page_idx, (scale_thousandths, cancel));
                 self.last_requested_render_key =
                     Some((doc_id, self.active_page_idx, scale_thousandths));
                 self.waiting_active_page_render = true;
@@ -1502,6 +1966,20 @@ impl AppController {
                 self.set_status(format!("请求渲染页面失败：{err}"), false);
             }
         }
+    }
+
+    fn compute_relative_path_if_in_vault(&self, path: &Path) -> Option<String> {
+        let vault_dir = self.vault_dir.as_deref()?;
+        let rel = path.strip_prefix(vault_dir).ok()?;
+        let joined = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        (!joined.is_empty()).then_some(joined)
     }
 
     fn suggest_mindmap_insert_spec(
@@ -1566,6 +2044,54 @@ fn format_app_error_zh(err: &AppError) -> String {
         AppError::Core(CoreError::EmptyBatch) => "未选中可操作的节点".to_owned(),
         other => format!("操作失败：{other}"),
     }
+}
+
+fn parse_failed_render_page_idx(context: &str) -> Option<u32> {
+    let idx_part = context.split("page=").nth(1)?;
+    let digits: String = idx_part
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u32>().ok()
+}
+
+/// Safely moves `src` into `trash_dir`, appending `-1`, `-2`, ... if a file with the same name
+/// already exists, and falling back to copy + remove across mount points.
+fn move_file_to_trash(src: &Path, trash_dir: &Path) -> Result<Option<PathBuf>, std::io::Error> {
+    if !src.exists() {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(trash_dir)?;
+
+    let file_name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "removed.pdf".to_owned());
+    let stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "removed".to_owned());
+    let ext = src.extension().map(|e| e.to_string_lossy().into_owned());
+
+    let mut dest = trash_dir.join(&file_name);
+    let mut suffix: u32 = 1;
+    while dest.exists() {
+        let candidate = match &ext {
+            Some(e) if !e.is_empty() => format!("{stem}-{suffix}.{e}"),
+            _ => format!("{stem}-{suffix}"),
+        };
+        dest = trash_dir.join(candidate);
+        suffix = suffix.saturating_add(1);
+    }
+
+    if std::fs::rename(src, &dest).is_err() {
+        std::fs::copy(src, &dest)?;
+        std::fs::remove_file(src)?;
+    }
+
+    Ok(Some(dest))
 }
 
 #[cfg(test)]
@@ -1803,19 +2329,24 @@ trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n109\n%%EOF\n";
         let pdf_path = dir.join("letter.pdf");
         std::fs::write(&pdf_path, create_minimal_test_pdf(&["HiDPI Letter Page"])).unwrap();
 
+        let empty_page_tex = HashMap::new();
         let empty_region_tex = HashMap::new();
         let mut ctrl = AppController::open_with_debounce(&data_dir, 20).unwrap();
         assert!(ctrl.fit_to_width);
-        assert!(ctrl.view_model(None, None, &empty_region_tex).fit_to_width);
+        assert!(
+            ctrl.view_model(None, &empty_page_tex, None, &empty_region_tex)
+                .fit_to_width
+        );
 
         ctrl.open_pdf_path(&pdf_path);
         wait_for(&mut ctrl, "initial letter.pdf open and 1x render", |c| {
             c.state.snapshot().documents.len() == 1 && c.pending_page_texture.is_some()
         });
 
-        let vm = ctrl.view_model(None, None, &empty_region_tex);
+        let vm = ctrl.view_model(None, &empty_page_tex, None, &empty_region_tex);
         assert!(vm.fit_to_width);
         assert_eq!(vm.active_page_size_pt, Some([612.0, 792.0]));
+        assert_eq!(vm.active_doc_page_sizes_pt, &[[612.0, 792.0]]);
 
         let base_tex = ctrl.pending_page_texture.take().unwrap();
         assert_eq!(base_tex.zoom_thousandths, 1000);
@@ -1844,9 +2375,16 @@ trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n109\n%%EOF\n";
         );
 
         ctrl.handle_intent(UiIntent::SetFitToWidth(false));
-        assert!(!ctrl.view_model(None, None, &empty_region_tex).fit_to_width);
+        assert!(
+            !ctrl
+                .view_model(None, &empty_page_tex, None, &empty_region_tex)
+                .fit_to_width
+        );
         ctrl.handle_intent(UiIntent::SetFitToWidth(true));
-        assert!(ctrl.view_model(None, None, &empty_region_tex).fit_to_width);
+        assert!(
+            ctrl.view_model(None, &empty_page_tex, None, &empty_region_tex)
+                .fit_to_width
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

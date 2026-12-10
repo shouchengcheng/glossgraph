@@ -60,12 +60,12 @@ fn temp_file_db_configures_wal_foreign_keys_and_creates_parent_dirs() {
     assert_eq!(engine.journal_mode().unwrap(), "wal");
     assert!(engine.foreign_keys_enabled().unwrap());
     assert_eq!(engine.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 2);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 3);
 
     let mem = StorageEngine::open_in_memory().unwrap();
     assert_eq!(mem.journal_mode().unwrap(), "memory");
     assert!(mem.foreign_keys_enabled().unwrap());
-    assert_eq!(mem.schema_version().unwrap(), 2);
+    assert_eq!(mem.schema_version().unwrap(), 3);
 }
 
 #[test]
@@ -79,6 +79,7 @@ fn reopening_existing_db_preserves_data_and_idempotent_migrations() {
             doc_id: None,
             title: "Rustonomicon".to_string(),
             file_path: "/books/rustonomicon.pdf".to_string(),
+            relative_path: Some("rustonomicon.pdf".to_string()),
             page_count: 120,
             fingerprint: sample_fingerprint("nomicon"),
             now_ms: 1_000,
@@ -108,7 +109,7 @@ fn reopening_existing_db_preserves_data_and_idempotent_migrations() {
     let reopened = StorageEngine::open(&db_path).unwrap();
     assert_eq!(reopened.journal_mode().unwrap(), "wal");
     assert!(reopened.foreign_keys_enabled().unwrap());
-    assert_eq!(reopened.schema_version().unwrap(), 2);
+    assert_eq!(reopened.schema_version().unwrap(), 3);
 
     let loaded = reopened.load_snapshot().unwrap();
     assert_eq!(&loaded, state.snapshot());
@@ -129,6 +130,7 @@ fn full_workspace_round_trip_with_all_entities_and_undo_redo_matches_snapshot() 
             doc_id: None,
             title: "DDIA".to_string(),
             file_path: "/old/ddia.pdf".to_string(),
+            relative_path: Some("old/ddia.pdf".to_string()),
             page_count: 50,
             fingerprint: sample_fingerprint("ddia"),
             now_ms: 1_000,
@@ -145,6 +147,7 @@ fn full_workspace_round_trip_with_all_entities_and_undo_redo_matches_snapshot() 
             doc_id: None,
             title: "SICP".to_string(),
             file_path: "/books/sicp.pdf".to_string(),
+            relative_path: Some("books/sicp.pdf".to_string()),
             page_count: 400,
             fingerprint: sample_fingerprint("sicp"),
             now_ms: 1_100,
@@ -160,6 +163,7 @@ fn full_workspace_round_trip_with_all_entities_and_undo_redo_matches_snapshot() 
         .apply(Command::RelocateDocument {
             doc_id: doc1,
             new_path: "/new/location/ddia.pdf".to_string(),
+            new_relative_path: Some("new/location/ddia.pdf".to_string()),
         })
         .unwrap();
     writer.enqueue_events(ev).unwrap();
@@ -452,6 +456,7 @@ fn debounce_coalescing_commits_once_and_persists_final_position() {
             doc_id: None,
             title: "Book".to_string(),
             file_path: "/books/book.pdf".to_string(),
+            relative_path: None,
             page_count: 5,
             fingerprint: sample_fingerprint("book"),
             now_ms: 100,
@@ -622,6 +627,7 @@ fn structural_event_flushes_pending_moves_in_single_transaction_and_jump_is_noop
             doc_id: None,
             title: "Paper".to_string(),
             file_path: "/paper.pdf".to_string(),
+            relative_path: None,
             page_count: 3,
             fingerprint: sample_fingerprint("paper"),
             now_ms: 10,
@@ -759,9 +765,10 @@ fn apply_events_sync_rolls_back_atomically_on_constraint_error() {
 
     let card = Card {
         id: CardId::new(),
+        seq_no: 1,
         anchor_id: None,
         extra_anchor_ids: vec![],
-        title: None,
+        custom_title: None,
         color: None,
         excerpt_text: "Valid card".to_string(),
         note_markdown: String::new(),
@@ -955,9 +962,9 @@ fn upgrades_v1_sqlite_file_on_disk_to_v2_preserving_all_rows() {
         .unwrap();
     }
 
-    // Open with StorageEngine: should seamlessly migrate v1 -> v2 in place.
+    // Open with StorageEngine: should seamlessly migrate v1 -> v2 -> v3 in place.
     let engine = StorageEngine::open(&db_path).unwrap();
-    assert_eq!(engine.schema_version().unwrap(), 2);
+    assert_eq!(engine.schema_version().unwrap(), 3);
     assert_eq!(engine.journal_mode().unwrap(), "wal");
     assert!(engine.foreign_keys_enabled().unwrap());
 
@@ -967,18 +974,21 @@ fn upgrades_v1_sqlite_file_on_disk_to_v2_preserving_all_rows() {
     assert_eq!(snap.cards.len(), 2);
     assert_eq!(snap.mindmap_nodes.len(), 1);
     assert_eq!(snap.card_links.len(), 1);
+    assert_eq!(snap.next_card_seq_no, 3);
 
     let c1 = &snap.cards[&card1_id];
+    assert_eq!(c1.seq_no, 1);
     assert_eq!(c1.anchor_id, Some(anchor_id));
-    assert_eq!(c1.title, None);
+    assert_eq!(c1.custom_title, None);
     assert_eq!(c1.color, None);
     assert!(c1.extra_anchor_ids.is_empty());
     assert_eq!(c1.excerpt_text, "Legacy excerpt");
     assert_eq!(c1.tags, vec!["v1".to_string()]);
 
     let c2 = &snap.cards[&card2_id];
+    assert_eq!(c2.seq_no, 2);
     assert_eq!(c2.anchor_id, None);
-    assert_eq!(c2.title, None);
+    assert_eq!(c2.custom_title, None);
     assert_eq!(c2.color, None);
     assert!(c2.extra_anchor_ids.is_empty());
 
@@ -989,9 +999,9 @@ fn upgrades_v1_sqlite_file_on_disk_to_v2_preserving_all_rows() {
 
     drop(engine);
 
-    // Reopening the upgraded v2 DB is idempotent.
+    // Reopening the upgraded v3 DB is idempotent.
     let reopened = StorageEngine::open(&db_path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 2);
+    assert_eq!(reopened.schema_version().unwrap(), 3);
     assert_eq!(reopened.load_snapshot().unwrap(), snap);
 }
 
@@ -1010,6 +1020,7 @@ fn round_trip_v2_mindmap_interactions_and_atomic_undo_matches_snapshot() {
             doc_id: None,
             title: "MarginNote Study".to_string(),
             file_path: "/docs/study.pdf".to_string(),
+            relative_path: Some("study.pdf".to_string()),
             page_count: 30,
             fingerprint: sample_fingerprint("study"),
             now_ms: 1_000,
@@ -1163,7 +1174,7 @@ fn round_trip_v2_mindmap_interactions_and_atomic_undo_matches_snapshot() {
         let snap = reader.load_snapshot().unwrap();
         assert_eq!(&snap, state.snapshot());
         let merged = &snap.cards[&card1];
-        assert_eq!(merged.title.as_deref(), Some("Core Concept"));
+        assert_eq!(merged.custom_title.as_deref(), Some("Core Concept"));
         assert_eq!(merged.color, Some(AnnotationColor::Purple));
         assert_eq!(merged.anchor_id, Some(anchor1));
         assert_eq!(merged.extra_anchor_ids, vec![anchor2]);
@@ -1272,7 +1283,7 @@ fn round_trip_v2_mindmap_interactions_and_atomic_undo_matches_snapshot() {
     assert_eq!(&loaded, state.snapshot());
 
     // After undoing all 6 operations, card1/card2/card3 and their original colors are restored!
-    assert_eq!(loaded.cards[&card1].title, None);
+    assert_eq!(loaded.cards[&card1].custom_title, None);
     assert_eq!(loaded.cards[&card1].color, Some(AnnotationColor::Yellow));
     assert_eq!(loaded.cards[&card2].color, Some(AnnotationColor::Blue));
     assert!(loaded.cards[&card1].extra_anchor_ids.is_empty());
@@ -1303,6 +1314,7 @@ fn round_trip_delete_card_permanently_update_region_and_remove_document() {
             doc_id: None,
             title: "Doc One".to_string(),
             file_path: "/docs/doc1.pdf".to_string(),
+            relative_path: Some("doc1.pdf".to_string()),
             page_count: 20,
             fingerprint: sample_fingerprint("doc1"),
             now_ms: 1_000,
@@ -1319,6 +1331,7 @@ fn round_trip_delete_card_permanently_update_region_and_remove_document() {
             doc_id: None,
             title: "Doc Two".to_string(),
             file_path: "/docs/doc2.pdf".to_string(),
+            relative_path: Some("doc2.pdf".to_string()),
             page_count: 15,
             fingerprint: sample_fingerprint("doc2"),
             now_ms: 1_100,
@@ -1647,4 +1660,192 @@ fn round_trip_delete_card_permanently_update_region_and_remove_document() {
     assert!(surviving_merged.extra_anchor_ids.is_empty());
     assert!(loaded.anchors.contains_key(&merge_anchor_doc2));
     assert!(loaded.mindmap_nodes.contains_key(&merged_node));
+}
+
+#[test]
+fn upgrades_v2_sqlite_file_on_disk_to_v3_backfilling_seq_no_and_custom_title() {
+    let dir = TempDbDir::new("v2_to_v3_upgrade");
+    let db_path = dir.path("legacy_v2.db");
+
+    let doc_id = DocumentId::new();
+    let card1_id = CardId::new();
+    let card2_id = CardId::new();
+
+    // Create a genuine Schema v2 SQLite database on disk (without workspace_meta, seq_no,
+    // custom_title, or documents.relative_path).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE documents (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                file_path TEXT NOT NULL UNIQUE,
+                page_count INTEGER NOT NULL,
+                file_size INTEGER NOT NULL,
+                head_tail_blake3 TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE anchors (
+                id TEXT PRIMARY KEY,
+                doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                page_idx INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE cards (
+                id TEXT PRIMARY KEY,
+                anchor_id TEXT REFERENCES anchors(id) ON DELETE SET NULL,
+                excerpt_text TEXT NOT NULL,
+                note_markdown TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                title TEXT,
+                color TEXT
+            );
+            CREATE TABLE card_anchors (
+                card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                anchor_id TEXT NOT NULL REFERENCES anchors(id) ON DELETE CASCADE,
+                sort_order INTEGER NOT NULL,
+                PRIMARY KEY (card_id, anchor_id)
+            );
+            CREATE TABLE mindmap_nodes (
+                id TEXT PRIMARY KEY,
+                card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                parent_id TEXT REFERENCES mindmap_nodes(id) ON DELETE RESTRICT,
+                x REAL NOT NULL,
+                y REAL NOT NULL,
+                collapsed INTEGER NOT NULL,
+                order_index INTEGER NOT NULL
+            );
+            CREATE TABLE card_links (
+                id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                target_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                label TEXT,
+                created_at_ms INTEGER NOT NULL,
+                UNIQUE(source_id, target_id),
+                CHECK(source_id != target_id)
+            );
+            INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 1000);
+            INSERT INTO schema_migrations (version, applied_at_ms) VALUES (2, 2000);
+            ",
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO documents (id, title, file_path, page_count, file_size, head_tail_blake3, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                doc_id.to_string(),
+                "V2 PDF",
+                "/vault/v2.pdf",
+                10_i64,
+                4096_i64,
+                "v2_blake3",
+                1_000_i64,
+            ],
+        )
+        .unwrap();
+
+        // Card 1: older created_at_ms, has legacy title = "Old Title"
+        conn.execute(
+            "INSERT INTO cards (id, anchor_id, excerpt_text, note_markdown, tags_json, created_at_ms, updated_at_ms, title, color)
+             VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                card1_id.to_string(),
+                "First card excerpt",
+                "Note 1",
+                "[]",
+                1_100_i64,
+                1_150_i64,
+                "Old Title",
+                "Yellow",
+            ],
+        )
+        .unwrap();
+
+        // Card 2: newer created_at_ms, has legacy title = NULL
+        conn.execute(
+            "INSERT INTO cards (id, anchor_id, excerpt_text, note_markdown, tags_json, created_at_ms, updated_at_ms, title, color)
+             VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, NULL, NULL)",
+            rusqlite::params![
+                card2_id.to_string(),
+                "Second card excerpt",
+                "Note 2",
+                "[]",
+                1_200_i64,
+                1_250_i64,
+            ],
+        )
+        .unwrap();
+    }
+
+    // Reopen with StorageEngine -> migrates v2 -> v3 in place.
+    let mut engine = StorageEngine::open(&db_path).unwrap();
+    assert_eq!(engine.schema_version().unwrap(), 3);
+
+    let snap = engine.load_snapshot().unwrap();
+    assert_eq!(snap.next_card_seq_no, 3);
+    assert_eq!(snap.documents[&doc_id].relative_path, None);
+
+    let c1 = &snap.cards[&card1_id];
+    assert_eq!(c1.seq_no, 1);
+    assert_eq!(c1.custom_title.as_deref(), Some("Old Title"));
+
+    let c2 = &snap.cards[&card2_id];
+    assert_eq!(c2.seq_no, 2);
+    assert_eq!(c2.custom_title, None);
+
+    // Delete card #2, persist, and reopen -> next_card_seq_no must remain 3!
+    let mut state = WorkspaceState::from_snapshot(snap);
+    let del_ev = state
+        .apply(Command::DeleteCardPermanently { card_id: card2_id })
+        .unwrap();
+    engine.apply_events_sync(&del_ev).unwrap();
+    drop(engine);
+
+    let mut reopened = StorageEngine::open(&db_path).unwrap();
+    assert_eq!(reopened.schema_version().unwrap(), 3);
+    let reloaded_snap = reopened.load_snapshot().unwrap();
+    assert_eq!(reloaded_snap.cards.len(), 1);
+    assert!(!reloaded_snap.cards.contains_key(&card2_id));
+    assert_eq!(reloaded_snap.next_card_seq_no, 3);
+
+    // Creating a new card must allocate #3 (never reusing #2).
+    let mut state_after_reopen = WorkspaceState::from_snapshot(reloaded_snap);
+    let create_ev = state_after_reopen
+        .apply(Command::CreateStandaloneCard {
+            title_or_excerpt: "Third card".to_string(),
+            note_markdown: String::new(),
+            tags: vec![],
+            mindmap: None,
+            now_ms: 2_000,
+        })
+        .unwrap();
+    let card3_id = match &create_ev[0] {
+        DomainEvent::CardCreated(c) => {
+            assert_eq!(c.seq_no, 3);
+            c.id
+        }
+        other => panic!("unexpected event: {other:?}"),
+    };
+    reopened.apply_events_sync(&create_ev).unwrap();
+    drop(reopened);
+
+    let final_engine = StorageEngine::open(&db_path).unwrap();
+    let final_snap = final_engine.load_snapshot().unwrap();
+    assert_eq!(final_snap.cards[&card3_id].seq_no, 3);
+    assert_eq!(final_snap.next_card_seq_no, 4);
+    assert_eq!(&final_snap, state_after_reopen.snapshot());
 }

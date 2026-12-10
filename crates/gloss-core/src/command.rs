@@ -24,6 +24,8 @@ pub enum Command {
         doc_id: Option<DocumentId>,
         title: String,
         file_path: String,
+        #[serde(default)]
+        relative_path: Option<String>,
         page_count: u32,
         fingerprint: DocumentFingerprint,
         now_ms: i64,
@@ -31,6 +33,8 @@ pub enum Command {
     RelocateDocument {
         doc_id: DocumentId,
         new_path: String,
+        #[serde(default)]
+        new_relative_path: Option<String>,
     },
     RemoveDocument {
         doc_id: DocumentId,
@@ -176,6 +180,8 @@ pub enum DomainEvent {
     DocumentRelocated {
         doc_id: DocumentId,
         new_path: String,
+        #[serde(default)]
+        new_relative_path: Option<String>,
     },
     DocumentRemoved(DocumentId),
     AnchorCreated(Anchor),

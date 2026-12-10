@@ -16,7 +16,9 @@ use crate::backend::{BackendKind, LoadedPdfDocument, PageMetrics, PdfEngine};
 use crate::coords::{extract_text_selection, TextSelectionResult};
 use crate::crop::crop_rgba_to_png_blob;
 use crate::error::DocError;
-use crate::fingerprint::{compute_file_fingerprint, find_relocated_file};
+use crate::fingerprint::{
+    compute_file_fingerprint, find_relocated_file, scan_vault_pdfs, title_from_path, DiscoveredPdf,
+};
 use crate::tile_cache::{RenderedTile, TileCache, TileKey, DEFAULT_TILE_CACHE_MAX_BYTES};
 
 /// Bounded request queue capacity (`cap = 16`) providing backpressure during rapid scrolling.
@@ -94,6 +96,9 @@ pub enum DocRequest {
         search_dir: PathBuf,
         target: DocumentFingerprint,
     },
+    ScanVaultFolder {
+        vault_dir: PathBuf,
+    },
 }
 
 /// Asynchronous responses emitted by [`DocWorkerPool`].
@@ -144,6 +149,10 @@ pub enum DocResponse {
     RelocateResult {
         doc_id: DocumentId,
         matched_path: Option<PathBuf>,
+    },
+    VaultFolderScanned {
+        vault_dir: PathBuf,
+        pdfs: Vec<DiscoveredPdf>,
     },
     RequestFailed {
         context: String,
@@ -286,15 +295,6 @@ fn zoom_to_thousandths(zoom: f32) -> u32 {
         1.0
     };
     (clamped * 1000.0).round().max(1.0) as u32
-}
-
-fn title_from_path(path: &Path) -> String {
-    path.file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Untitled")
-        .to_string()
 }
 
 fn run_worker_loop(
@@ -445,6 +445,18 @@ fn run_worker_loop(
                     },
                     Err(err) => DocResponse::RequestFailed {
                         context: format!("relocate_scan({})", search_dir.display()),
+                        error: err.to_string(),
+                    },
+                };
+                if resp_tx.send(response).is_err() {
+                    break;
+                }
+            }
+            DocRequest::ScanVaultFolder { vault_dir } => {
+                let response = match scan_vault_pdfs(&vault_dir) {
+                    Ok(pdfs) => DocResponse::VaultFolderScanned { vault_dir, pdfs },
+                    Err(err) => DocResponse::RequestFailed {
+                        context: format!("scan_vault_folder({})", vault_dir.display()),
                         error: err.to_string(),
                     },
                 };
@@ -1107,6 +1119,64 @@ mod tests {
             other => panic!("expected RequestFailed after CloseDocument, got: {other:?}"),
         }
         assert_eq!(pool.cache_bytes(), 0);
+
+        drop(pool);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_scan_vault_folder_emits_discovered_pdfs_and_handles_missing_dir() {
+        let dir = temp_test_dir("worker-vault-scan");
+        let blob_dir = dir.join(".glossgraph").join("blobs");
+        let trash_dir = dir.join(".glossgraph").join("trash");
+        let nested_dir = dir.join("papers").join("2026");
+
+        fs::create_dir_all(&blob_dir).unwrap();
+        fs::create_dir_all(&trash_dir).unwrap();
+        fs::create_dir_all(&nested_dir).unwrap();
+
+        let root_pdf = dir.join("intro.pdf");
+        let nested_pdf = nested_dir.join("survey.pdf");
+        let trashed_pdf = trash_dir.join("deleted.pdf");
+
+        fs::write(&root_pdf, create_minimal_test_pdf(&["Intro"])).unwrap();
+        fs::write(&nested_pdf, create_minimal_test_pdf(&["Survey"])).unwrap();
+        fs::write(&trashed_pdf, create_minimal_test_pdf(&["Deleted"])).unwrap();
+
+        let pool = DocWorkerPool::new(&blob_dir);
+
+        pool.try_submit(DocRequest::ScanVaultFolder {
+            vault_dir: dir.clone(),
+        })
+        .unwrap();
+
+        match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+            DocResponse::VaultFolderScanned { vault_dir, pdfs } => {
+                assert_eq!(vault_dir, dir);
+                let rels: Vec<&str> = pdfs.iter().map(|p| p.relative_path.as_str()).collect();
+                assert_eq!(rels, vec!["intro.pdf", "papers/2026/survey.pdf"]);
+                assert_eq!(pdfs[0].title, "intro");
+                assert_eq!(pdfs[1].title, "survey");
+                assert_eq!(
+                    pdfs[1].fingerprint,
+                    compute_file_fingerprint(&nested_pdf).unwrap()
+                );
+            }
+            other => panic!("expected VaultFolderScanned, got: {other:?}"),
+        }
+
+        // Missing directory emits RequestFailed
+        let missing_dir = dir.join("does_not_exist");
+        pool.try_submit(DocRequest::ScanVaultFolder {
+            vault_dir: missing_dir,
+        })
+        .unwrap();
+        match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+            DocResponse::RequestFailed { context, .. } => {
+                assert!(context.contains("scan_vault_folder"));
+            }
+            other => panic!("expected RequestFailed for missing dir, got: {other:?}"),
+        }
 
         drop(pool);
         let _ = fs::remove_dir_all(&dir);

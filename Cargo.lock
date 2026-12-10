@@ -1048,6 +1048,8 @@ dependencies = [
  "gloss-storage",
  "gloss-ui",
  "rfd",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -67,6 +67,7 @@ fn integration_doc_worker_drives_core_commands() {
                     doc_id: Some(resolved_id),
                     title,
                     file_path: path.display().to_string(),
+                    relative_path: None,
                     page_count,
                     fingerprint,
                     now_ms: 100,

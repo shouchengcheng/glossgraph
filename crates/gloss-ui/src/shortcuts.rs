@@ -151,6 +151,7 @@ pub fn process_global_shortcuts(
                 egui::Key::L if cmd_only => snap.cmd_l = true,
                 egui::Key::F if cmd_shift => snap.cmd_shift_f = true,
                 egui::Key::D if cmd_shift => snap.cmd_shift_d = true,
+                egui::Key::N if cmd_shift => snap.cmd_shift_n = true,
                 egui::Key::Z if cmd_shift => snap.cmd_redo = true,
                 egui::Key::Y if cmd_only => snap.cmd_redo = true,
                 egui::Key::Z if cmd_only => snap.cmd_undo = true,
@@ -214,6 +215,10 @@ pub fn process_global_shortcuts(
 
     if snapshot.cmd_l {
         local.show_mindmap_links = !local.show_mindmap_links;
+    }
+
+    if snapshot.cmd_shift_n {
+        local.show_node_notes = !local.show_node_notes;
     }
 
     if snapshot.prev_page && vm.active_doc_id.is_some() && vm.active_page_idx > 0 {
@@ -472,6 +477,7 @@ struct ShortcutSnapshot {
     cmd_l: bool,
     cmd_shift_f: bool,
     cmd_shift_d: bool,
+    cmd_shift_n: bool,
     cmd_redo: bool,
     cmd_undo: bool,
     cmd_fit_view: bool,
@@ -553,6 +559,7 @@ mod tests {
                 doc_id: None,
                 title: "测试论文".to_owned(),
                 file_path: "/tmp/paper.pdf".to_owned(),
+                relative_path: Some("paper.pdf".to_owned()),
                 page_count: 5,
                 fingerprint: DocumentFingerprint {
                     file_size: 128,
@@ -600,6 +607,7 @@ mod tests {
         let links = LinkIndex::rebuild(state.snapshot());
         let empty_region_tex = std::collections::HashMap::new();
         let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
         let vm = UiViewModel {
             snapshot: state.snapshot(),
             forest: &forest,
@@ -607,12 +615,17 @@ mod tests {
             active_doc_id: Some(doc_id),
             active_page_idx: 1,
             active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &[],
             fit_to_width: true,
             zoom: 1.5,
             active_page_texture: None,
+            active_page_textures: &empty_page_tex,
             region_preview: None,
             card_region_textures: &empty_region_tex,
             doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
             focused_anchor_id: None,
             selected_card_id: Some(card_id),
             selected_node_id: Some(node_id),
@@ -907,6 +920,7 @@ mod tests {
         let links = LinkIndex::rebuild(state.snapshot());
         let empty_region_tex = std::collections::HashMap::new();
         let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
         let vm = UiViewModel {
             snapshot: state.snapshot(),
             forest: &forest,
@@ -914,12 +928,17 @@ mod tests {
             active_doc_id: None,
             active_page_idx: 0,
             active_page_size_pt: None,
+            active_doc_page_sizes_pt: &[],
             fit_to_width: true,
             zoom: 1.0,
             active_page_texture: None,
+            active_page_textures: &empty_page_tex,
             region_preview: None,
             card_region_textures: &empty_region_tex,
             doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
             focused_anchor_id: None,
             selected_card_id: Some(root_card),
             selected_node_id: Some(root_node),

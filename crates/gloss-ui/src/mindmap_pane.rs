@@ -5,15 +5,14 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use gloss_core::{AnnotationColor, CardId, MindMapNodeId};
-use gloss_graph::SiblingInsertSlot;
 
 use crate::theme;
 use crate::view_model::{
-    clamp_to_viewport, classify_node_drop_zone, compute_fit_to_view_camera,
-    compute_mindmap_image_size, compute_mindmap_node_size, eval_cubic_bezier,
-    hit_test_marquee_nodes, node_focus_pulse_intensity, point_to_cubic_bezier_dist_sq,
-    screen_to_world, truncate_preview, world_to_screen, ActiveBatchDrag, ActiveNodeDrag,
-    MindMapDragDropTarget, UiIntent, UiLocalState, UiViewModel, VIEWPORT_CLAMP_MARGIN,
+    clamp_to_viewport, compute_fit_to_view_camera, compute_mindmap_image_size,
+    compute_mindmap_node_size, eval_cubic_bezier, hit_test_marquee_nodes,
+    node_focus_pulse_intensity, point_to_cubic_bezier_dist_sq, screen_to_world, truncate_preview,
+    world_to_screen, ActiveBatchDrag, ActiveNodeDrag, UiIntent, UiLocalState, UiViewModel,
+    VIEWPORT_CLAMP_MARGIN,
 };
 
 /// World-space card width matching `gloss_graph::LayoutConfig::default().node_width`.
@@ -24,7 +23,6 @@ pub const NODE_HEIGHT: f32 = 72.0;
 const LINK_HIT_DIST_SQ: f32 = 64.0;
 const CAMERA_LERP_FACTOR: f32 = 0.22;
 const LINK_BEZIER_SAMPLES: usize = 20;
-const DETACH_DRAG_THRESHOLD_PX: f32 = 120.0;
 
 fn safe_canvas_bound(canvas_rect: egui::Rect, viewport: egui::Rect) -> egui::Rect {
     let inter = canvas_rect.intersect(viewport);
@@ -41,71 +39,15 @@ fn node_world_size(vm: &UiViewModel<'_>, card_id: CardId) -> (f32, f32) {
 
 fn finalize_single_node_drag(
     drag: ActiveNodeDrag,
-    vm: &UiViewModel<'_>,
     local: &mut UiLocalState,
     intents: &mut Vec<UiIntent>,
 ) {
     if let Some(target_node_id) = local.merge_target_node_id.take() {
-        local.mindmap_drop_target = None;
         intents.push(UiIntent::MergeCards {
             source_node_id: drag.node_id,
             target_node_id,
         });
         return;
-    }
-
-    match local.mindmap_drop_target.take() {
-        Some(MindMapDragDropTarget::InsertBefore(target_id)) => {
-            if let Some((new_parent_id, new_order_index)) =
-                vm.forest.target_parent_and_order_for_slot(
-                    drag.node_id,
-                    SiblingInsertSlot::Before(target_id),
-                )
-            {
-                intents.push(UiIntent::ReparentMindMapNodeAtOrder {
-                    node_id: drag.node_id,
-                    new_parent_id,
-                    new_order_index,
-                });
-                return;
-            }
-        }
-        Some(MindMapDragDropTarget::InsertAfter(target_id)) => {
-            if let Some((new_parent_id, new_order_index)) = vm
-                .forest
-                .target_parent_and_order_for_slot(drag.node_id, SiblingInsertSlot::After(target_id))
-            {
-                intents.push(UiIntent::ReparentMindMapNodeAtOrder {
-                    node_id: drag.node_id,
-                    new_parent_id,
-                    new_order_index,
-                });
-                return;
-            }
-        }
-        Some(MindMapDragDropTarget::MountAsChild(target_id)) => {
-            if vm.forest.can_reparent_as_child(drag.node_id, target_id) {
-                intents.push(UiIntent::ReparentMindMapNode {
-                    node_id: drag.node_id,
-                    new_parent_id: Some(target_id),
-                });
-                return;
-            }
-        }
-        Some(MindMapDragDropTarget::DetachToRoot) => {
-            intents.push(UiIntent::CommitMindMapNodeMove {
-                node_id: drag.node_id,
-                from_x: drag.start_world.0,
-                from_y: drag.start_world.1,
-                to_x: drag.current_world.0,
-                to_y: drag.current_world.1,
-            });
-            intents.push(UiIntent::DetachMindMapNode {
-                node_id: drag.node_id,
-            });
-            return;
-        }
-        None => {}
     }
 
     intents.push(UiIntent::CommitMindMapNodeMove {
@@ -170,14 +112,7 @@ fn node_display_title(vm: &UiViewModel<'_>, node_id: MindMapNodeId, max_chars: u
     };
     vm.snapshot.cards.get(&node.card_id).map_or_else(
         || "(卡片缺失)".to_owned(),
-        |c| {
-            let t = truncate_preview(c.display_title(), max_chars);
-            if t.is_empty() {
-                "未命名卡片".to_owned()
-            } else {
-                t
-            }
-        },
+        |c| truncate_preview(&c.display_label(), max_chars),
     )
 }
 
@@ -604,6 +539,28 @@ fn render_canvas_bottom_pill(
                         .clicked()
                     {
                         local.show_mindmap_links = !local.show_mindmap_links;
+                    }
+
+                    let mut notes_btn = egui::Button::new(
+                        egui::RichText::new("批注").size(theme::FONT_BODY).color(
+                            if local.show_node_notes {
+                                theme::TEXT_PRIMARY
+                            } else {
+                                theme::TEXT_SECONDARY
+                            },
+                        ),
+                    );
+                    if local.show_node_notes {
+                        notes_btn = notes_btn
+                            .fill(theme::ACCENT_SOFT)
+                            .stroke(egui::Stroke::new(1.0, theme::ACCENT));
+                    }
+                    if ui
+                        .add(notes_btn)
+                        .on_hover_text("显隐所有卡片批注框 (Ctrl+Shift+N)")
+                        .clicked()
+                    {
+                        local.show_node_notes = !local.show_node_notes;
                     }
 
                     if ui
@@ -1062,25 +1019,22 @@ pub fn render_mindmap_pane(
         }
     }
 
-    // Update Shift-drag merge target OR normal drag reorder/reparent/detach target
-    let mut cycle_warning_target: Option<MindMapNodeId> = None;
+    // Update Shift-drag card merge target (plain drag only moves free coordinates)
     if let Some(drag) = local.active_node_drag {
-        let dragged_node = vm.snapshot.mindmap_nodes.get(&drag.node_id);
-        let src_card = dragged_node.map(|n| n.card_id);
-        let (drag_w, drag_h) =
-            src_card.map_or((NODE_WIDTH, NODE_HEIGHT), |cid| node_world_size(vm, cid));
-        let probe_pos = ctx.pointer_latest_pos().unwrap_or_else(|| {
-            world_to_screen(
-                origin,
-                local.pan_offset,
-                zoom,
-                drag.current_world.0 + drag_w * 0.5,
-                drag.current_world.1 + drag_h * 0.5,
-            )
-        });
-
         if shift_held {
-            local.mindmap_drop_target = None;
+            let dragged_node = vm.snapshot.mindmap_nodes.get(&drag.node_id);
+            let src_card = dragged_node.map(|n| n.card_id);
+            let (drag_w, drag_h) =
+                src_card.map_or((NODE_WIDTH, NODE_HEIGHT), |cid| node_world_size(vm, cid));
+            let probe_pos = ctx.pointer_latest_pos().unwrap_or_else(|| {
+                world_to_screen(
+                    origin,
+                    local.pan_offset,
+                    zoom,
+                    drag.current_world.0 + drag_w * 0.5,
+                    drag.current_world.1 + drag_h * 0.5,
+                )
+            });
             local.merge_target_node_id = all_visible_screen_rects
                 .iter()
                 .rev()
@@ -1088,89 +1042,11 @@ pub fn render_mindmap_pane(
                     nid != drag.node_id && Some(cid) != src_card && rect.contains(probe_pos)
                 })
                 .map(|&(nid, _, _)| nid);
-        } else if local.active_link_drag.is_none() {
-            local.merge_target_node_id = None;
-            let hovered_other = all_visible_screen_rects
-                .iter()
-                .rev()
-                .find(|&&(nid, _, rect)| nid != drag.node_id && rect.contains(probe_pos))
-                .copied();
-
-            if let Some((target_nid, _, target_rect)) = hovered_other {
-                match classify_node_drop_zone(target_nid, target_rect, probe_pos) {
-                    Some(MindMapDragDropTarget::InsertBefore(t)) => {
-                        if vm
-                            .forest
-                            .target_parent_and_order_for_slot(
-                                drag.node_id,
-                                SiblingInsertSlot::Before(t),
-                            )
-                            .is_some()
-                        {
-                            local.mindmap_drop_target =
-                                Some(MindMapDragDropTarget::InsertBefore(t));
-                        } else {
-                            local.mindmap_drop_target = None;
-                            cycle_warning_target = Some(t);
-                        }
-                    }
-                    Some(MindMapDragDropTarget::InsertAfter(t)) => {
-                        if vm
-                            .forest
-                            .target_parent_and_order_for_slot(
-                                drag.node_id,
-                                SiblingInsertSlot::After(t),
-                            )
-                            .is_some()
-                        {
-                            local.mindmap_drop_target = Some(MindMapDragDropTarget::InsertAfter(t));
-                        } else {
-                            local.mindmap_drop_target = None;
-                            cycle_warning_target = Some(t);
-                        }
-                    }
-                    Some(MindMapDragDropTarget::MountAsChild(t)) => {
-                        if vm.forest.can_reparent_as_child(drag.node_id, t) {
-                            local.mindmap_drop_target =
-                                Some(MindMapDragDropTarget::MountAsChild(t));
-                        } else {
-                            local.mindmap_drop_target = None;
-                            cycle_warning_target = Some(t);
-                        }
-                    }
-                    Some(MindMapDragDropTarget::DetachToRoot) | None => {
-                        local.mindmap_drop_target = None;
-                    }
-                }
-            } else {
-                let has_parent = dragged_node.is_some_and(|n| n.parent_id.is_some());
-                let start_screen = world_to_screen(
-                    origin,
-                    local.pan_offset,
-                    zoom,
-                    drag.start_world.0,
-                    drag.start_world.1,
-                );
-                let curr_screen = world_to_screen(
-                    origin,
-                    local.pan_offset,
-                    zoom,
-                    drag.current_world.0,
-                    drag.current_world.1,
-                );
-                if has_parent && (curr_screen - start_screen).length() > DETACH_DRAG_THRESHOLD_PX {
-                    local.mindmap_drop_target = Some(MindMapDragDropTarget::DetachToRoot);
-                } else {
-                    local.mindmap_drop_target = None;
-                }
-            }
         } else {
             local.merge_target_node_id = None;
-            local.mindmap_drop_target = None;
         }
     } else {
         local.merge_target_node_id = None;
-        local.mindmap_drop_target = None;
     }
 
     // Update Alt-drag link creation hover target
@@ -1224,9 +1100,6 @@ pub fn render_mindmap_pane(
             .reparent_source_node_id
             .is_some_and(|src| src != node.id && !vm.forest.would_create_cycle(src, Some(node.id)));
         let is_merge_target = local.merge_target_node_id == Some(node.id);
-        let is_mount_child_target =
-            local.mindmap_drop_target == Some(MindMapDragDropTarget::MountAsChild(node.id));
-        let is_cycle_warning = cycle_warning_target == Some(node.id);
         let is_link_target = link_drag_hover_target == Some(node.id);
         let is_inline_editing_this = local.inline_edit_node_id == Some(node.id);
 
@@ -1257,18 +1130,14 @@ pub fn render_mindmap_pane(
             );
         }
 
-        let bg_color = if is_merge_target || is_link_target || is_mount_child_target {
+        let bg_color = if is_merge_target || is_link_target {
             theme::ACCENT_SOFT
-        } else if is_cycle_warning {
-            theme::STATUS_DANGER_SOFT
         } else if is_selected || node_resp.hovered() {
             theme::SURFACE_HOVER
         } else {
             theme::SURFACE_ELEVATED
         };
-        let border_stroke = if is_cycle_warning {
-            egui::Stroke::new(2.0, theme::STATUS_DANGER)
-        } else if is_merge_target || is_link_target || is_mount_child_target {
+        let border_stroke = if is_merge_target || is_link_target {
             egui::Stroke::new(2.5, theme::ACCENT)
         } else if is_reparent_src {
             egui::Stroke::new(2.0, theme::STATUS_WARNING)
@@ -1303,7 +1172,7 @@ pub fn render_mindmap_pane(
             );
         }
 
-        // Drag drop target floating hint labels
+        // Shift-merge target floating hint label
         if is_merge_target {
             canvas_ui.painter().text(
                 egui::pos2(node_rect.center().x, node_rect.min.y - theme::SPACE_SM),
@@ -1311,22 +1180,6 @@ pub fn render_mindmap_pane(
                 "松开合并至该卡片",
                 egui::FontId::proportional(theme::FONT_CAPTION),
                 theme::ACCENT,
-            );
-        } else if is_mount_child_target {
-            canvas_ui.painter().text(
-                egui::pos2(node_rect.center().x, node_rect.min.y - theme::SPACE_SM),
-                egui::Align2::CENTER_BOTTOM,
-                "松开挂载为子节点",
-                egui::FontId::proportional(theme::FONT_CAPTION),
-                theme::ACCENT,
-            );
-        } else if is_cycle_warning {
-            canvas_ui.painter().text(
-                egui::pos2(node_rect.center().x, node_rect.min.y - theme::SPACE_SM),
-                egui::Align2::CENTER_BOTTOM,
-                "禁止循环挂载",
-                egui::FontId::proportional(theme::FONT_CAPTION),
-                theme::STATUS_DANGER,
             );
         }
 
@@ -1426,7 +1279,7 @@ pub fn render_mindmap_pane(
                 } else if let Some(drag) = local.active_node_drag {
                     if drag.node_id == node.id {
                         local.active_node_drag = None;
-                        finalize_single_node_drag(drag, vm, local, intents);
+                        finalize_single_node_drag(drag, local, intents);
                     }
                 }
             }
@@ -1469,13 +1322,18 @@ pub fn render_mindmap_pane(
         let has_source = card.is_some_and(|c| c.anchor_id.is_some());
         let desc_count = vm.forest.descendant_count(node.id);
         let has_children = desc_count > 0;
-        let has_note = card.is_some_and(|c| !c.note_markdown.trim().is_empty());
+        let note_text = card.map_or("", |c| c.note_markdown.trim());
+        let has_note = !note_text.is_empty();
+        let note_visible = has_note
+            && local.show_node_notes
+            && !local.hidden_note_card_ids.contains(&node.card_id);
         let link_count =
             vm.link_index.out_degree(node.card_id) + vm.link_index.in_degree(node.card_id);
         let source_page = card
             .and_then(|c| c.anchor_id)
             .and_then(|aid| vm.snapshot.anchors.get(&aid))
             .map(|a| a.page_idx + 1);
+        let region_tex_opt = vm.card_region_textures.get(&node.card_id).copied();
 
         let left_inset = if card.and_then(|c| c.color).is_some() {
             theme::SPACE_SM * zoom + 3.0 * zoom
@@ -1501,6 +1359,12 @@ pub fn render_mindmap_pane(
             );
             node_ui.shrink_clip_rect(inner_rect.intersect(canvas_rect));
 
+            let body_font_size =
+                (theme::FONT_BODY * zoom).clamp(theme::FONT_CAPTION, theme::FONT_TITLE);
+            let caption_font_size = (theme::FONT_CAPTION * zoom).clamp(9.0, theme::FONT_BODY);
+
+            // Top title row: ONLY shown when inline-editing OR user explicitly set `custom_title`
+            let custom_title = card.and_then(|c| c.custom_title_trimmed());
             if is_inline_editing_this {
                 let edit_resp = node_ui.add(
                     egui::TextEdit::singleline(&mut local.inline_edit_draft)
@@ -1526,59 +1390,28 @@ pub fn render_mindmap_pane(
                     });
                     local.inline_edit_node_id = None;
                 }
-            } else {
-                let title = card.map_or_else(
-                    || "(卡片缺失)".to_owned(),
-                    |c| {
-                        let t = truncate_preview(c.display_title(), 22);
-                        if t.is_empty() {
-                            "未命名卡片".to_owned()
-                        } else {
-                            t
-                        }
-                    },
-                );
+            } else if let Some(title) = custom_title {
                 node_ui.add(
-                    egui::Label::new(egui::RichText::new(title).color(theme::TEXT_PRIMARY).size(
-                        (theme::FONT_BODY * zoom).clamp(theme::FONT_CAPTION, theme::FONT_TITLE),
-                    ))
+                    egui::Label::new(
+                        egui::RichText::new(truncate_preview(title, 22))
+                            .color(theme::TEXT_PRIMARY)
+                            .size(body_font_size)
+                            .strong(),
+                    )
                     .truncate()
                     .selectable(false),
                 );
             }
 
-            if zoom >= 0.65 {
-                node_ui.horizontal(|ui| {
-                    if let Some(page_num) = source_page {
-                        ui.label(
-                            egui::RichText::new(format!("第{page_num}页"))
-                                .size((theme::FONT_CAPTION * zoom).clamp(9.0, theme::FONT_BODY))
-                                .color(theme::TEXT_TERTIARY),
-                        );
-                    }
-                    if has_note {
-                        ui.label(
-                            egui::RichText::new("• 批注")
-                                .size((theme::FONT_CAPTION * zoom).clamp(9.0, theme::FONT_BODY))
-                                .color(theme::ACCENT),
-                        );
-                    }
-                    if link_count > 0 {
-                        ui.label(
-                            egui::RichText::new(format!("⇄{link_count}"))
-                                .size((theme::FONT_CAPTION * zoom).clamp(9.0, theme::FONT_BODY))
-                                .color(theme::TEXT_SECONDARY),
-                        );
-                    }
-                });
-            }
-
-            if let Some(region_tex) = vm.card_region_textures.get(&node.card_id) {
+            // Direct body: region screenshot thumbnail OR text excerpt preview (zero "未命名卡片")
+            if let Some(region_tex) = region_tex_opt {
                 let base_img = compute_mindmap_image_size(region_tex.size_px);
                 let scaled_w = (base_img.x * zoom).min(inner_rect.width()).max(1.0);
                 let aspect = base_img.y / base_img.x.max(1.0);
                 let scaled_h = (scaled_w * aspect).max(1.0);
-                node_ui.add_space(theme::SPACE_XS * zoom);
+                if custom_title.is_some() || is_inline_editing_this {
+                    node_ui.add_space(theme::SPACE_XS * zoom);
+                }
                 let tex = egui::load::SizedTexture::new(
                     region_tex.texture_id,
                     egui::vec2(scaled_w, scaled_h),
@@ -1588,6 +1421,163 @@ pub fn render_mindmap_pane(
                         .fit_to_exact_size(egui::vec2(scaled_w, scaled_h))
                         .corner_radius(theme::corner_sm()),
                 );
+            } else if let Some(card_ref) = card {
+                let excerpt = card_ref.excerpt_text.trim();
+                if !excerpt.is_empty() {
+                    let excerpt_color = if custom_title.is_some() {
+                        theme::TEXT_SECONDARY
+                    } else {
+                        theme::TEXT_PRIMARY
+                    };
+                    node_ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(truncate_preview(excerpt, 36))
+                                .color(excerpt_color)
+                                .size(body_font_size),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    );
+                } else if custom_title.is_none() && !is_inline_editing_this {
+                    node_ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(card_ref.seq_label())
+                                .color(theme::TEXT_SECONDARY)
+                                .size(body_font_size),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    );
+                }
+            }
+
+            if zoom >= 0.65 {
+                node_ui.horizontal(|ui| {
+                    if let Some(page_num) = source_page {
+                        ui.label(
+                            egui::RichText::new(format!("第{page_num}页"))
+                                .size(caption_font_size)
+                                .color(theme::TEXT_TERTIARY),
+                        );
+                    }
+                    if has_note && !note_visible {
+                        let expand_btn = egui::Button::new(
+                            egui::RichText::new("▸ 批注")
+                                .size(caption_font_size)
+                                .color(theme::ACCENT),
+                        )
+                        .frame(false);
+                        if ui
+                            .add(expand_btn)
+                            .on_hover_text("点击展开该卡片批注框")
+                            .clicked()
+                        {
+                            local.show_node_notes = true;
+                            local.hidden_note_card_ids.remove(&node.card_id);
+                        }
+                    }
+                    if link_count > 0 {
+                        ui.label(
+                            egui::RichText::new(format!("⇄{link_count}"))
+                                .size(caption_font_size)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    }
+                });
+            }
+        }
+
+        // Below-card note box when note_markdown is non-empty and visible
+        if note_visible && zoom >= 0.45 {
+            let note_font_size = (theme::FONT_CAPTION * zoom).clamp(9.0, theme::FONT_BODY);
+            let note_pad_x = theme::SPACE_SM * zoom;
+            let note_pad_y = theme::SPACE_XS * zoom;
+            let note_gap = theme::SPACE_XS * zoom;
+            let avail_text_w = (node_rect.width() - note_pad_x * 2.0 - 16.0 * zoom).max(24.0);
+            let chars_per_line = (avail_text_w / (note_font_size * 0.9)).max(8.0) as usize;
+            let est_lines = note_text
+                .lines()
+                .map(|line| (line.chars().count().max(1)).div_ceil(chars_per_line))
+                .sum::<usize>()
+                .clamp(1, 4);
+            let line_h = note_font_size * 1.35;
+            let note_h = (est_lines as f32) * line_h + note_pad_y * 2.0;
+            let note_rect = egui::Rect::from_min_size(
+                egui::pos2(node_rect.min.x, node_rect.max.y + note_gap),
+                egui::vec2(node_rect.width(), note_h),
+            );
+            if note_rect.intersects(canvas_rect) {
+                canvas_ui.painter().rect(
+                    note_rect,
+                    theme::radius_sm_f32() * zoom,
+                    theme::SURFACE_PRIMARY,
+                    egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    egui::StrokeKind::Inside,
+                );
+
+                let note_inner = egui::Rect::from_min_max(
+                    egui::pos2(note_rect.min.x + note_pad_x, note_rect.min.y + note_pad_y),
+                    egui::pos2(note_rect.max.x - note_pad_x, note_rect.max.y - note_pad_y),
+                );
+                if note_inner.width() > theme::SPACE_MD && note_inner.height() > theme::SPACE_SM {
+                    let mut note_ui = canvas_ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(("mm_node_note_box", node.id))
+                            .max_rect(note_inner)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    note_ui.shrink_clip_rect(note_inner.intersect(canvas_rect));
+
+                    let btn_size = (14.0 * zoom).clamp(12.0, 18.0);
+                    let collapse_rect = egui::Rect::from_min_size(
+                        egui::pos2(note_inner.max.x - btn_size, note_inner.min.y),
+                        egui::vec2(btn_size, btn_size),
+                    );
+                    let collapse_resp = note_ui.interact(
+                        collapse_rect,
+                        note_ui.make_persistent_id(("mm_node_note_collapse", node.id)),
+                        egui::Sense::click(),
+                    );
+                    note_ui.painter().text(
+                        collapse_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "▾",
+                        egui::FontId::proportional(note_font_size),
+                        if collapse_resp.hovered() {
+                            theme::TEXT_PRIMARY
+                        } else {
+                            theme::TEXT_TERTIARY
+                        },
+                    );
+                    if collapse_resp.on_hover_text("收起此卡片批注框").clicked() {
+                        local.hidden_note_card_ids.insert(node.card_id);
+                    }
+
+                    let text_rect = egui::Rect::from_min_max(
+                        note_inner.min,
+                        egui::pos2(
+                            (note_inner.max.x - btn_size - theme::SPACE_XS * zoom)
+                                .max(note_inner.min.x + 12.0),
+                            note_inner.max.y,
+                        ),
+                    );
+                    let mut text_ui = note_ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(("mm_node_note_text", node.id))
+                            .max_rect(text_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    text_ui.shrink_clip_rect(text_rect.intersect(canvas_rect));
+                    text_ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(note_text)
+                                .size(note_font_size)
+                                .color(theme::TEXT_SECONDARY),
+                        )
+                        .wrap()
+                        .selectable(false),
+                    );
+                }
             }
         }
 
@@ -1661,60 +1651,6 @@ pub fn render_mindmap_pane(
             has_parent: node.parent_id.is_some(),
             rect: node_rect,
         });
-    }
-
-    // Paint sibling reorder insertion line or blank-space detach badge on top of nodes
-    if let Some(drop_target) = local.mindmap_drop_target {
-        match drop_target {
-            MindMapDragDropTarget::InsertBefore(target_id)
-            | MindMapDragDropTarget::InsertAfter(target_id) => {
-                if let Some((_, _, target_rect)) = all_visible_screen_rects
-                    .iter()
-                    .find(|&&(nid, _, _)| nid == target_id)
-                {
-                    let line_y = match drop_target {
-                        MindMapDragDropTarget::InsertBefore(_) => {
-                            target_rect.min.y - theme::SPACE_XS
-                        }
-                        MindMapDragDropTarget::InsertAfter(_) => {
-                            target_rect.max.y + theme::SPACE_XS
-                        }
-                        _ => target_rect.center().y,
-                    };
-                    let p0 = egui::pos2(target_rect.min.x, line_y);
-                    let p1 = egui::pos2(target_rect.max.x, line_y);
-                    canvas_ui
-                        .painter()
-                        .line_segment([p0, p1], egui::Stroke::new(2.5, theme::ACCENT));
-                    canvas_ui
-                        .painter()
-                        .circle_filled(p0, theme::SPACE_XS, theme::ACCENT);
-                    canvas_ui
-                        .painter()
-                        .circle_filled(p1, theme::SPACE_XS, theme::ACCENT);
-                }
-            }
-            MindMapDragDropTarget::DetachToRoot => {
-                if let Some(drag) = local.active_node_drag {
-                    if let Some((_, _, dragged_rect)) = all_visible_screen_rects
-                        .iter()
-                        .find(|&&(nid, _, _)| nid == drag.node_id)
-                    {
-                        canvas_ui.painter().text(
-                            egui::pos2(
-                                dragged_rect.center().x,
-                                dragged_rect.min.y - theme::SPACE_SM,
-                            ),
-                            egui::Align2::CENTER_BOTTOM,
-                            "松开脱离父节点",
-                            egui::FontId::proportional(theme::FONT_CAPTION),
-                            theme::STATUS_WARNING,
-                        );
-                    }
-                }
-            }
-            MindMapDragDropTarget::MountAsChild(_) => {}
-        }
     }
 
     // Paint Marquee selection rectangle on top of nodes
@@ -1800,7 +1736,7 @@ pub fn render_mindmap_pane(
     // Clear stale drags if mouse button is released outside window
     if !ctx.input(|i| i.pointer.primary_down()) {
         if let Some(drag) = local.active_node_drag.take() {
-            finalize_single_node_drag(drag, vm, local, intents);
+            finalize_single_node_drag(drag, local, intents);
         }
         if let Some(finished) = local.active_batch_drag.take() {
             let deltas = finished

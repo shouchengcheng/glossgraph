@@ -20,15 +20,16 @@ pub use text_shaper::{TextMetrics, TextShaper};
 pub use theme::{apply_theme, install_cjk_fallback_fonts};
 pub use toast::{ToastKind, ToastMessage, ToastState, DEFAULT_TOAST_DURATION_SECS};
 pub use view_model::{
-    anchor_pulse_intensity, apply_region_resize_handle, clamp_to_viewport, classify_node_drop_zone,
-    compute_fit_to_view_camera, compute_mindmap_image_size, compute_mindmap_node_size,
-    compute_reader_page_layout, eval_cubic_bezier, hit_test_marquee_nodes,
-    node_focus_pulse_intensity, norm_rect_to_screen, point_to_cubic_bezier_dist_sq,
-    screen_rect_to_norm, screen_to_world, truncate_preview, world_to_screen, ActiveBatchDrag,
-    ActiveNodeDrag, ActiveRegionResize, AnchorPulse, CardPoolFilter, CardRegionTexture,
-    InspectorTab, MindMapDragDropTarget, PageTextureView, PendingReaderSelection, ReaderPageLayout,
-    ReaderToolMode, RegionPreview, RegionResizeHandle, UiIntent, UiLocalState, UiViewModel,
-    ANCHOR_PULSE_DURATION_SECS, DEFAULT_PAGE_SIZE_PT, MIN_READER_PAGE_WIDTH_PT,
+    anchor_pulse_intensity, apply_region_resize_handle, clamp_to_viewport,
+    compute_continuous_doc_layout, compute_fit_to_view_camera, compute_mindmap_image_size,
+    compute_mindmap_node_size, compute_reader_page_layout, compute_visible_page_window,
+    eval_cubic_bezier, hit_test_marquee_nodes, node_focus_pulse_intensity, norm_rect_to_screen,
+    point_to_cubic_bezier_dist_sq, screen_rect_to_norm, screen_to_world, truncate_preview,
+    world_to_screen, ActiveBatchDrag, ActiveNodeDrag, ActiveRegionResize, AnchorPulse,
+    CardPoolFilter, CardRegionTexture, ContinuousDocLayout, InspectorTab, PageLayoutSlot,
+    PageTextureView, PendingReaderSelection, ReaderPageLayout, ReaderToolMode, RegionPreview,
+    RegionResizeHandle, UiIntent, UiLocalState, UiViewModel, ANCHOR_PULSE_DURATION_SECS,
+    DEFAULT_PAGE_SIZE_PT, MIN_READER_PAGE_WIDTH_PT, PAGE_VERTICAL_GAP_PT, READER_BOTTOM_PADDING_PT,
     READER_HORIZONTAL_MARGIN_PT, VIEWPORT_CLAMP_MARGIN,
 };
 
@@ -115,36 +116,99 @@ pub fn render_workspace_ui(
 
                 ui.separator();
 
+                let folder_label = vm.vault_dir_name.map_or_else(
+                    || "📁 选择工作文件夹".to_owned(),
+                    |name| format!("📁 {}", truncate_preview(name, 16)),
+                );
+                let folder_tooltip = vm.vault_dir_path.map_or_else(
+                    || "选择或切换本地 PDF 工作文件夹".to_owned(),
+                    |path| format!("当前 PDF 工作文件夹：{path}\n点击切换工作文件夹"),
+                );
+                if ui
+                    .button(folder_label)
+                    .on_hover_text(folder_tooltip)
+                    .clicked()
+                {
+                    intents.push(UiIntent::RequestOpenVaultFolderDialog);
+                }
+
                 let active_doc = vm
                     .active_doc_id
                     .and_then(|id| vm.snapshot.documents.get(&id));
                 let selected_doc_label = active_doc.map_or_else(
-                    || "选择文档…".to_owned(),
+                    || "选择 PDF…".to_owned(),
                     |d| truncate_preview(&d.title, 22),
                 );
-                egui::ComboBox::from_id_salt("top_doc_switcher")
+                let mut sorted_docs: Vec<&gloss_core::Document> =
+                    vm.snapshot.documents.values().collect();
+                sorted_docs.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));
+
+                let combo_resp = egui::ComboBox::from_id_salt("top_doc_switcher")
                     .selected_text(selected_doc_label)
-                    .width(180.0)
+                    .width(200.0)
                     .show_ui(ui, |ui| {
-                        for doc in vm.snapshot.documents.values() {
-                            let selected = vm.active_doc_id == Some(doc.id);
-                            if ui
-                                .selectable_label(selected, truncate_preview(&doc.title, 32))
-                                .clicked()
-                                && !selected
-                            {
-                                intents.push(UiIntent::SelectDocument(doc.id));
+                        if sorted_docs.is_empty() {
+                            ui.label(
+                                egui::RichText::new("当前工作文件夹暂无 PDF")
+                                    .size(theme::FONT_CAPTION)
+                                    .color(theme::TEXT_TERTIARY),
+                            );
+                        } else {
+                            for doc in &sorted_docs {
+                                let selected = vm.active_doc_id == Some(doc.id);
+                                let path_ok =
+                                    vm.doc_path_exists.get(&doc.id).copied().unwrap_or(true);
+                                ui.horizontal(|ui| {
+                                    let row_label = match doc
+                                        .relative_path
+                                        .as_deref()
+                                        .filter(|p| p.contains('/'))
+                                    {
+                                        Some(rel) => format!(
+                                            "{} ({})",
+                                            truncate_preview(&doc.title, 20),
+                                            truncate_preview(rel, 16)
+                                        ),
+                                        None => truncate_preview(&doc.title, 28),
+                                    };
+                                    if ui.selectable_label(selected, row_label).clicked()
+                                        && !selected
+                                    {
+                                        intents.push(UiIntent::SelectDocument(doc.id));
+                                    }
+                                    if !path_ok {
+                                        ui.label(
+                                            egui::RichText::new("缺失")
+                                                .size(theme::FONT_CAPTION)
+                                                .color(theme::STATUS_WARNING),
+                                        );
+                                    }
+                                    let del_btn = egui::Button::new(
+                                        egui::RichText::new("删除")
+                                            .size(theme::FONT_CAPTION)
+                                            .color(theme::STATUS_DANGER),
+                                    )
+                                    .small();
+                                    if ui
+                                        .add(del_btn)
+                                        .on_hover_text("移除文档记录（可选将原 PDF 移入回收目录）")
+                                        .clicked()
+                                    {
+                                        local.doc_library_open = true;
+                                        local.pending_delete_doc_id = Some(doc.id);
+                                        local.delete_doc_move_to_trash = false;
+                                    }
+                                });
                             }
                         }
-                        if !vm.snapshot.documents.is_empty() {
-                            ui.separator();
-                        }
-                        if ui.button("打开 PDF… (Ctrl+O)").clicked() {
-                            intents.push(UiIntent::RequestOpenDocumentDialog);
-                        }
+                        ui.separator();
                         if ui.button("文档库管理…").clicked() {
                             local.doc_library_open = true;
                             local.pending_delete_doc_id = None;
+                            local.delete_doc_move_to_trash = false;
+                        }
+                        if ui.button("导入单个 PDF… (Ctrl+O)").clicked() {
+                            intents.push(UiIntent::RequestOpenDocumentDialog);
                         }
                         if let Some(doc) = active_doc {
                             if ui
@@ -158,10 +222,11 @@ pub fn render_workspace_ui(
                             }
                         }
                     });
-
-                if active_doc.is_none() && ui.button("打开 PDF").clicked() {
-                    intents.push(UiIntent::RequestOpenDocumentDialog);
+                let dropdown_open = combo_resp.inner.is_some();
+                if dropdown_open && !local.pdf_dropdown_was_open {
+                    intents.push(UiIntent::RefreshVaultFolder);
                 }
+                local.pdf_dropdown_was_open = dropdown_open;
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let help_resp = ui.add(egui::Button::selectable(local.help_overlay_open, "?"));
@@ -295,6 +360,7 @@ mod tests {
         let empty_links = LinkIndex::new();
         let empty_region_tex = std::collections::HashMap::new();
         let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
         let empty_vm = UiViewModel {
             snapshot: empty_state.snapshot(),
             forest: &empty_forest,
@@ -302,12 +368,17 @@ mod tests {
             active_doc_id: None,
             active_page_idx: 0,
             active_page_size_pt: None,
+            active_doc_page_sizes_pt: &[],
             fit_to_width: true,
             zoom: 1.0,
             active_page_texture: None,
+            active_page_textures: &empty_page_tex,
             region_preview: None,
             card_region_textures: &empty_region_tex,
             doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
             focused_anchor_id: None,
             selected_card_id: None,
             selected_node_id: None,
@@ -336,6 +407,7 @@ mod tests {
                 doc_id: None,
                 title: "分布式系统精读".to_owned(),
                 file_path: "/tmp/test.pdf".to_owned(),
+                relative_path: Some("test.pdf".to_owned()),
                 page_count: 5,
                 fingerprint: DocumentFingerprint {
                     file_size: 1024,
@@ -435,6 +507,15 @@ mod tests {
         );
         let mut populated_doc_exists = std::collections::HashMap::new();
         populated_doc_exists.insert(doc_id, true);
+        let mut populated_page_tex = std::collections::HashMap::new();
+        populated_page_tex.insert(
+            0,
+            PageTextureView {
+                texture_id: egui::TextureId::User(1),
+                size_px: [520, 720],
+            },
+        );
+        let populated_page_sizes = [[595.0, 842.0]; 5];
 
         let populated_vm = UiViewModel {
             snapshot: state.snapshot(),
@@ -443,12 +524,14 @@ mod tests {
             active_doc_id: Some(doc_id),
             active_page_idx: 0,
             active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &populated_page_sizes,
             fit_to_width: true,
             zoom: 1.0,
             active_page_texture: Some(PageTextureView {
                 texture_id: egui::TextureId::User(1),
                 size_px: [520, 720],
             }),
+            active_page_textures: &populated_page_tex,
             region_preview: Some(RegionPreview {
                 blob_hash: "blobhash_001",
                 texture_id: egui::TextureId::User(2),
@@ -456,6 +539,9 @@ mod tests {
             }),
             card_region_textures: &populated_region_tex,
             doc_path_exists: &populated_doc_exists,
+            vault_dir_name: Some("精读目录"),
+            vault_dir_path: Some("/tmp/精读目录"),
+            scroll_to_target: None,
             focused_anchor_id: Some(anchor_id),
             selected_card_id: Some(card_b),
             selected_node_id: Some(node_a),
@@ -618,6 +704,7 @@ mod tests {
                 doc_id: None,
                 title: "操作系统导论".to_owned(),
                 file_path: "/tmp/os.pdf".to_owned(),
+                relative_path: Some("os.pdf".to_owned()),
                 page_count: 12,
                 fingerprint: DocumentFingerprint {
                     file_size: 2048,
@@ -636,6 +723,8 @@ mod tests {
         let region_tex = std::collections::HashMap::new();
         let mut doc_exists = std::collections::HashMap::new();
         doc_exists.insert(doc_id, false);
+        let empty_page_tex = std::collections::HashMap::new();
+        let page_sizes = [[595.0, 842.0]; 12];
 
         let vm = UiViewModel {
             snapshot: state.snapshot(),
@@ -644,12 +733,17 @@ mod tests {
             active_doc_id: Some(doc_id),
             active_page_idx: 0,
             active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &page_sizes,
             fit_to_width: true,
             zoom: 1.0,
             active_page_texture: None,
+            active_page_textures: &empty_page_tex,
             region_preview: None,
             card_region_textures: &region_tex,
             doc_path_exists: &doc_exists,
+            vault_dir_name: Some("操作系统"),
+            vault_dir_path: Some("/tmp/操作系统"),
+            scroll_to_target: None,
             focused_anchor_id: None,
             selected_card_id: None,
             selected_node_id: None,
@@ -756,5 +850,169 @@ mod tests {
         );
         out_esc3.drop_without_applying_deltas();
         assert!(!local.doc_library_open);
+    }
+
+    #[test]
+    fn mindmap_node_hides_title_when_custom_title_is_none_and_renders_note_box_with_toggle() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        apply_theme(&ctx);
+
+        let mut state = WorkspaceState::new();
+        let doc_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "编译原理".to_owned(),
+                file_path: "/tmp/compiler.pdf".to_owned(),
+                relative_path: Some("compiler.pdf".to_owned()),
+                page_count: 2,
+                fingerprint: DocumentFingerprint {
+                    file_size: 512,
+                    head_tail_blake3: "cmp_hash".to_owned(),
+                },
+                now_ms: 10,
+            })
+            .unwrap();
+        let doc_id = match &doc_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+
+        // Text excerpt card has custom_title: None and non-empty note_markdown
+        let excerpt_ev = state
+            .apply(Command::CreateTextExcerpt {
+                doc_id,
+                page_idx: 0,
+                char_start: 0,
+                char_end: 10,
+                quad_points: vec![NormQuad::from_rect(
+                    NormRect::new(0.1, 0.2, 0.3, 0.05).unwrap(),
+                )],
+                style: AnnotationStyle::Highlight {
+                    color: AnnotationColor::Green,
+                },
+                excerpt_text: "语法分析树与抽象语法树".to_owned(),
+                note_markdown: "这是一条多行 Markdown 批注\n用于测试脑图下方批注小框".to_owned(),
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: None,
+                    x: 40.0,
+                    y: 40.0,
+                }),
+                now_ms: 20,
+            })
+            .unwrap();
+        let card_id = match &excerpt_ev[1] {
+            DomainEvent::CardCreated(c) => c.id,
+            _ => unreachable!(),
+        };
+        let node_id = match &excerpt_ev[2] {
+            DomainEvent::MindMapNodeCreated(n) => n.id,
+            _ => unreachable!(),
+        };
+
+        let card = state.snapshot().cards.get(&card_id).unwrap();
+        assert!(card.custom_title_trimmed().is_none());
+        assert_eq!(card.display_label(), "#1");
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let region_tex = std::collections::HashMap::new();
+        let doc_exists = std::collections::HashMap::new();
+        let page_tex = std::collections::HashMap::new();
+        let page_sizes = [[595.0, 842.0]; 2];
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &page_sizes,
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &page_tex,
+            region_preview: None,
+            card_region_textures: &region_tex,
+            doc_path_exists: &doc_exists,
+            vault_dir_name: Some("编译原理目录"),
+            vault_dir_path: Some("/tmp/编译原理目录"),
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: Some(card_id),
+            selected_node_id: Some(node_id),
+            focus_mindmap_node_request: None,
+            can_undo: true,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1280.0, 800.0),
+        ));
+        let mut local = UiLocalState::new();
+        let mut shaper = TextShaper::new();
+        assert!(
+            local.show_node_notes,
+            "node notes should be visible by default"
+        );
+
+        // Render with note box visible
+        let out_visible = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_workspace_ui(ui, &vm, &mut local, &mut shaper);
+            },
+        );
+        out_visible.drop_without_applying_deltas();
+
+        // Press Ctrl/Cmd + Shift + N -> toggles show_node_notes to false
+        let out_toggle_off = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.2),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::N,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_workspace_ui(ui, &vm, &mut local, &mut shaper);
+            },
+        );
+        out_toggle_off.drop_without_applying_deltas();
+        assert!(!local.show_node_notes);
+
+        // Press Ctrl/Cmd + Shift + N again -> toggles show_node_notes back to true
+        let out_toggle_on = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.3),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::N,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_workspace_ui(ui, &vm, &mut local, &mut shaper);
+            },
+        );
+        out_toggle_on.drop_without_applying_deltas();
+        assert!(local.show_node_notes);
     }
 }

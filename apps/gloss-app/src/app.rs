@@ -12,9 +12,11 @@ use gloss_ui::{
     PageTextureView, RegionPreview, TextShaper, UiIntent, UiLocalState,
 };
 
+use crate::app_config::{save_app_config, AppConfig};
 use crate::controller::{AppController, AppError};
 
 enum DialogOutcome {
+    OpenVaultFolder(Option<PathBuf>),
     OpenPdf(Option<PathBuf>),
     RelocateDir(DocumentId, Option<PathBuf>),
 }
@@ -23,9 +25,10 @@ enum DialogOutcome {
 /// and non-blocking native file dialogs.
 pub struct GlossDesktopApp {
     controller: AppController,
+    config_dir: Option<PathBuf>,
     local: UiLocalState,
     shaper: TextShaper,
-    active_page_tex: Option<(DocumentId, u32, u32, egui::TextureHandle)>,
+    page_textures: HashMap<(DocumentId, u32), (u32, egui::TextureHandle)>,
     blob_tex_cache: HashMap<String, egui::TextureHandle>,
     card_region_tex_cache: HashMap<CardId, (String, egui::TextureHandle)>,
     dialog_tx: Sender<DialogOutcome>,
@@ -39,24 +42,53 @@ impl GlossDesktopApp {
         cc: &eframe::CreationContext<'_>,
         data_dir: impl AsRef<Path>,
     ) -> Result<Self, AppError> {
+        Self::new_with_config(cc, data_dir, None)
+    }
+
+    /// Initializes the desktop app backed by workspace data inside `data_dir` and optional
+    /// app-level config directory for persisting `app_config.json`.
+    pub fn new_with_config(
+        cc: &eframe::CreationContext<'_>,
+        data_dir: impl AsRef<Path>,
+        config_dir: Option<PathBuf>,
+    ) -> Result<Self, AppError> {
+        let controller = AppController::open(data_dir)?;
+        Ok(Self::from_controller(cc, controller, config_dir))
+    }
+
+    /// Initializes the desktop app inside a Folder-First Vault directory (`<vault_dir>/.glossgraph/`).
+    pub fn new_in_vault(
+        cc: &eframe::CreationContext<'_>,
+        vault_dir: impl AsRef<Path>,
+        config_dir: Option<PathBuf>,
+    ) -> Result<Self, AppError> {
+        let controller = AppController::open_vault(vault_dir)?;
+        Ok(Self::from_controller(cc, controller, config_dir))
+    }
+
+    fn from_controller(
+        cc: &eframe::CreationContext<'_>,
+        controller: AppController,
+        config_dir: Option<PathBuf>,
+    ) -> Self {
         let mut shaper = TextShaper::new();
         apply_theme(&cc.egui_ctx);
         let _ = install_cjk_fallback_fonts(&cc.egui_ctx, &mut shaper);
 
-        let controller = AppController::open(data_dir)?;
         let (dialog_tx, dialog_rx) = mpsc::channel();
 
-        Ok(Self {
+        Self {
             controller,
+            config_dir,
             local: UiLocalState::new(),
             shaper,
-            active_page_tex: None,
+            page_textures: HashMap::new(),
             blob_tex_cache: HashMap::new(),
             card_region_tex_cache: HashMap::new(),
             dialog_tx,
             dialog_rx,
             dialog_in_flight: false,
-        })
+        }
     }
 
     /// Returns a read-only reference to the underlying [`AppController`].
@@ -70,10 +102,53 @@ impl GlossDesktopApp {
         &mut self.controller
     }
 
+    /// Switches the active workspace to `new_vault_dir`, flushing current storage, clearing GPU
+    /// caches, persisting `last_vault_dir`, and triggering a background vault PDF scan.
+    pub fn switch_vault_folder(&mut self, new_vault_dir: PathBuf) {
+        let _ = self.controller.flush_storage();
+
+        match AppController::open_vault(&new_vault_dir) {
+            Ok(mut next_controller) => {
+                if let Some(cfg_dir) = self.config_dir.clone() {
+                    let cfg = AppConfig {
+                        last_vault_dir: Some(new_vault_dir.clone()),
+                    };
+                    let _ = thread::Builder::new()
+                        .name("gloss-save-config".to_owned())
+                        .spawn(move || {
+                            let _ = save_app_config(&cfg_dir, &cfg);
+                        });
+                }
+
+                let name = next_controller
+                    .vault_dir_name()
+                    .unwrap_or("工作文件夹")
+                    .to_owned();
+                next_controller.set_status(format!("已切换工作文件夹「{name}」"), false);
+
+                self.controller = next_controller;
+                self.page_textures.clear();
+                self.blob_tex_cache.clear();
+                self.card_region_tex_cache.clear();
+                self.local = UiLocalState::new();
+            }
+            Err(err) => {
+                self.controller
+                    .set_status(format!("切换工作文件夹失败：{err}"), false);
+            }
+        }
+    }
+
     fn poll_dialog_results(&mut self) {
         while let Ok(outcome) = self.dialog_rx.try_recv() {
             self.dialog_in_flight = false;
             match outcome {
+                DialogOutcome::OpenVaultFolder(Some(vault_dir)) => {
+                    self.switch_vault_folder(vault_dir);
+                }
+                DialogOutcome::OpenVaultFolder(None) => {
+                    self.controller.set_status("已取消选择工作文件夹", false);
+                }
                 DialogOutcome::OpenPdf(Some(path)) => {
                     self.controller.open_pdf_path(path);
                 }
@@ -90,6 +165,36 @@ impl GlossDesktopApp {
         }
     }
 
+    fn spawn_open_vault_folder_dialog(&mut self, ctx: &egui::Context) {
+        if self.dialog_in_flight {
+            self.controller
+                .set_status("已有文件对话框处于打开状态", false);
+            return;
+        }
+        self.dialog_in_flight = true;
+
+        let initial_dir = self.controller.vault_dir.clone().filter(|dir| dir.exists());
+        let tx = self.dialog_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        if let Err(err) = thread::Builder::new()
+            .name("gloss-open-vault-dialog".to_owned())
+            .spawn(move || {
+                let mut dialog = rfd::FileDialog::new().set_title("选择 PDF 工作文件夹");
+                if let Some(dir) = initial_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                let picked = dialog.pick_folder();
+                let _ = tx.send(DialogOutcome::OpenVaultFolder(picked));
+                repaint_ctx.request_repaint();
+            })
+        {
+            self.dialog_in_flight = false;
+            self.controller
+                .set_status(format!("无法打开文件夹对话框：{err}"), false);
+        }
+    }
+
     fn spawn_open_pdf_dialog(&mut self, ctx: &egui::Context) {
         if self.dialog_in_flight {
             self.controller
@@ -97,16 +202,21 @@ impl GlossDesktopApp {
             return;
         }
         self.dialog_in_flight = true;
+
+        let initial_dir = self.controller.vault_dir.clone().filter(|dir| dir.exists());
         let tx = self.dialog_tx.clone();
         let repaint_ctx = ctx.clone();
 
         if let Err(err) = thread::Builder::new()
             .name("gloss-open-pdf-dialog".to_owned())
             .spawn(move || {
-                let picked = rfd::FileDialog::new()
+                let mut dialog = rfd::FileDialog::new()
                     .set_title("打开 PDF 文档")
-                    .add_filter("PDF 文档", &["pdf"])
-                    .pick_file();
+                    .add_filter("PDF 文档", &["pdf"]);
+                if let Some(dir) = initial_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                let picked = dialog.pick_file();
                 let _ = tx.send(DialogOutcome::OpenPdf(picked));
                 repaint_ctx.request_repaint();
             })
@@ -133,7 +243,8 @@ impl GlossDesktopApp {
             .get(&doc_id)
             .and_then(|doc| Path::new(&doc.file_path).parent())
             .filter(|dir| dir.exists())
-            .map(Path::to_path_buf);
+            .map(Path::to_path_buf)
+            .or_else(|| self.controller.vault_dir.clone().filter(|dir| dir.exists()));
 
         let tx = self.dialog_tx.clone();
         let repaint_ctx = ctx.clone();
@@ -157,10 +268,18 @@ impl GlossDesktopApp {
     }
 
     fn upload_pending_textures(&mut self, ctx: &egui::Context) {
-        if let Some(pending) = self.controller.pending_page_texture.take() {
-            if self.controller.active_doc_id == Some(pending.doc_id)
-                && self.controller.active_page_idx == pending.page_idx
+        let mut updates = std::mem::take(&mut self.controller.pending_page_textures);
+        if let Some(single) = self.controller.pending_page_texture.take() {
+            if !updates
+                .iter()
+                .any(|u| u.doc_id == single.doc_id && u.page_idx == single.page_idx)
             {
+                updates.push(single);
+            }
+        }
+
+        for pending in updates {
+            if self.controller.active_doc_id == Some(pending.doc_id) {
                 let image = egui::ColorImage::from_rgba_unmultiplied(
                     [pending.width as usize, pending.height as usize],
                     &pending.rgba,
@@ -170,13 +289,27 @@ impl GlossDesktopApp {
                     pending.doc_id, pending.page_idx, pending.zoom_thousandths
                 );
                 let handle = ctx.load_texture(tex_name, image, egui::TextureOptions::LINEAR);
-                self.active_page_tex = Some((
-                    pending.doc_id,
-                    pending.page_idx,
-                    pending.zoom_thousandths,
-                    handle,
-                ));
+                self.page_textures.insert(
+                    (pending.doc_id, pending.page_idx),
+                    (pending.zoom_thousandths, handle),
+                );
             }
+        }
+
+        // Keep GPU page texture cache strictly bounded around the active visible window.
+        if let Some(active_doc_id) = self.controller.active_doc_id {
+            let active_page = self.controller.active_page_idx;
+            let (mut keep_min, mut keep_max) =
+                (active_page.saturating_sub(2), active_page.saturating_add(2));
+            if let Some((win_min, win_max)) = self.controller.desired_render_page_bounds() {
+                keep_min = keep_min.min(win_min.saturating_sub(1));
+                keep_max = keep_max.max(win_max.saturating_add(1));
+            }
+            self.page_textures.retain(|&(doc_id, page_idx), _| {
+                doc_id == active_doc_id && page_idx >= keep_min && page_idx <= keep_max
+            });
+        } else {
+            self.page_textures.clear();
         }
 
         for pending in self.controller.pending_region_textures.drain(..) {
@@ -236,22 +369,30 @@ impl eframe::App for GlossDesktopApp {
         self.controller.request_all_card_region_previews();
         self.upload_pending_textures(&ctx);
 
-        let page_tex_view =
-            self.active_page_tex
-                .as_ref()
-                .and_then(|(doc_id, page_idx, _zoom_t, handle)| {
-                    if self.controller.active_doc_id == Some(*doc_id)
-                        && self.controller.active_page_idx == *page_idx
-                    {
-                        let size = handle.resolution();
-                        Some(PageTextureView::new(
-                            handle.id(),
-                            [size[0] as u32, size[1] as u32],
-                        ))
-                    } else {
-                        None
-                    }
-                });
+        let active_page_textures: HashMap<u32, PageTextureView> = self
+            .controller
+            .active_doc_id
+            .map(|active_doc_id| {
+                self.page_textures
+                    .iter()
+                    .filter_map(|(&(doc_id, page_idx), (_, handle))| {
+                        if doc_id == active_doc_id {
+                            let size = handle.resolution();
+                            Some((
+                                page_idx,
+                                PageTextureView::new(handle.id(), [size[0] as u32, size[1] as u32]),
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let page_tex_view = active_page_textures
+            .get(&self.controller.active_page_idx)
+            .copied();
 
         let card_region_textures: HashMap<CardId, CardRegionTexture> = self
             .card_region_tex_cache
@@ -282,18 +423,33 @@ impl eframe::App for GlossDesktopApp {
             });
 
         let intents = {
-            let vm =
-                self.controller
-                    .view_model(page_tex_view, region_tex_view, &card_region_textures);
+            let vm = self.controller.view_model(
+                page_tex_view,
+                &active_page_textures,
+                region_tex_view,
+                &card_region_textures,
+            );
             render_workspace_ui(ui, &vm, &mut self.local, &mut self.shaper)
         };
         self.controller.focus_mindmap_node_request = None;
+        self.controller.scroll_to_target = None;
 
         for intent in intents {
             match intent {
+                UiIntent::RequestOpenVaultFolderDialog => self.spawn_open_vault_folder_dialog(&ctx),
                 UiIntent::RequestOpenDocumentDialog => self.spawn_open_pdf_dialog(&ctx),
                 UiIntent::RequestRelocateDocumentDialog { doc_id } => {
                     self.spawn_relocate_dir_dialog(&ctx, doc_id);
+                }
+                UiIntent::RemoveDocument {
+                    doc_id,
+                    move_to_trash,
+                } => {
+                    self.page_textures.retain(|&(d, _), _| d != doc_id);
+                    self.controller.handle_intent(UiIntent::RemoveDocument {
+                        doc_id,
+                        move_to_trash,
+                    });
                 }
                 other => self.controller.handle_intent(other),
             }
@@ -305,6 +461,7 @@ impl eframe::App for GlossDesktopApp {
             || self.local.node_focus_pulse.is_some()
             || self.local.toast.current().is_some()
             || self.controller.focus_mindmap_node_request.is_some()
+            || self.controller.scroll_to_target.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -381,11 +538,11 @@ mod tests {
         assert!(app.controller().pending_page_texture.is_none());
         assert!(app.controller().pending_region_textures.is_empty());
         assert!(
-            app.active_page_tex.is_some(),
-            "active page texture must be uploaded"
+            app.page_textures.contains_key(&(doc_id, 0)),
+            "active page texture must be uploaded into multi-page cache"
         );
 
-        // Changing render_scale (e.g. during divider drag) must NOT drop or blank out active_page_tex.
+        // Changing render_scale (e.g. during divider drag) must NOT drop or blank out page_textures.
         app.controller_mut()
             .handle_intent(UiIntent::RequestRenderScale { scale: 1.75 });
         let resize_out = ctx.run_ui(
@@ -400,7 +557,7 @@ mod tests {
         );
         resize_out.drop_without_applying_deltas();
         assert!(
-            app.active_page_tex.is_some(),
+            app.page_textures.contains_key(&(doc_id, 0)),
             "existing texture must remain visible while higher-DPI render is in flight"
         );
 

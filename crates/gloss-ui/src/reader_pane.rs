@@ -9,17 +9,16 @@ use gloss_core::{
 use crate::theme;
 use crate::view_model::{
     anchor_pulse_intensity, apply_region_resize_handle, clamp_to_viewport,
-    compute_reader_page_layout, norm_rect_to_screen, screen_rect_to_norm, ActiveRegionResize,
-    AnchorPulse, PendingReaderSelection, ReaderToolMode, RegionResizeHandle, UiIntent,
-    UiLocalState, UiViewModel, DEFAULT_PAGE_SIZE_PT, READER_HORIZONTAL_MARGIN_PT,
+    compute_continuous_doc_layout, compute_visible_page_window, norm_rect_to_screen,
+    screen_rect_to_norm, ActiveRegionResize, AnchorPulse, ContinuousDocLayout,
+    PendingReaderSelection, ReaderToolMode, RegionResizeHandle, UiIntent, UiLocalState,
+    UiViewModel, DEFAULT_PAGE_SIZE_PT, PAGE_VERTICAL_GAP_PT, READER_HORIZONTAL_MARGIN_PT,
     VIEWPORT_CLAMP_MARGIN,
 };
 
 const MIN_DRAG_PIXELS: f32 = 4.0;
 const RESIZE_DEBOUNCE_SECS: f64 = 0.08;
 const PANE_WIDTH_EPSILON_PT: f32 = 0.5;
-const TEXTURE_WIDTH_REL_TOLERANCE: f32 = 0.04;
-const TEXTURE_WIDTH_ABS_TOLERANCE_PX: f32 = 12.0;
 
 const ALL_RESIZE_HANDLES: [RegionResizeHandle; 8] = [
     RegionResizeHandle::TopLeft,
@@ -559,14 +558,15 @@ fn render_reader_micro_pill(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn maybe_request_render_scale(
+fn maybe_sync_visible_pages(
     ctx: &egui::Context,
     pane_width: f32,
-    logical_width: f32,
-    target_scale: f32,
-    pixels_per_point: f32,
+    doc_id: gloss_core::DocumentId,
+    first_vis: u32,
+    last_vis: u32,
+    center_page: u32,
+    doc_layout: &ContinuousDocLayout,
     now_secs: f64,
-    vm: &UiViewModel<'_>,
     local: &mut UiLocalState,
     intents: &mut Vec<UiIntent>,
 ) {
@@ -593,33 +593,37 @@ fn maybe_request_render_scale(
         local.last_reader_resize_time_secs = None;
     }
 
-    let scale_changed = match local.last_requested_render_scale {
-        Some(prev_scale) => (target_scale - prev_scale).abs() > (prev_scale * 0.02).max(0.01),
-        None => true,
-    };
+    let page_count = doc_layout.pages.len() as u32;
+    if page_count == 0 {
+        return;
+    }
 
-    let target_px_w = (logical_width * pixels_per_point).round().max(1.0);
-    let texture_needs_refresh = match vm.active_page_texture {
-        None => true,
-        Some(tex) => {
-            let actual_px_w = tex.size_px[0] as f32;
-            let diff_px = (actual_px_w - target_px_w).abs();
-            diff_px
-                > (target_px_w * TEXTURE_WIDTH_REL_TOLERANCE).max(TEXTURE_WIDTH_ABS_TOLERANCE_PX)
+    let prefetch_start = first_vis.saturating_sub(1);
+    let prefetch_end = (last_vis + 1).min(page_count.saturating_sub(1));
+    let mut render_pages = Vec::with_capacity((prefetch_end - prefetch_start + 1) as usize);
+    let mut quantized = Vec::with_capacity((prefetch_end - prefetch_start + 1) as usize);
+    for page_idx in prefetch_start..=prefetch_end {
+        if let Some(slot) = doc_layout.pages.get(page_idx as usize) {
+            render_pages.push((page_idx, slot.render_scale));
+            quantized.push((page_idx, (slot.render_scale * 100.0).round() as u32));
         }
-    };
+    }
 
-    if scale_changed {
-        local.last_requested_render_scale = Some(target_scale);
-        if texture_needs_refresh {
-            intents.push(UiIntent::RequestRenderScale {
-                scale: target_scale,
-            });
+    let signature = (doc_id, center_page, quantized);
+    if local.last_synced_visible_pages.as_ref() != Some(&signature) {
+        local.last_synced_visible_pages = Some(signature);
+        if let Some(center_slot) = doc_layout.pages.get(center_page as usize) {
+            local.last_requested_render_scale = Some(center_slot.render_scale);
         }
+        intents.push(UiIntent::SyncVisiblePages {
+            active_page_idx: center_page,
+            render_pages,
+        });
     }
 }
 
-/// Renders the simplified Chinese PDF reader pane and appends user intents to `intents`.
+/// Renders the simplified Chinese continuous-scroll PDF reader pane and appends user intents to `intents`.
+#[allow(clippy::too_many_lines)]
 pub fn render_reader_pane(
     ui: &mut egui::Ui,
     vm: &UiViewModel<'_>,
@@ -636,9 +640,13 @@ pub fn render_reader_pane(
 
     let Some(doc) = active_doc else {
         local.pending_reader_selection = None;
+        local.reader_drag_start = None;
+        local.reader_drag_current = None;
+        local.reader_drag_page_idx = None;
         local.last_requested_render_scale = None;
         local.last_reader_pane_width = None;
         local.last_reader_resize_time_secs = None;
+        local.last_synced_visible_pages = None;
         let center_ui_rect = pane_rect;
         ui.painter()
             .rect_filled(center_ui_rect, 0.0, theme::SURFACE_CANVAS);
@@ -651,21 +659,26 @@ pub fn render_reader_pane(
             );
             ui.add_space(theme::SPACE_SM);
             ui.label(
-                egui::RichText::new("按 Ctrl+O 或点击下方按钮打开文档，拖拽框选即可摘录。")
+                egui::RichText::new("选择工作文件夹或按 Ctrl+O 打开 PDF 文档，拖拽框选即可摘录。")
                     .size(theme::FONT_BODY)
                     .color(theme::TEXT_SECONDARY),
             );
             ui.add_space(theme::SPACE_LG);
-            if ui.button("打开 PDF (Ctrl+O)").clicked() {
-                intents.push(UiIntent::RequestOpenDocumentDialog);
-            }
+            ui.horizontal(|ui| {
+                if ui.button("选择工作文件夹").clicked() {
+                    intents.push(UiIntent::RequestOpenVaultFolderDialog);
+                }
+                if ui.button("打开 PDF (Ctrl+O)").clicked() {
+                    intents.push(UiIntent::RequestOpenDocumentDialog);
+                }
+            });
         });
         return;
     };
 
     if local
         .pending_reader_selection
-        .is_some_and(|sel| sel.doc_id != doc.id || sel.page_idx != vm.active_page_idx)
+        .is_some_and(|sel| sel.doc_id != doc.id)
     {
         local.pending_reader_selection = None;
     }
@@ -695,196 +708,337 @@ pub fn render_reader_pane(
         }
     }
 
-    let page_size_pt = vm.active_page_size_pt.unwrap_or(DEFAULT_PAGE_SIZE_PT);
+    let fallback_page_sizes: Vec<[f32; 2]>;
+    let page_sizes: &[[f32; 2]] = if !vm.active_doc_page_sizes_pt.is_empty() {
+        vm.active_doc_page_sizes_pt
+    } else {
+        let fallback_size = vm.active_page_size_pt.unwrap_or(DEFAULT_PAGE_SIZE_PT);
+        fallback_page_sizes = vec![fallback_size; doc.page_count.max(1) as usize];
+        &fallback_page_sizes
+    };
+
     let pixels_per_point = ctx.pixels_per_point();
-    let layout = compute_reader_page_layout(
+    let doc_layout = compute_continuous_doc_layout(
         pane_rect.width(),
-        page_size_pt,
+        page_sizes,
         vm.fit_to_width,
         safe_zoom,
         pixels_per_point,
     );
 
-    maybe_request_render_scale(
-        &ctx,
-        pane_rect.width(),
-        layout.logical_size.x,
-        layout.render_scale,
-        pixels_per_point,
-        now_secs,
-        vm,
-        local,
-        intents,
-    );
+    let scroll_to_y = vm.scroll_to_target.and_then(|(target_page, norm_y_opt)| {
+        let slot = doc_layout.pages.get(target_page as usize)?;
+        let y = match norm_y_opt {
+            Some(norm_y) => {
+                slot.top_y + norm_y.clamp(0.0, 1.0) * slot.size.y - pane_rect.height() * 0.25
+            }
+            None => slot.top_y - PAGE_VERTICAL_GAP_PT,
+        };
+        Some(y.max(0.0))
+    });
 
     let mut focused_region_overlay: Option<(&Anchor, egui::Rect)> = None;
 
-    egui::ScrollArea::both()
-        .id_salt("reader_page_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.add_space(theme::SPACE_LG);
+    let mut scroll_area = egui::ScrollArea::both()
+        .id_salt(("reader_page_scroll", doc.id))
+        .auto_shrink([false, false]);
+    if let Some(target_y) = scroll_to_y {
+        scroll_area = scroll_area.vertical_scroll_offset(target_y);
+    }
 
-            let side_pad = ((pane_rect.width() - layout.logical_size.x) * 0.5)
-                .max(READER_HORIZONTAL_MARGIN_PT);
-            let (canvas_rect, response) = ui
-                .horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space(side_pad);
-                    let allocated =
-                        ui.allocate_exact_size(layout.logical_size, egui::Sense::click_and_drag());
-                    ui.add_space(side_pad);
-                    allocated
-                })
-                .inner;
-            let painter = ui.painter_at(canvas_rect);
+    let (first_vis, last_vis, center_page) = scroll_area
+        .show_viewport(ui, |ui, viewport| {
+            let content_w =
+                (doc_layout.max_width + 2.0 * READER_HORIZONTAL_MARGIN_PT).max(pane_rect.width());
+            let (content_rect, _bg_resp) = ui.allocate_exact_size(
+                egui::vec2(content_w, doc_layout.total_height),
+                egui::Sense::hover(),
+            );
 
-            painter.rect_filled(canvas_rect, theme::radius_sm_f32(), theme::PAPER_BG);
-            if let Some(page_tex) = vm.active_page_texture {
-                painter.image(
-                    page_tex.texture_id,
-                    canvas_rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    theme::PAPER_BG,
-                );
-            } else {
-                painter.rect_stroke(
-                    canvas_rect,
-                    theme::radius_sm_f32(),
-                    egui::Stroke::new(1.0, theme::PAPER_BORDER),
-                    egui::StrokeKind::Inside,
-                );
-                painter.text(
-                    canvas_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    format!("第 {} 页（正在渲染…）", vm.active_page_idx + 1),
-                    egui::FontId::proportional(theme::FONT_SUBHEAD),
-                    theme::PAPER_TEXT_MUTED,
-                );
-            }
-
-            let page_anchors: Vec<&Anchor> = vm
-                .snapshot
-                .anchors
-                .values()
-                .filter(|a| a.doc_id == doc.id && a.page_idx == vm.active_page_idx)
-                .collect();
+            let (first_vis, last_vis, center_page) =
+                compute_visible_page_window(&doc_layout, viewport.min.y, viewport.height());
 
             if let Some(resize) = local.active_region_resize {
-                if !page_anchors.iter().any(|a| a.id == resize.anchor_id) {
+                if !vm.snapshot.anchors.contains_key(&resize.anchor_id) {
                     local.active_region_resize = None;
                 }
             }
 
-            for &anchor in &page_anchors {
-                draw_anchor_overlay(
-                    &ctx,
-                    &painter,
-                    canvas_rect,
-                    anchor,
-                    vm.focused_anchor_id == Some(anchor.id),
-                    local.active_region_resize,
-                    local.focus_pulse,
-                    now_secs,
+            let mut any_page_drag_active = false;
+
+            for page_idx in first_vis..=last_vis {
+                let Some(slot) = doc_layout.pages.get(page_idx as usize) else {
+                    continue;
+                };
+
+                let page_x = content_rect.min.x
+                    + ((content_w - slot.size.x) * 0.5).max(READER_HORIZONTAL_MARGIN_PT);
+                let canvas_rect = egui::Rect::from_min_size(
+                    egui::pos2(page_x, content_rect.min.y + slot.top_y),
+                    slot.size,
                 );
-            }
 
-            // Focused region anchor: 8 interactive resize handles (4 corners + 4 edge midpoints)
-            let mut handle_interacted = false;
-            if let Some(focused_id) = vm.focused_anchor_id {
-                if let Some(&focused_anchor) = page_anchors.iter().find(|a| a.id == focused_id) {
-                    if let AnchorPayload::Region { norm_rect, .. } = &focused_anchor.payload {
-                        let current_norm: NormRect = local
-                            .active_region_resize
-                            .filter(|r| r.anchor_id == focused_anchor.id)
-                            .map_or(*norm_rect, |r| r.preview_rect);
-                        let region_screen = norm_rect_to_screen(canvas_rect, current_norm);
-                        focused_region_overlay = Some((focused_anchor, region_screen));
+                let response = ui.interact(
+                    canvas_rect,
+                    ui.make_persistent_id(("reader_page_canvas", doc.id, page_idx)),
+                    egui::Sense::click_and_drag(),
+                );
+                let painter = ui.painter_at(canvas_rect);
 
-                        let handle_size = egui::vec2(theme::SPACE_SM, theme::SPACE_SM);
-                        for (idx, handle) in ALL_RESIZE_HANDLES.into_iter().enumerate() {
-                            let center = region_handle_center(region_screen, handle);
-                            let h_rect = egui::Rect::from_center_size(center, handle_size);
-                            let h_resp = ui.interact(
-                                h_rect.expand(theme::SPACE_XS * 0.5),
-                                ui.make_persistent_id((
-                                    "region_resize_handle",
-                                    focused_anchor.id,
-                                    idx,
-                                )),
-                                egui::Sense::drag(),
-                            );
-                            if h_resp.hovered() || h_resp.dragged() {
-                                ctx.set_cursor_icon(region_handle_cursor(handle));
-                            }
-                            if h_resp.drag_started_by(egui::PointerButton::Primary) {
-                                handle_interacted = true;
-                                local.pending_reader_selection = None;
-                                local.reader_drag_start = None;
-                                local.reader_drag_current = None;
-                                local.active_region_resize = Some(ActiveRegionResize {
-                                    anchor_id: focused_anchor.id,
-                                    handle,
-                                    preview_rect: *norm_rect,
-                                });
-                            }
-                            if h_resp.dragged_by(egui::PointerButton::Primary) {
-                                handle_interacted = true;
-                                if let Some(ptr) = h_resp
-                                    .interact_pointer_pos()
-                                    .or_else(|| ctx.pointer_latest_pos())
-                                {
-                                    let nx = ((ptr.x - canvas_rect.min.x)
-                                        / canvas_rect.width().max(1.0))
-                                    .clamp(0.0, 1.0);
-                                    let ny = ((ptr.y - canvas_rect.min.y)
-                                        / canvas_rect.height().max(1.0))
-                                    .clamp(0.0, 1.0);
-                                    let base = local
-                                        .active_region_resize
-                                        .filter(|r| r.anchor_id == focused_anchor.id)
-                                        .map_or(*norm_rect, |r| r.preview_rect);
-                                    if let Some(next_rect) =
-                                        apply_region_resize_handle(base, handle, egui::pos2(nx, ny))
+                painter.rect_filled(canvas_rect, theme::radius_sm_f32(), theme::PAPER_BG);
+                let page_tex = vm.active_page_textures.get(&page_idx).copied().or_else(|| {
+                    (page_idx == vm.active_page_idx)
+                        .then_some(vm.active_page_texture)
+                        .flatten()
+                });
+                if let Some(tex) = page_tex {
+                    painter.image(
+                        tex.texture_id,
+                        canvas_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        theme::PAPER_BG,
+                    );
+                } else {
+                    painter.rect_stroke(
+                        canvas_rect,
+                        theme::radius_sm_f32(),
+                        egui::Stroke::new(1.0, theme::PAPER_BORDER),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        canvas_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("第 {} 页（正在渲染…）", page_idx + 1),
+                        egui::FontId::proportional(theme::FONT_SUBHEAD),
+                        theme::PAPER_TEXT_MUTED,
+                    );
+                }
+
+                let page_anchors: Vec<&Anchor> = vm
+                    .snapshot
+                    .anchors
+                    .values()
+                    .filter(|a| a.doc_id == doc.id && a.page_idx == page_idx)
+                    .collect();
+
+                for &anchor in &page_anchors {
+                    draw_anchor_overlay(
+                        &ctx,
+                        &painter,
+                        canvas_rect,
+                        anchor,
+                        vm.focused_anchor_id == Some(anchor.id),
+                        local.active_region_resize,
+                        local.focus_pulse,
+                        now_secs,
+                    );
+                }
+
+                // Focused region anchor: 8 interactive resize handles (4 corners + 4 edge midpoints)
+                let mut handle_interacted = false;
+                if let Some(focused_id) = vm.focused_anchor_id {
+                    if let Some(&focused_anchor) = page_anchors.iter().find(|a| a.id == focused_id)
+                    {
+                        if let AnchorPayload::Region { norm_rect, .. } = &focused_anchor.payload {
+                            let current_norm: NormRect = local
+                                .active_region_resize
+                                .filter(|r| r.anchor_id == focused_anchor.id)
+                                .map_or(*norm_rect, |r| r.preview_rect);
+                            let region_screen = norm_rect_to_screen(canvas_rect, current_norm);
+                            focused_region_overlay = Some((focused_anchor, region_screen));
+
+                            let handle_size = egui::vec2(theme::SPACE_SM, theme::SPACE_SM);
+                            for (idx, handle) in ALL_RESIZE_HANDLES.into_iter().enumerate() {
+                                let center = region_handle_center(region_screen, handle);
+                                let h_rect = egui::Rect::from_center_size(center, handle_size);
+                                let h_resp = ui.interact(
+                                    h_rect.expand(theme::SPACE_XS * 0.5),
+                                    ui.make_persistent_id((
+                                        "region_resize_handle",
+                                        focused_anchor.id,
+                                        idx,
+                                    )),
+                                    egui::Sense::drag(),
+                                );
+                                if h_resp.hovered() || h_resp.dragged() {
+                                    ctx.set_cursor_icon(region_handle_cursor(handle));
+                                }
+                                if h_resp.drag_started_by(egui::PointerButton::Primary) {
+                                    handle_interacted = true;
+                                    local.pending_reader_selection = None;
+                                    local.reader_drag_start = None;
+                                    local.reader_drag_current = None;
+                                    local.reader_drag_page_idx = None;
+                                    local.active_region_resize = Some(ActiveRegionResize {
+                                        anchor_id: focused_anchor.id,
+                                        handle,
+                                        preview_rect: *norm_rect,
+                                    });
+                                }
+                                if h_resp.dragged_by(egui::PointerButton::Primary) {
+                                    handle_interacted = true;
+                                    if let Some(ptr) = h_resp
+                                        .interact_pointer_pos()
+                                        .or_else(|| ctx.pointer_latest_pos())
                                     {
-                                        local.active_region_resize = Some(ActiveRegionResize {
-                                            anchor_id: focused_anchor.id,
+                                        let nx = ((ptr.x - canvas_rect.min.x)
+                                            / canvas_rect.width().max(1.0))
+                                        .clamp(0.0, 1.0);
+                                        let ny = ((ptr.y - canvas_rect.min.y)
+                                            / canvas_rect.height().max(1.0))
+                                        .clamp(0.0, 1.0);
+                                        let base = local
+                                            .active_region_resize
+                                            .filter(|r| r.anchor_id == focused_anchor.id)
+                                            .map_or(*norm_rect, |r| r.preview_rect);
+                                        if let Some(next_rect) = apply_region_resize_handle(
+                                            base,
                                             handle,
-                                            preview_rect: next_rect,
-                                        });
+                                            egui::pos2(nx, ny),
+                                        ) {
+                                            local.active_region_resize = Some(ActiveRegionResize {
+                                                anchor_id: focused_anchor.id,
+                                                handle,
+                                                preview_rect: next_rect,
+                                            });
+                                        }
                                     }
                                 }
-                            }
-                            if h_resp.drag_stopped_by(egui::PointerButton::Primary) {
-                                handle_interacted = true;
-                                if let Some(finished) = local.active_region_resize.take() {
-                                    if finished.anchor_id == focused_anchor.id {
-                                        intents.push(UiIntent::RecropRegionAnchor {
-                                            anchor_id: focused_anchor.id,
-                                            doc_id: focused_anchor.doc_id,
-                                            page_idx: focused_anchor.page_idx,
-                                            norm_rect: finished.preview_rect,
-                                        });
+                                if h_resp.drag_stopped_by(egui::PointerButton::Primary) {
+                                    handle_interacted = true;
+                                    if let Some(finished) = local.active_region_resize.take() {
+                                        if finished.anchor_id == focused_anchor.id {
+                                            intents.push(UiIntent::RecropRegionAnchor {
+                                                anchor_id: focused_anchor.id,
+                                                doc_id: focused_anchor.doc_id,
+                                                page_idx: focused_anchor.page_idx,
+                                                norm_rect: finished.preview_rect,
+                                            });
+                                        }
                                     }
                                 }
-                            }
 
+                                painter.rect(
+                                    h_rect,
+                                    theme::radius_sm_f32() * 0.25,
+                                    theme::PAPER_BG,
+                                    egui::Stroke::new(1.5, theme::ACCENT),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Draw pending selection outline on the matching page while popover is visible
+                if let Some(sel) = local.pending_reader_selection {
+                    if sel.doc_id == doc.id && sel.page_idx == page_idx {
+                        let pending_screen = norm_rect_to_screen(canvas_rect, sel.norm_rect);
+                        painter.rect(
+                            pending_screen,
+                            theme::radius_sm_f32() * 0.5,
+                            theme::ACCENT_SOFT,
+                            egui::Stroke::new(1.5, theme::ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+
+                let drag_mode_active = local.tool_mode != ReaderToolMode::PanInspect
+                    && local.active_region_resize.is_none()
+                    && !handle_interacted;
+                if drag_mode_active {
+                    if response.drag_started_by(egui::PointerButton::Primary) {
+                        local.pending_reader_selection = None;
+                        local.reader_drag_start = ctx
+                            .input(|i| i.pointer.press_origin())
+                            .or_else(|| response.interact_pointer_pos());
+                        local.reader_drag_current =
+                            response.interact_pointer_pos().or(local.reader_drag_start);
+                        local.reader_drag_page_idx = Some(page_idx);
+                    }
+
+                    if response.dragged_by(egui::PointerButton::Primary)
+                        && local.reader_drag_page_idx == Some(page_idx)
+                    {
+                        any_page_drag_active = true;
+                        if let Some(pos) = response
+                            .interact_pointer_pos()
+                            .or_else(|| ctx.pointer_latest_pos())
+                        {
+                            local.reader_drag_current = Some(pos);
+                        }
+                        if let (Some(start), Some(curr)) =
+                            (local.reader_drag_start, local.reader_drag_current)
+                        {
+                            let sel_rect =
+                                egui::Rect::from_two_pos(start, curr).intersect(canvas_rect);
                             painter.rect(
-                                h_rect,
-                                theme::radius_sm_f32() * 0.25,
-                                theme::PAPER_BG,
+                                sel_rect,
+                                theme::radius_sm_f32() * 0.5,
+                                theme::ACCENT_SOFT,
                                 egui::Stroke::new(1.5, theme::ACCENT),
                                 egui::StrokeKind::Inside,
                             );
                         }
                     }
+
+                    if response.drag_stopped_by(egui::PointerButton::Primary)
+                        && local.reader_drag_page_idx == Some(page_idx)
+                    {
+                        let start_opt = local.reader_drag_start.take();
+                        let end_opt = local
+                            .reader_drag_current
+                            .take()
+                            .or_else(|| response.interact_pointer_pos())
+                            .or_else(|| ctx.pointer_latest_pos());
+                        local.reader_drag_page_idx = None;
+
+                        if let (Some(start), Some(end)) = (start_opt, end_opt) {
+                            let drag_span = (end - start).abs();
+                            if drag_span.x >= MIN_DRAG_PIXELS || drag_span.y >= MIN_DRAG_PIXELS {
+                                if let Some(norm_rect) =
+                                    screen_rect_to_norm(canvas_rect, start, end)
+                                {
+                                    local.pending_reader_selection = Some(PendingReaderSelection {
+                                        doc_id: doc.id,
+                                        page_idx,
+                                        norm_rect,
+                                        anchor_screen_pos: end,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
+
+                if response.clicked() && !handle_interacted {
+                    if let Some(click_pos) = response.interact_pointer_pos() {
+                        if let Some(anchor_id) =
+                            hit_test_anchor(&page_anchors, canvas_rect, click_pos)
+                        {
+                            local.pending_reader_selection = None;
+                            local.inspector_open = true;
+                            intents.push(UiIntent::SelectAnchor(anchor_id));
+                        } else {
+                            local.pending_reader_selection = None;
+                        }
+                    }
+                }
+            }
+
+            if !any_page_drag_active
+                && !ctx.input(|i| i.pointer.primary_down())
+                && local.reader_drag_start.is_some()
+            {
+                local.reader_drag_start = None;
+                local.reader_drag_current = None;
+                local.reader_drag_page_idx = None;
             }
 
             if local.active_region_resize.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
                 if let Some(finished) = local.active_region_resize.take() {
-                    if let Some(&anchor) = page_anchors.iter().find(|a| a.id == finished.anchor_id)
-                    {
+                    if let Some(anchor) = vm.snapshot.anchors.get(&finished.anchor_id) {
                         intents.push(UiIntent::RecropRegionAnchor {
                             anchor_id: anchor.id,
                             doc_id: anchor.doc_id,
@@ -895,101 +1049,22 @@ pub fn render_reader_pane(
                 }
             }
 
-            // Draw pending selection outline while popover is visible
-            if let Some(sel) = local.pending_reader_selection {
-                let pending_screen = norm_rect_to_screen(canvas_rect, sel.norm_rect);
-                painter.rect(
-                    pending_screen,
-                    theme::radius_sm_f32() * 0.5,
-                    theme::ACCENT_SOFT,
-                    egui::Stroke::new(1.5, theme::ACCENT),
-                    egui::StrokeKind::Inside,
-                );
-            }
+            (first_vis, last_vis, center_page)
+        })
+        .inner;
 
-            let drag_mode_active = local.tool_mode != ReaderToolMode::PanInspect
-                && local.active_region_resize.is_none()
-                && !handle_interacted;
-            if drag_mode_active {
-                if response.drag_started_by(egui::PointerButton::Primary) {
-                    local.pending_reader_selection = None;
-                    local.reader_drag_start = ctx
-                        .input(|i| i.pointer.press_origin())
-                        .or_else(|| response.interact_pointer_pos());
-                    local.reader_drag_current =
-                        response.interact_pointer_pos().or(local.reader_drag_start);
-                }
-
-                if response.dragged_by(egui::PointerButton::Primary) {
-                    if let Some(pos) = response
-                        .interact_pointer_pos()
-                        .or_else(|| ctx.pointer_latest_pos())
-                    {
-                        local.reader_drag_current = Some(pos);
-                    }
-                    if let (Some(start), Some(curr)) =
-                        (local.reader_drag_start, local.reader_drag_current)
-                    {
-                        let sel_rect = egui::Rect::from_two_pos(start, curr).intersect(canvas_rect);
-                        painter.rect(
-                            sel_rect,
-                            theme::radius_sm_f32() * 0.5,
-                            theme::ACCENT_SOFT,
-                            egui::Stroke::new(1.5, theme::ACCENT),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                }
-
-                if response.drag_stopped_by(egui::PointerButton::Primary) {
-                    let start_opt = local.reader_drag_start.take();
-                    let end_opt = local
-                        .reader_drag_current
-                        .take()
-                        .or_else(|| response.interact_pointer_pos())
-                        .or_else(|| ctx.pointer_latest_pos());
-
-                    if let (Some(start), Some(end)) = (start_opt, end_opt) {
-                        let drag_span = (end - start).abs();
-                        if drag_span.x >= MIN_DRAG_PIXELS || drag_span.y >= MIN_DRAG_PIXELS {
-                            if let Some(norm_rect) = screen_rect_to_norm(canvas_rect, start, end) {
-                                local.pending_reader_selection = Some(PendingReaderSelection {
-                                    doc_id: doc.id,
-                                    page_idx: vm.active_page_idx,
-                                    norm_rect,
-                                    anchor_screen_pos: end,
-                                });
-                            }
-                        }
-                    }
-                } else if !response.dragged()
-                    && !ctx.input(|i| i.pointer.primary_down())
-                    && local.reader_drag_start.is_some()
-                {
-                    local.reader_drag_start = None;
-                    local.reader_drag_current = None;
-                }
-            } else {
-                local.reader_drag_start = None;
-                local.reader_drag_current = None;
-            }
-
-            if response.clicked() && !handle_interacted {
-                if let Some(click_pos) = response.interact_pointer_pos() {
-                    if let Some(anchor_id) = hit_test_anchor(&page_anchors, canvas_rect, click_pos)
-                    {
-                        local.pending_reader_selection = None;
-                        local.inspector_open = true;
-                        intents.push(UiIntent::SelectAnchor(anchor_id));
-                    } else {
-                        local.pending_reader_selection = None;
-                    }
-                }
-            }
-
-            // Bottom breathing room + extra clearance so floating micro-pill does not obscure last page line
-            ui.add_space(theme::SPACE_2XL + theme::SPACE_LG + theme::SPACE_LG);
-        });
+    maybe_sync_visible_pages(
+        &ctx,
+        pane_rect.width(),
+        doc.id,
+        first_vis,
+        last_vis,
+        center_page,
+        &doc_layout,
+        now_secs,
+        local,
+        intents,
+    );
 
     if let Some(sel) = local.pending_reader_selection {
         render_selection_popover(&ctx, pane_rect, sel, vm.selected_card_id, local, intents);

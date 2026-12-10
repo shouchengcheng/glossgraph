@@ -323,6 +323,8 @@ pub struct Document {
     pub id: DocumentId,
     pub title: String,
     pub file_path: String,
+    #[serde(default)]
+    pub relative_path: Option<String>,
     pub page_count: u32,
     pub fingerprint: DocumentFingerprint,
     pub created_at_ms: i64,
@@ -332,11 +334,13 @@ pub struct Document {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Card {
     pub id: CardId,
+    #[serde(default)]
+    pub seq_no: u64,
     pub anchor_id: Option<AnchorId>,
     #[serde(default)]
     pub extra_anchor_ids: Vec<AnchorId>,
-    #[serde(default)]
-    pub title: Option<String>,
+    #[serde(default, alias = "title")]
+    pub custom_title: Option<String>,
     #[serde(default)]
     pub color: Option<AnnotationColor>,
     pub excerpt_text: String,
@@ -369,16 +373,34 @@ impl Card {
         self.anchor_id == Some(anchor_id) || self.extra_anchor_ids.contains(&anchor_id)
     }
 
-    /// Returns the trimmed explicit `title` if non-empty, otherwise falls back to `excerpt_text`.
+    /// Returns the sequential `#N` label for this card (at least `#1`).
+    #[must_use]
+    pub fn seq_label(&self) -> String {
+        format!("#{}", self.seq_no.max(1))
+    }
+
+    /// Returns the trimmed `custom_title` if it is non-empty, otherwise `None`.
+    #[must_use]
+    pub fn custom_title_trimmed(&self) -> Option<&str> {
+        self.custom_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    }
+
+    /// Returns the trimmed `custom_title` if set, otherwise falls back to [`Self::seq_label`].
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        self.custom_title_trimmed()
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.seq_label())
+    }
+
+    /// Returns the trimmed `custom_title` if non-empty, otherwise falls back to `excerpt_text`.
     #[must_use]
     pub fn display_title(&self) -> &str {
-        if let Some(title) = self.title.as_deref() {
-            let trimmed = title.trim();
-            if !trimmed.is_empty() {
-                return trimmed;
-            }
-        }
-        self.excerpt_text.as_str()
+        self.custom_title_trimmed()
+            .unwrap_or(self.excerpt_text.as_str())
     }
 }
 

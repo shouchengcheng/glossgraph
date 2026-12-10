@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, TransactionBehavior};
 use crate::error::StorageError;
 
 /// Current SQLite schema version supported by this build of `gloss-storage`.
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1_SQL: &str = "
 CREATE TABLE IF NOT EXISTS documents (
@@ -81,6 +81,18 @@ CREATE TABLE IF NOT EXISTS card_anchors (
 CREATE INDEX IF NOT EXISTS idx_card_anchors_anchor ON card_anchors(anchor_id);
 ";
 
+const SCHEMA_V3_SQL: &str = "
+CREATE TABLE IF NOT EXISTS workspace_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+ALTER TABLE cards ADD COLUMN seq_no INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE cards ADD COLUMN custom_title TEXT;
+UPDATE cards SET custom_title = title WHERE title IS NOT NULL AND TRIM(title) != '';
+ALTER TABLE documents ADD COLUMN relative_path TEXT;
+CREATE INDEX IF NOT EXISTS idx_documents_relative_path ON documents(relative_path);
+";
+
 /// Configures SQLite connection PRAGMAs (`busy_timeout`, `WAL`, `NORMAL`, `foreign_keys`).
 pub fn configure_connection(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(
@@ -143,6 +155,43 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         )?;
     }
 
+    if current_version < 3 {
+        tx.execute_batch(SCHEMA_V3_SQL)?;
+
+        let card_ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM cards ORDER BY created_at_ms ASC, id ASC")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut max_seq: u64 = 0;
+        {
+            let mut update_stmt = tx.prepare("UPDATE cards SET seq_no = ?1 WHERE id = ?2")?;
+            for (idx, card_id) in card_ids.iter().enumerate() {
+                let seq = (idx as u64).saturating_add(1);
+                let seq_i64 = i64::try_from(seq).map_err(|_| {
+                    StorageError::CorruptData(format!(
+                        "backfilled card seq_no {seq} exceeds SQLite INTEGER range"
+                    ))
+                })?;
+                update_stmt.execute(params![seq_i64, card_id])?;
+                max_seq = seq;
+            }
+        }
+
+        let next_seq = max_seq.saturating_add(1).max(1);
+        tx.execute(
+            "INSERT OR REPLACE INTO workspace_meta (key, value) VALUES (?1, ?2)",
+            params!["next_card_seq_no", next_seq.to_string()],
+        )?;
+
+        let now_ms = current_timestamp_ms();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+            params![3_i64, now_ms],
+        )?;
+    }
+
     tx.commit()?;
     Ok(())
 }
@@ -176,14 +225,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn in_memory_migrations_create_schema_v2_without_fts5() {
+    fn in_memory_migrations_create_schema_v3_without_fts5() {
         let mut conn = Connection::open_in_memory().unwrap();
         configure_connection(&conn).unwrap();
         run_migrations(&mut conn).unwrap();
 
         let version = read_existing_schema_version(&conn).unwrap();
         assert_eq!(version, Some(CURRENT_SCHEMA_VERSION));
-        assert_eq!(CURRENT_SCHEMA_VERSION, 2);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 3);
 
         let mut stmt = conn
             .prepare(
@@ -201,12 +250,14 @@ mod tests {
         let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
         for expected in [
             "schema_migrations",
+            "workspace_meta",
             "documents",
             "anchors",
             "cards",
             "card_anchors",
             "mindmap_nodes",
             "card_links",
+            "idx_documents_relative_path",
             "idx_anchors_doc_page",
             "idx_cards_anchor",
             "idx_card_anchors_anchor",
@@ -220,6 +271,15 @@ mod tests {
                 "missing expected table/index: {expected}"
             );
         }
+
+        let next_seq: String = conn
+            .query_row(
+                "SELECT value FROM workspace_meta WHERE key = 'next_card_seq_no'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(next_seq, "1");
 
         for (name, sql) in &entries {
             assert!(
@@ -242,7 +302,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(count, 2);
+        assert_eq!(count, 3);
 
         conn.execute(
             "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (99, 12345)",
@@ -264,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_v1_database_to_v2_idempotently() {
+    fn upgrades_v1_database_to_v3_idempotently() {
         let mut conn = Connection::open_in_memory().unwrap();
         configure_connection(&conn).unwrap();
         conn.execute_batch(
@@ -279,15 +339,48 @@ mod tests {
         .unwrap();
 
         run_migrations(&mut conn).unwrap();
-        assert_eq!(read_existing_schema_version(&conn).unwrap(), Some(2));
+        assert_eq!(read_existing_schema_version(&conn).unwrap(), Some(3));
 
-        // Running migrations again on an already-v2 DB is a no-op.
+        // Running migrations again on an already-v3 DB is a no-op.
         run_migrations(&mut conn).unwrap();
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(count, 2);
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn upgrades_v2_database_to_v3_idempotently() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);",
+        )
+        .unwrap();
+        conn.execute_batch(SCHEMA_V1_SQL).unwrap();
+        conn.execute_batch(SCHEMA_V2_SQL).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (2, 2000)",
+            [],
+        )
+        .unwrap();
+
+        run_migrations(&mut conn).unwrap();
+        assert_eq!(read_existing_schema_version(&conn).unwrap(), Some(3));
+
+        run_migrations(&mut conn).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 3);
     }
 }

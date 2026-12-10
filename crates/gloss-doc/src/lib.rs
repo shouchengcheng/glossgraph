@@ -18,7 +18,10 @@ pub use coords::{
 };
 pub use crop::{crop_rgba_to_png_blob, load_blob_rgba, CroppedBlob};
 pub use error::DocError;
-pub use fingerprint::{compute_file_fingerprint, find_relocated_file, FINGERPRINT_CHUNK_BYTES};
+pub use fingerprint::{
+    compute_file_fingerprint, find_relocated_file, scan_vault_pdfs, DiscoveredPdf,
+    FINGERPRINT_CHUNK_BYTES,
+};
 pub use tile_cache::{RenderedTile, TileCache, TileKey, DEFAULT_TILE_CACHE_MAX_BYTES};
 pub use worker::{
     CancellationToken, DocRequest, DocResponse, DocWorkerPool, RENDER_QUEUE_CAPACITY,

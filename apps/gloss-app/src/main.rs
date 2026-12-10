@@ -6,15 +6,37 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process;
 
-use gloss_app::GlossDesktopApp;
+use gloss_app::{
+    default_app_config_dir_with_env, load_app_config, save_app_config, AppConfig, GlossDesktopApp,
+};
 
-fn resolve_data_dir<I, F>(args: I, env_lookup: F) -> Result<PathBuf, String>
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaunchArgs {
+    config_dir: PathBuf,
+    vault_dir: Option<PathBuf>,
+    explicit_data_dir: Option<PathBuf>,
+}
+
+fn parse_launch_args<I, F>(args: I, env_lookup: F) -> Result<LaunchArgs, String>
 where
     I: IntoIterator<Item = OsString>,
     F: Fn(&str) -> Option<OsString>,
 {
+    let mut vault_dir: Option<PathBuf> = None;
+    let mut explicit_data_dir: Option<PathBuf> = None;
+
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
+        if arg == "--vault-dir" {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing path after --vault-dir".to_owned())?;
+            if val.is_empty() {
+                return Err("empty path provided to --vault-dir".to_owned());
+            }
+            vault_dir = Some(PathBuf::from(val));
+            continue;
+        }
         if arg == "--data-dir" {
             let val = iter
                 .next()
@@ -22,45 +44,41 @@ where
             if val.is_empty() {
                 return Err("empty path provided to --data-dir".to_owned());
             }
-            return Ok(PathBuf::from(val));
+            explicit_data_dir = Some(PathBuf::from(val));
+            continue;
         }
         if let Some(arg_str) = arg.to_str() {
+            if let Some(val) = arg_str.strip_prefix("--vault-dir=") {
+                if val.is_empty() {
+                    return Err("empty path provided to --vault-dir=".to_owned());
+                }
+                vault_dir = Some(PathBuf::from(val));
+                continue;
+            }
             if let Some(val) = arg_str.strip_prefix("--data-dir=") {
                 if val.is_empty() {
                     return Err("empty path provided to --data-dir=".to_owned());
                 }
-                return Ok(PathBuf::from(val));
+                explicit_data_dir = Some(PathBuf::from(val));
+                continue;
             }
         }
     }
 
-    if let Some(xdg) = env_lookup("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(xdg).join("glossgraph"));
-    }
-    if let Some(local_app_data) = env_lookup("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(local_app_data).join("glossgraph"));
-    }
-    if let Some(home) = env_lookup("HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("glossgraph"));
-    }
-    if let Some(user_profile) = env_lookup("USERPROFILE").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(user_profile)
-            .join(".local")
-            .join("share")
-            .join("glossgraph"));
-    }
+    let config_dir = default_app_config_dir_with_env(env_lookup);
 
-    Ok(PathBuf::from("glossgraph-data"))
+    Ok(LaunchArgs {
+        config_dir,
+        vault_dir,
+        explicit_data_dir,
+    })
 }
 
 fn main() {
-    let data_dir = match resolve_data_dir(std::env::args_os(), |k| std::env::var_os(k)) {
-        Ok(dir) => dir,
+    let launch = match parse_launch_args(std::env::args_os(), |k| std::env::var_os(k)) {
+        Ok(args) => args,
         Err(err) => {
-            eprintln!("GlossGraph argument error: {err}");
+            eprintln!("GlossGraph 参数错误：{err}");
             process::exit(2);
         }
     };
@@ -77,9 +95,33 @@ fn main() {
     if let Err(err) = eframe::run_native(
         "GlossGraph",
         native_options,
-        Box::new(move |cc| Ok(Box::new(GlossDesktopApp::new(cc, &data_dir)?))),
+        Box::new(move |cc| {
+            let app = if let Some(vault_dir) = launch.vault_dir {
+                let _ = save_app_config(
+                    &launch.config_dir,
+                    &AppConfig {
+                        last_vault_dir: Some(vault_dir.clone()),
+                    },
+                );
+                GlossDesktopApp::new_in_vault(cc, &vault_dir, Some(launch.config_dir))?
+            } else if let Some(data_dir) = launch.explicit_data_dir {
+                GlossDesktopApp::new_with_config(cc, &data_dir, Some(launch.config_dir))?
+            } else {
+                let saved = load_app_config(&launch.config_dir);
+                if let Some(last_vault) = saved.last_vault_dir.filter(|p| p.is_dir()) {
+                    GlossDesktopApp::new_in_vault(cc, &last_vault, Some(launch.config_dir))?
+                } else {
+                    GlossDesktopApp::new_with_config(
+                        cc,
+                        &launch.config_dir,
+                        Some(launch.config_dir.clone()),
+                    )?
+                }
+            };
+            Ok(Box::new(app))
+        }),
     ) {
-        eprintln!("GlossGraph failed to start: {err}");
+        eprintln!("GlossGraph 启动失败：{err}");
         process::exit(1);
     }
 }
@@ -89,8 +131,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_cli_data_dir_or_xdg_or_home_fallback() {
-        let cli = resolve_data_dir(
+    fn resolves_cli_vault_dir_data_dir_and_env_fallbacks() {
+        let vault_cli = parse_launch_args(
+            [
+                OsString::from("gloss-app"),
+                OsString::from("--vault-dir"),
+                OsString::from("/tmp/my-vault"),
+            ],
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(vault_cli.vault_dir, Some(PathBuf::from("/tmp/my-vault")));
+        assert_eq!(vault_cli.explicit_data_dir, None);
+
+        let vault_eq = parse_launch_args(
+            [
+                OsString::from("gloss-app"),
+                OsString::from("--vault-dir=/tmp/eq-vault"),
+            ],
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(vault_eq.vault_dir, Some(PathBuf::from("/tmp/eq-vault")));
+
+        let data_cli = parse_launch_args(
             [
                 OsString::from("gloss-app"),
                 OsString::from("--data-dir"),
@@ -99,9 +163,12 @@ mod tests {
             |_| None,
         )
         .unwrap();
-        assert_eq!(cli, PathBuf::from("/tmp/custom-gloss"));
+        assert_eq!(
+            data_cli.explicit_data_dir,
+            Some(PathBuf::from("/tmp/custom-gloss"))
+        );
 
-        let cli_eq = resolve_data_dir(
+        let data_eq = parse_launch_args(
             [
                 OsString::from("gloss-app"),
                 OsString::from("--data-dir=/tmp/eq-gloss"),
@@ -109,58 +176,25 @@ mod tests {
             |_| None,
         )
         .unwrap();
-        assert_eq!(cli_eq, PathBuf::from("/tmp/eq-gloss"));
+        assert_eq!(
+            data_eq.explicit_data_dir,
+            Some(PathBuf::from("/tmp/eq-gloss"))
+        );
 
-        let xdg = resolve_data_dir([OsString::from("gloss-app")], |key| match key {
+        let xdg = parse_launch_args([OsString::from("gloss-app")], |key| match key {
             "XDG_DATA_HOME" => Some(OsString::from("/xdg/data")),
-            "LOCALAPPDATA" => Some(OsString::from("/local/app/data")),
             "HOME" => Some(OsString::from("/home/user")),
-            "USERPROFILE" => Some(OsString::from("/users/winuser")),
             _ => None,
         })
         .unwrap();
-        assert_eq!(xdg, PathBuf::from("/xdg/data/glossgraph"));
+        assert_eq!(xdg.config_dir, PathBuf::from("/xdg/data/glossgraph"));
 
-        let local_app_data = resolve_data_dir([OsString::from("gloss-app")], |key| match key {
-            "XDG_DATA_HOME" => Some(OsString::from("")),
-            "LOCALAPPDATA" => Some(OsString::from(r"C:\Users\alice\AppData\Local")),
-            "HOME" => Some(OsString::from("/home/user")),
-            "USERPROFILE" => Some(OsString::from(r"C:\Users\alice")),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(
-            local_app_data,
-            PathBuf::from(r"C:\Users\alice\AppData\Local").join("glossgraph")
-        );
-
-        let home = resolve_data_dir([OsString::from("gloss-app")], |key| match key {
-            "HOME" => Some(OsString::from("/home/user")),
-            "USERPROFILE" => Some(OsString::from(r"C:\Users\alice")),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(home, PathBuf::from("/home/user/.local/share/glossgraph"));
-
-        let user_profile = resolve_data_dir([OsString::from("gloss-app")], |key| match key {
-            "LOCALAPPDATA" => Some(OsString::from("")),
-            "HOME" => Some(OsString::from("")),
-            "USERPROFILE" => Some(OsString::from(r"C:\Users\alice")),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(
-            user_profile,
-            PathBuf::from(r"C:\Users\alice")
-                .join(".local")
-                .join("share")
-                .join("glossgraph")
-        );
-
-        let fallback = resolve_data_dir([OsString::from("gloss-app")], |_| None).unwrap();
-        assert_eq!(fallback, PathBuf::from("glossgraph-data"));
-
-        assert!(resolve_data_dir(
+        assert!(parse_launch_args(
+            [OsString::from("gloss-app"), OsString::from("--vault-dir")],
+            |_| None,
+        )
+        .is_err());
+        assert!(parse_launch_args(
             [OsString::from("gloss-app"), OsString::from("--data-dir")],
             |_| None,
         )

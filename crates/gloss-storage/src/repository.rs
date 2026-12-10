@@ -8,7 +8,7 @@ use gloss_core::{
     DocumentFingerprint, DocumentId, DomainEvent, LinkId, MindMapNode, MindMapNodeId,
     WorkspaceSnapshot,
 };
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::error::StorageError;
 use crate::migrations::{configure_connection, run_migrations};
@@ -74,7 +74,7 @@ impl StorageEngine {
 
         {
             let mut stmt = tx.prepare(
-                "SELECT id, title, file_path, page_count, file_size, head_tail_blake3, created_at_ms
+                "SELECT id, title, file_path, relative_path, page_count, file_size, head_tail_blake3, created_at_ms
                  FROM documents",
             )?;
             let mut rows = stmt.query([])?;
@@ -83,20 +83,21 @@ impl StorageEngine {
                 let id = parse_id::<DocumentId>(&id_str, "documents.id")?;
                 let title: String = row.get(1)?;
                 let file_path: String = row.get(2)?;
-                let page_count_i64: i64 = row.get(3)?;
+                let relative_path: Option<String> = row.get(3)?;
+                let page_count_i64: i64 = row.get(4)?;
                 let page_count = u32::try_from(page_count_i64).map_err(|_| {
                     StorageError::CorruptData(format!(
                         "invalid page_count {page_count_i64} for document {id}"
                     ))
                 })?;
-                let file_size_i64: i64 = row.get(4)?;
+                let file_size_i64: i64 = row.get(5)?;
                 let file_size = u64::try_from(file_size_i64).map_err(|_| {
                     StorageError::CorruptData(format!(
                         "invalid file_size {file_size_i64} for document {id}"
                     ))
                 })?;
-                let head_tail_blake3: String = row.get(5)?;
-                let created_at_ms: i64 = row.get(6)?;
+                let head_tail_blake3: String = row.get(6)?;
+                let created_at_ms: i64 = row.get(7)?;
 
                 snapshot.documents.insert(
                     id,
@@ -104,6 +105,7 @@ impl StorageEngine {
                         id,
                         title,
                         file_path,
+                        relative_path,
                         page_count,
                         fingerprint: DocumentFingerprint {
                             file_size,
@@ -161,38 +163,46 @@ impl StorageEngine {
 
         {
             let mut stmt = tx.prepare(
-                "SELECT id, anchor_id, title, color, excerpt_text, note_markdown, tags_json, created_at_ms, updated_at_ms
+                "SELECT id, seq_no, anchor_id, custom_title, title, color, excerpt_text, note_markdown, tags_json, created_at_ms, updated_at_ms
                  FROM cards",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let id_str: String = row.get(0)?;
                 let id = parse_id::<CardId>(&id_str, "cards.id")?;
-                let anchor_id_str: Option<String> = row.get(1)?;
+                let seq_no_i64: i64 = row.get(1)?;
+                let seq_no = u64::try_from(seq_no_i64).map_err(|_| {
+                    StorageError::CorruptData(format!("invalid seq_no {seq_no_i64} for card {id}"))
+                })?;
+                let anchor_id_str: Option<String> = row.get(2)?;
                 let anchor_id = anchor_id_str
                     .as_deref()
                     .map(|s| parse_id::<AnchorId>(s, "cards.anchor_id"))
                     .transpose()?;
-                let title: Option<String> = row.get(2)?;
-                let color_str: Option<String> = row.get(3)?;
+                let custom_title_col: Option<String> = row.get(3)?;
+                let legacy_title_col: Option<String> = row.get(4)?;
+                let custom_title =
+                    custom_title_col.or_else(|| legacy_title_col.filter(|t| !t.trim().is_empty()));
+                let color_str: Option<String> = row.get(5)?;
                 let color = color_str
                     .as_deref()
                     .map(|s| decode_annotation_color(s, id))
                     .transpose()?;
-                let excerpt_text: String = row.get(4)?;
-                let note_markdown: String = row.get(5)?;
-                let tags_json: String = row.get(6)?;
+                let excerpt_text: String = row.get(6)?;
+                let note_markdown: String = row.get(7)?;
+                let tags_json: String = row.get(8)?;
                 let tags: Vec<String> = serde_json::from_str(&tags_json)?;
-                let created_at_ms: i64 = row.get(7)?;
-                let updated_at_ms: i64 = row.get(8)?;
+                let created_at_ms: i64 = row.get(9)?;
+                let updated_at_ms: i64 = row.get(10)?;
 
                 snapshot.cards.insert(
                     id,
                     Card {
                         id,
+                        seq_no,
                         anchor_id,
                         extra_anchor_ids: Vec::new(),
-                        title,
+                        custom_title,
                         color,
                         excerpt_text,
                         note_markdown,
@@ -297,6 +307,24 @@ impl StorageEngine {
             }
         }
 
+        {
+            let mut stmt =
+                tx.prepare("SELECT value FROM workspace_meta WHERE key = 'next_card_seq_no'")?;
+            let stored_next = match stmt
+                .query_row([], |row| row.get::<_, String>(0))
+                .optional()?
+            {
+                Some(raw) => raw.parse::<u64>().map_err(|err| {
+                    StorageError::CorruptData(format!(
+                        "invalid workspace_meta.next_card_seq_no ('{raw}'): {err}"
+                    ))
+                })?,
+                None => 1,
+            };
+            let max_card_seq = snapshot.cards.values().map(|c| c.seq_no).max().unwrap_or(0);
+            snapshot.next_card_seq_no = stored_next.max(max_card_seq.saturating_add(1)).max(1);
+        }
+
         tx.commit()?;
         Ok(snapshot)
     }
@@ -376,11 +404,12 @@ fn apply_single_event(tx: &Transaction<'_>, event: &DomainEvent) -> Result<(), S
             })?;
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO documents (
-                     id, title, file_path, page_count, file_size, head_tail_blake3, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     id, title, file_path, relative_path, page_count, file_size, head_tail_blake3, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(id) DO UPDATE SET
                      title = excluded.title,
                      file_path = excluded.file_path,
+                     relative_path = excluded.relative_path,
                      page_count = excluded.page_count,
                      file_size = excluded.file_size,
                      head_tail_blake3 = excluded.head_tail_blake3,
@@ -390,16 +419,22 @@ fn apply_single_event(tx: &Transaction<'_>, event: &DomainEvent) -> Result<(), S
                 doc.id.to_string(),
                 doc.title,
                 doc.file_path,
+                doc.relative_path,
                 i64::from(doc.page_count),
                 file_size,
                 doc.fingerprint.head_tail_blake3,
                 doc.created_at_ms,
             ])?;
         }
-        DomainEvent::DocumentRelocated { doc_id, new_path } => {
-            let mut stmt =
-                tx.prepare_cached("UPDATE documents SET file_path = ?1 WHERE id = ?2")?;
-            stmt.execute(params![new_path, doc_id.to_string()])?;
+        DomainEvent::DocumentRelocated {
+            doc_id,
+            new_path,
+            new_relative_path,
+        } => {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE documents SET file_path = ?1, relative_path = ?2 WHERE id = ?3",
+            )?;
+            stmt.execute(params![new_path, new_relative_path, doc_id.to_string()])?;
         }
         DomainEvent::DocumentRemoved(doc_id) => {
             let mut stmt = tx.prepare_cached("DELETE FROM documents WHERE id = ?1")?;
@@ -446,16 +481,24 @@ fn apply_single_event(tx: &Transaction<'_>, event: &DomainEvent) -> Result<(), S
         }
         DomainEvent::CardCreated(card) | DomainEvent::CardUpdated(card) => {
             let card_id_str = card.id.to_string();
+            let seq_no_i64 = i64::try_from(card.seq_no).map_err(|_| {
+                StorageError::CorruptData(format!(
+                    "card {} seq_no {} exceeds SQLite INTEGER range",
+                    card.id, card.seq_no
+                ))
+            })?;
             let anchor_id_str = card.anchor_id.map(|id| id.to_string());
             let color_str = card.color.map(encode_annotation_color);
             let tags_json = serde_json::to_string(&card.tags)?;
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO cards (
-                     id, anchor_id, title, color, excerpt_text, note_markdown, tags_json, created_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     id, seq_no, anchor_id, title, custom_title, color, excerpt_text, note_markdown, tags_json, created_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(id) DO UPDATE SET
+                     seq_no = excluded.seq_no,
                      anchor_id = excluded.anchor_id,
                      title = excluded.title,
+                     custom_title = excluded.custom_title,
                      color = excluded.color,
                      excerpt_text = excluded.excerpt_text,
                      note_markdown = excluded.note_markdown,
@@ -465,8 +508,10 @@ fn apply_single_event(tx: &Transaction<'_>, event: &DomainEvent) -> Result<(), S
             )?;
             stmt.execute(params![
                 card_id_str,
+                seq_no_i64,
                 anchor_id_str,
-                card.title,
+                card.custom_title,
+                card.custom_title,
                 color_str,
                 card.excerpt_text,
                 card.note_markdown,
@@ -474,6 +519,29 @@ fn apply_single_event(tx: &Transaction<'_>, event: &DomainEvent) -> Result<(), S
                 card.created_at_ms,
                 card.updated_at_ms,
             ])?;
+
+            let existing_next_raw: Option<String> = {
+                let mut select_meta = tx.prepare_cached(
+                    "SELECT value FROM workspace_meta WHERE key = 'next_card_seq_no'",
+                )?;
+                select_meta
+                    .query_row([], |row| row.get::<_, String>(0))
+                    .optional()?
+            };
+            let existing_next = match existing_next_raw {
+                Some(raw) => raw.parse::<u64>().map_err(|err| {
+                    StorageError::CorruptData(format!(
+                        "invalid workspace_meta.next_card_seq_no ('{raw}'): {err}"
+                    ))
+                })?,
+                None => 1,
+            };
+            let updated_next = existing_next.max(card.seq_no.saturating_add(1)).max(1);
+            let mut upsert_meta = tx.prepare_cached(
+                "INSERT INTO workspace_meta (key, value) VALUES ('next_card_seq_no', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?;
+            upsert_meta.execute(params![updated_next.to_string()])?;
 
             let mut del_stmt = tx.prepare_cached("DELETE FROM card_anchors WHERE card_id = ?1")?;
             del_stmt.execute(params![card_id_str])?;

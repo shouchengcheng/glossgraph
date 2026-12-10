@@ -10,6 +10,24 @@ use crate::view_model::{
     truncate_preview, CardPoolFilter, InspectorTab, UiIntent, UiLocalState, UiViewModel,
 };
 
+fn card_list_label(card: &Card, max_chars: usize) -> String {
+    match card.custom_title_trimmed() {
+        Some(custom) => format!(
+            "{} {}",
+            card.seq_label(),
+            truncate_preview(custom, max_chars)
+        ),
+        None => {
+            let excerpt = truncate_preview(&card.excerpt_text, max_chars);
+            if excerpt.is_empty() {
+                card.display_label()
+            } else {
+                format!("{} {}", card.seq_label(), excerpt)
+            }
+        }
+    }
+}
+
 fn render_card_pool_tab(
     ui: &mut egui::Ui,
     vm: &UiViewModel<'_>,
@@ -109,14 +127,7 @@ fn render_card_pool_tab(
                         ui.painter()
                             .circle_filled(dot_rect.center(), theme::SPACE_XS, dot_color);
 
-                        let title = {
-                            let t = truncate_preview(card.display_title(), 22);
-                            if t.is_empty() {
-                                "未命名卡片".to_owned()
-                            } else {
-                                t
-                            }
-                        };
+                        let title = card_list_label(card, 20);
                         if ui
                             .add(
                                 egui::Button::new(
@@ -298,12 +309,7 @@ pub fn render_inspector_pane(
                 .id_salt("inspector_card_list_empty")
                 .show(ui, |ui| {
                     for card in vm.snapshot.cards.values() {
-                        let preview = truncate_preview(&card.excerpt_text, 28);
-                        let label = if preview.is_empty() {
-                            format!("卡片 {}", truncate_preview(&card.id.to_string(), 8))
-                        } else {
-                            preview
-                        };
+                        let label = card_list_label(card, 24);
                         if ui.button(label).clicked() {
                             intents.push(UiIntent::SelectCard(card.id));
                         }
@@ -320,27 +326,25 @@ pub fn render_inspector_pane(
             // Explicit title (if set) + read-only source excerpt snapshot
             theme::card_group_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if let Some(title) = card
-                    .title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                {
+                ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("节点标题")
+                        egui::RichText::new(card.seq_label())
                             .size(theme::FONT_CAPTION)
-                            .color(theme::TEXT_TERTIARY),
-                    );
-                    ui.label(
-                        egui::RichText::new(title)
-                            .size(theme::FONT_SUBHEAD)
-                            .color(theme::TEXT_PRIMARY)
+                            .color(theme::ACCENT)
                             .strong(),
                     );
-                    ui.add_space(theme::SPACE_XS);
-                    ui.separator();
-                    ui.add_space(theme::SPACE_XS);
-                }
+                    if let Some(title) = card.custom_title_trimmed() {
+                        ui.label(
+                            egui::RichText::new(title)
+                                .size(theme::FONT_SUBHEAD)
+                                .color(theme::TEXT_PRIMARY)
+                                .strong(),
+                        );
+                    }
+                });
+                ui.add_space(theme::SPACE_XS);
+                ui.separator();
+                ui.add_space(theme::SPACE_XS);
                 ui.label(
                     egui::RichText::new("原文摘录（只读）")
                         .size(theme::FONT_CAPTION)
@@ -601,10 +605,11 @@ pub fn render_inspector_pane(
                 );
             } else {
                 for link in outgoing {
-                    let target_title = vm.snapshot.cards.get(&link.target_id).map_or_else(
-                        || "(卡片缺失)".to_owned(),
-                        |c| truncate_preview(&c.excerpt_text, 22),
-                    );
+                    let target_title = vm
+                        .snapshot
+                        .cards
+                        .get(&link.target_id)
+                        .map_or_else(|| "(卡片缺失)".to_owned(), |c| card_list_label(c, 20));
                     let display = match &link.label {
                         Some(lbl) if !lbl.trim().is_empty() => {
                             format!("[{}] → {}", truncate_preview(lbl, 10), target_title)
@@ -638,10 +643,11 @@ pub fn render_inspector_pane(
                 );
             } else {
                 for link in incoming {
-                    let source_title = vm.snapshot.cards.get(&link.source_id).map_or_else(
-                        || "(卡片缺失)".to_owned(),
-                        |c| truncate_preview(&c.excerpt_text, 22),
-                    );
+                    let source_title = vm
+                        .snapshot
+                        .cards
+                        .get(&link.source_id)
+                        .map_or_else(|| "(卡片缺失)".to_owned(), |c| card_list_label(c, 20));
                     let display = match &link.label {
                         Some(lbl) if !lbl.trim().is_empty() => {
                             format!("{} —[{}]→", source_title, truncate_preview(lbl, 10))
@@ -678,10 +684,7 @@ pub fn render_inspector_pane(
                 let target_preview = local
                     .link_target_card_id
                     .and_then(|tid| vm.snapshot.cards.get(&tid))
-                    .map_or_else(
-                        || "选择目标卡片…".to_owned(),
-                        |c| truncate_preview(&c.excerpt_text, 24),
-                    );
+                    .map_or_else(|| "选择目标卡片…".to_owned(), |c| card_list_label(c, 22));
                 egui::ComboBox::from_id_salt(("inspector_link_target", card.id))
                     .selected_text(target_preview)
                     .width(ui.available_width().max(120.0))
@@ -691,12 +694,7 @@ pub fn render_inspector_pane(
                                 continue;
                             }
                             let selected = local.link_target_card_id == Some(candidate.id);
-                            let label = truncate_preview(&candidate.excerpt_text, 28);
-                            let shown = if label.is_empty() {
-                                format!("卡片 {}", truncate_preview(&candidate.id.to_string(), 8))
-                            } else {
-                                label
-                            };
+                            let shown = card_list_label(candidate, 24);
                             if ui.selectable_label(selected, shown).clicked() {
                                 local.link_target_card_id = Some(candidate.id);
                             }

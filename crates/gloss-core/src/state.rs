@@ -19,6 +19,8 @@ pub struct WorkspaceSnapshot {
     pub cards: BTreeMap<CardId, Card>,
     pub mindmap_nodes: BTreeMap<MindMapNodeId, MindMapNode>,
     pub card_links: BTreeMap<LinkId, CardLink>,
+    #[serde(default)]
+    pub next_card_seq_no: u64,
 }
 
 impl WorkspaceSnapshot {
@@ -635,26 +637,49 @@ impl UndoRedoStack {
 }
 
 /// Single source of truth managing workspace entities, invariants, and undo/redo state.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceState {
     snapshot: WorkspaceSnapshot,
     history: UndoRedoStack,
+}
+
+impl Default for WorkspaceState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WorkspaceState {
     /// Creates an empty workspace state.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            snapshot: WorkspaceSnapshot {
+                next_card_seq_no: 1,
+                ..WorkspaceSnapshot::default()
+            },
+            history: UndoRedoStack::new(),
+        }
     }
 
     /// Restores workspace state from a persisted [`WorkspaceSnapshot`] with empty undo/redo history.
     #[must_use]
-    pub fn from_snapshot(snapshot: WorkspaceSnapshot) -> Self {
+    pub fn from_snapshot(mut snapshot: WorkspaceSnapshot) -> Self {
+        let max_seq = snapshot.cards.values().map(|c| c.seq_no).max().unwrap_or(0);
+        snapshot.next_card_seq_no = snapshot
+            .next_card_seq_no
+            .max(max_seq.saturating_add(1))
+            .max(1);
         Self {
             snapshot,
             history: UndoRedoStack::new(),
         }
+    }
+
+    fn allocate_card_seq_no(&mut self) -> u64 {
+        let seq = self.snapshot.next_card_seq_no.max(1);
+        self.snapshot.next_card_seq_no = seq.saturating_add(1);
+        seq
     }
 
     /// Returns a read-only view of the current workspace snapshot.
@@ -769,6 +794,7 @@ impl WorkspaceState {
                 doc_id,
                 title,
                 file_path,
+                relative_path,
                 page_count,
                 fingerprint,
                 now_ms,
@@ -776,13 +802,16 @@ impl WorkspaceState {
                 doc_id,
                 title,
                 file_path,
+                relative_path,
                 page_count,
                 fingerprint,
                 now_ms,
             ),
-            Command::RelocateDocument { doc_id, new_path } => {
-                self.handle_relocate_document(doc_id, new_path)
-            }
+            Command::RelocateDocument {
+                doc_id,
+                new_path,
+                new_relative_path,
+            } => self.handle_relocate_document(doc_id, new_path, new_relative_path),
             Command::RemoveDocument { doc_id } => self.handle_remove_document(doc_id),
             Command::CreateTextExcerpt {
                 doc_id,
@@ -969,11 +998,13 @@ impl WorkspaceState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_register_document(
         &mut self,
         doc_id: Option<DocumentId>,
         title: String,
         file_path: String,
+        relative_path: Option<String>,
         page_count: u32,
         fingerprint: DocumentFingerprint,
         now_ms: i64,
@@ -996,6 +1027,7 @@ impl WorkspaceState {
             id: doc_id.unwrap_or_default(),
             title,
             file_path,
+            relative_path,
             page_count,
             fingerprint,
             created_at_ms: now_ms,
@@ -1008,6 +1040,7 @@ impl WorkspaceState {
         &mut self,
         doc_id: DocumentId,
         new_path: String,
+        new_relative_path: Option<String>,
     ) -> Result<Vec<DomainEvent>, CoreError> {
         if !self.snapshot.documents.contains_key(&doc_id) {
             return Err(CoreError::DocumentNotFound(doc_id));
@@ -1022,8 +1055,13 @@ impl WorkspaceState {
         }
         if let Some(doc) = self.snapshot.documents.get_mut(&doc_id) {
             doc.file_path = new_path.clone();
+            doc.relative_path = new_relative_path.clone();
         }
-        Ok(vec![DomainEvent::DocumentRelocated { doc_id, new_path }])
+        Ok(vec![DomainEvent::DocumentRelocated {
+            doc_id,
+            new_path,
+            new_relative_path,
+        }])
     }
 
     fn handle_remove_document(
@@ -1224,11 +1262,13 @@ impl WorkspaceState {
             },
             created_at_ms: now_ms,
         };
+        let seq_no = self.allocate_card_seq_no();
         let card = Card {
             id: CardId::new(),
+            seq_no,
             anchor_id: Some(anchor.id),
             extra_anchor_ids: Vec::new(),
-            title: None,
+            custom_title: None,
             color: Some(style.color()),
             excerpt_text,
             note_markdown,
@@ -1290,11 +1330,13 @@ impl WorkspaceState {
             },
             created_at_ms: now_ms,
         };
+        let seq_no = self.allocate_card_seq_no();
         let card = Card {
             id: CardId::new(),
+            seq_no,
             anchor_id: Some(anchor.id),
             extra_anchor_ids: Vec::new(),
-            title: None,
+            custom_title: None,
             color: None,
             excerpt_text: caption,
             note_markdown,
@@ -1324,11 +1366,13 @@ impl WorkspaceState {
     ) -> Result<Vec<DomainEvent>, CoreError> {
         self.validate_mindmap_spec(mindmap.as_ref())?;
 
+        let seq_no = self.allocate_card_seq_no();
         let card = Card {
             id: CardId::new(),
+            seq_no,
             anchor_id: None,
             extra_anchor_ids: Vec::new(),
-            title: None,
+            custom_title: None,
             color: None,
             excerpt_text: title_or_excerpt,
             note_markdown,
@@ -1413,7 +1457,7 @@ impl WorkspaceState {
             }
         });
         let mut after = before.clone();
-        after.title = normalized_title;
+        after.custom_title = normalized_title;
         after.updated_at_ms = now_ms;
 
         let entry = UndoEntry::UpdateCard { before, after };
@@ -2130,11 +2174,13 @@ impl WorkspaceState {
         } else {
             Some(trimmed_title.to_string())
         };
+        let seq_no = self.allocate_card_seq_no();
         let group_card = Card {
             id: CardId::new(),
+            seq_no,
             anchor_id: None,
             extra_anchor_ids: Vec::new(),
-            title: title_opt,
+            custom_title: title_opt,
             color: None,
             excerpt_text: group_title,
             note_markdown: String::new(),
@@ -2237,12 +2283,8 @@ impl WorkspaceState {
                 target_card_after.tags.push(tag.clone());
             }
         }
-        if target_card_after
-            .title
-            .as_deref()
-            .is_none_or(|t| t.trim().is_empty())
-        {
-            target_card_after.title = source_card.title.clone();
+        if target_card_after.custom_title_trimmed().is_none() {
+            target_card_after.custom_title = source_card.custom_title_trimmed().map(str::to_owned);
         }
         if target_card_after.color.is_none() {
             target_card_after.color = source_card.color;
@@ -2557,6 +2599,7 @@ mod tests {
                 doc_id: None,
                 title: "Designing Data-Intensive Applications".to_string(),
                 file_path: "/books/ddia.pdf".to_string(),
+                relative_path: Some("ddia.pdf".to_string()),
                 page_count: 10,
                 fingerprint: sample_fingerprint(),
                 now_ms: 1_000,
@@ -2755,6 +2798,7 @@ mod tests {
                 doc_id: Some(fixed_id),
                 title: "Doc A".to_string(),
                 file_path: "/tmp/a.pdf".to_string(),
+                relative_path: Some("a.pdf".to_string()),
                 page_count: 5,
                 fingerprint: sample_fingerprint(),
                 now_ms: 100,
@@ -2766,6 +2810,7 @@ mod tests {
                 doc_id: Some(fixed_id),
                 title: "Doc A dup".to_string(),
                 file_path: "/tmp/other.pdf".to_string(),
+                relative_path: None,
                 page_count: 5,
                 fingerprint: sample_fingerprint(),
                 now_ms: 101,
@@ -2778,6 +2823,7 @@ mod tests {
                 doc_id: None,
                 title: "Doc A path dup".to_string(),
                 file_path: "/tmp/a.pdf".to_string(),
+                relative_path: None,
                 page_count: 5,
                 fingerprint: sample_fingerprint(),
                 now_ms: 102,
@@ -2789,11 +2835,13 @@ mod tests {
             .find_document_by_fingerprint(&sample_fingerprint())
             .unwrap();
         assert_eq!(found.id, fixed_id);
+        assert_eq!(found.relative_path.as_deref(), Some("a.pdf"));
 
         let events = state
             .apply(Command::RelocateDocument {
                 doc_id: fixed_id,
                 new_path: "/archive/a_moved.pdf".to_string(),
+                new_relative_path: Some("archive/a_moved.pdf".to_string()),
             })
             .unwrap();
         assert_eq!(
@@ -2801,11 +2849,18 @@ mod tests {
             vec![DomainEvent::DocumentRelocated {
                 doc_id: fixed_id,
                 new_path: "/archive/a_moved.pdf".to_string(),
+                new_relative_path: Some("archive/a_moved.pdf".to_string()),
             }]
         );
         assert_eq!(
             state.snapshot().documents[&fixed_id].file_path,
             "/archive/a_moved.pdf"
+        );
+        assert_eq!(
+            state.snapshot().documents[&fixed_id]
+                .relative_path
+                .as_deref(),
+            Some("archive/a_moved.pdf")
         );
 
         let missing_doc = DocumentId::new();
@@ -2814,6 +2869,7 @@ mod tests {
                 .apply(Command::RelocateDocument {
                     doc_id: missing_doc,
                     new_path: "/nope.pdf".to_string(),
+                    new_relative_path: None,
                 })
                 .unwrap_err(),
             CoreError::DocumentNotFound(missing_doc)
@@ -2828,6 +2884,7 @@ mod tests {
             .apply(Command::RelocateDocument {
                 doc_id: missing,
                 new_path: "/x.pdf".to_string(),
+                new_relative_path: None,
             })
             .unwrap_err();
         assert_eq!(err, CoreError::DocumentNotFound(missing));
@@ -3610,6 +3667,7 @@ mod tests {
                 doc_id: None,
                 title: "Second Book".to_string(),
                 file_path: "/books/other.pdf".to_string(),
+                relative_path: Some("other.pdf".to_string()),
                 page_count: 3,
                 fingerprint: DocumentFingerprint {
                     file_size: 2048,
@@ -3625,6 +3683,7 @@ mod tests {
                 .apply(Command::RelocateDocument {
                     doc_id: doc1,
                     new_path: "/books/other.pdf".to_string(),
+                    new_relative_path: Some("other.pdf".to_string()),
                 })
                 .unwrap_err(),
             CoreError::DuplicateDocument("/books/other.pdf".to_string())
@@ -3719,7 +3778,9 @@ mod tests {
         let doc_id = register_sample_doc(&mut state);
         let (_, card_id, _) = create_sample_text_excerpt(&mut state, doc_id, None);
 
-        assert_eq!(state.snapshot().cards[&card_id].title, None);
+        assert_eq!(state.snapshot().cards[&card_id].custom_title, None);
+        assert_eq!(state.snapshot().cards[&card_id].seq_label(), "#1");
+        assert_eq!(state.snapshot().cards[&card_id].display_label(), "#1");
         assert_eq!(
             state.snapshot().cards[&card_id].display_title(),
             "Consistency models"
@@ -3738,8 +3799,12 @@ mod tests {
             .unwrap();
         assert!(matches!(
             &ev[0],
-            DomainEvent::CardUpdated(c) if c.id == card_id && c.title.as_deref() == Some("Core Thesis")
+            DomainEvent::CardUpdated(c) if c.id == card_id && c.custom_title.as_deref() == Some("Core Thesis")
         ));
+        assert_eq!(
+            state.snapshot().cards[&card_id].display_label(),
+            "Core Thesis"
+        );
         assert_eq!(
             state.snapshot().cards[&card_id].display_title(),
             "Core Thesis"
@@ -3749,7 +3814,7 @@ mod tests {
             "Consistency models"
         );
 
-        // Blank title resets to None and falls back to excerpt_text.
+        // Blank title resets to None and falls back to excerpt_text / #N.
         state
             .apply(Command::SetCardTitle {
                 card_id,
@@ -3757,7 +3822,8 @@ mod tests {
                 now_ms: 5_100,
             })
             .unwrap();
-        assert_eq!(state.snapshot().cards[&card_id].title, None);
+        assert_eq!(state.snapshot().cards[&card_id].custom_title, None);
+        assert_eq!(state.snapshot().cards[&card_id].display_label(), "#1");
         assert_eq!(
             state.snapshot().cards[&card_id].display_title(),
             "Consistency models"
@@ -3769,7 +3835,7 @@ mod tests {
             "Core Thesis"
         );
         state.apply(Command::Undo).unwrap();
-        assert_eq!(state.snapshot().cards[&card_id].title, None);
+        assert_eq!(state.snapshot().cards[&card_id].custom_title, None);
         state.apply(Command::Redo).unwrap();
         assert_eq!(
             state.snapshot().cards[&card_id].display_title(),
@@ -4167,7 +4233,7 @@ mod tests {
         assert_eq!(events.len(), 4);
         let group_card_id = match &events[0] {
             DomainEvent::CardCreated(c) => {
-                assert_eq!(c.title.as_deref(), Some("Replication Group"));
+                assert_eq!(c.custom_title.as_deref(), Some("Replication Group"));
                 c.id
             }
             other => panic!("expected CardCreated first, got {other:?}"),
@@ -4209,7 +4275,16 @@ mod tests {
         ));
         assert_eq!(undo_ev[2], DomainEvent::MindMapNodeRemoved(group_node_id));
         assert_eq!(undo_ev[3], DomainEvent::CardRemoved(group_card_id));
-        assert_eq!(state.snapshot(), &snap_before);
+        // Entities match pre-group snapshot, while next_card_seq_no stays monotonically incremented.
+        assert_eq!(state.snapshot().documents, snap_before.documents);
+        assert_eq!(state.snapshot().anchors, snap_before.anchors);
+        assert_eq!(state.snapshot().cards, snap_before.cards);
+        assert_eq!(state.snapshot().mindmap_nodes, snap_before.mindmap_nodes);
+        assert_eq!(state.snapshot().card_links, snap_before.card_links);
+        assert_eq!(
+            state.snapshot().next_card_seq_no,
+            snap_before.next_card_seq_no + 1
+        );
 
         // Redo restores the group cleanly.
         state.apply(Command::Redo).unwrap();
@@ -4395,7 +4470,7 @@ mod tests {
         assert!(merged.has_anchor(a_src));
         assert_eq!(state.card_for_anchor(a_src).unwrap().id, c_tgt);
         assert_eq!(state.card_for_anchor(a_tgt).unwrap().id, c_tgt);
-        assert_eq!(merged.title.as_deref(), Some("Inherited Title"));
+        assert_eq!(merged.custom_title.as_deref(), Some("Inherited Title"));
         assert_eq!(merged.note_markdown, "Target note\n\nSource note");
         assert_eq!(
             merged.tags,
@@ -5052,6 +5127,7 @@ mod tests {
                 doc_id: None,
                 title: "Second Paper".to_string(),
                 file_path: "/books/paper2.pdf".to_string(),
+                relative_path: Some("paper2.pdf".to_string()),
                 page_count: 8,
                 fingerprint: DocumentFingerprint {
                     file_size: 8192,
@@ -5263,5 +5339,166 @@ mod tests {
         // Undo/Redo history is cleared after destructive document removal.
         assert!(!state.can_undo());
         assert!(!state.can_redo());
+    }
+
+    #[test]
+    fn card_seq_no_is_strictly_monotonic_across_delete_and_undo_and_custom_title_defaults_to_none()
+    {
+        let mut state = WorkspaceState::new();
+        assert_eq!(state.snapshot().next_card_seq_no, 1);
+        let doc_id = register_sample_doc(&mut state);
+
+        // 1. Text excerpt card gets seq_no = 1 and custom_title = None.
+        let (_, c1, n1) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 0.0,
+                y: 0.0,
+            }),
+        );
+        let n1 = n1.unwrap();
+        let card1 = &state.snapshot().cards[&c1];
+        assert_eq!(card1.seq_no, 1);
+        assert_eq!(card1.custom_title, None);
+        assert_eq!(card1.custom_title_trimmed(), None);
+        assert_eq!(card1.seq_label(), "#1");
+        assert_eq!(card1.display_label(), "#1");
+        assert_eq!(card1.display_title(), "Consistency models");
+
+        // 2. Region excerpt card gets seq_no = 2 and custom_title = None.
+        let region_ev = state
+            .apply(Command::CreateRegionExcerpt {
+                doc_id,
+                page_idx: 0,
+                norm_rect: NormRect::new(0.1, 0.1, 0.3, 0.2).unwrap(),
+                image_blob_hash: "blob_hash_1".to_string(),
+                caption: "Figure 1".to_string(),
+                note_markdown: String::new(),
+                mindmap: None,
+                now_ms: 2_010,
+            })
+            .unwrap();
+        let c2 = match &region_ev[1] {
+            DomainEvent::CardCreated(c) => c.id,
+            other => panic!("expected CardCreated, got {other:?}"),
+        };
+        assert_eq!(state.snapshot().cards[&c2].seq_no, 2);
+        assert_eq!(state.snapshot().cards[&c2].custom_title, None);
+        assert_eq!(state.snapshot().cards[&c2].display_label(), "#2");
+
+        // 3. Standalone card gets seq_no = 3 and custom_title = None.
+        let standalone_ev = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "Standalone idea".to_string(),
+                note_markdown: String::new(),
+                tags: vec![],
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: None,
+                    x: 200.0,
+                    y: 0.0,
+                }),
+                now_ms: 2_020,
+            })
+            .unwrap();
+        let c3 = match &standalone_ev[0] {
+            DomainEvent::CardCreated(c) => c.id,
+            other => panic!("expected CardCreated, got {other:?}"),
+        };
+        let n3 = match &standalone_ev[1] {
+            DomainEvent::MindMapNodeCreated(n) => n.id,
+            other => panic!("expected MindMapNodeCreated, got {other:?}"),
+        };
+        assert_eq!(state.snapshot().cards[&c3].seq_no, 3);
+        assert_eq!(state.snapshot().cards[&c3].custom_title, None);
+        assert_eq!(state.snapshot().cards[&c3].display_label(), "#3");
+
+        // 4. Undo c3 creation: next_card_seq_no MUST remain 4 (never decremented).
+        state.apply(Command::Undo).unwrap();
+        assert!(!state.snapshot().cards.contains_key(&c3));
+        assert_eq!(state.snapshot().next_card_seq_no, 4);
+
+        // 5. Creating a new card after Undo gets seq_no = 4 (strictly monotonic).
+        let c4_ev = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "After undo".to_string(),
+                note_markdown: String::new(),
+                tags: vec![],
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: None,
+                    x: 240.0,
+                    y: 0.0,
+                }),
+                now_ms: 2_030,
+            })
+            .unwrap();
+        let c4 = match &c4_ev[0] {
+            DomainEvent::CardCreated(c) => c.id,
+            other => panic!("expected CardCreated, got {other:?}"),
+        };
+        let n4 = match &c4_ev[1] {
+            DomainEvent::MindMapNodeCreated(n) => n.id,
+            other => panic!("expected MindMapNodeCreated, got {other:?}"),
+        };
+        assert_eq!(state.snapshot().cards[&c4].seq_no, 4);
+        assert_eq!(state.snapshot().next_card_seq_no, 5);
+
+        // 6. Permanently deleting c4 MUST NOT decrement next_card_seq_no.
+        state
+            .apply(Command::DeleteCardPermanently { card_id: c4 })
+            .unwrap();
+        assert!(!state.snapshot().cards.contains_key(&c4));
+        assert_eq!(state.snapshot().next_card_seq_no, 5);
+
+        // 7. GroupMindMapNodes gets seq_no = 5; empty group title keeps custom_title = None.
+        let group_ev = state
+            .apply(Command::GroupMindMapNodes {
+                node_ids: vec![n1],
+                group_title: "   ".to_string(),
+                now_ms: 2_040,
+            })
+            .unwrap();
+        let c5 = match &group_ev[0] {
+            DomainEvent::CardCreated(c) => c.id,
+            other => panic!("expected CardCreated, got {other:?}"),
+        };
+        assert_eq!(state.snapshot().cards[&c5].seq_no, 5);
+        assert_eq!(state.snapshot().cards[&c5].custom_title, None);
+        assert_eq!(state.snapshot().cards[&c5].display_label(), "#5");
+        assert_eq!(state.snapshot().next_card_seq_no, 6);
+
+        // 8. Legacy JSON snapshot compatibility: `title` alias maps to `custom_title`,
+        //    and `from_snapshot` normalizes `next_card_seq_no >= max(seq_no) + 1`.
+        let legacy_json = format!(
+            r#"{{
+                "documents": {{}},
+                "anchors": {{}},
+                "cards": {{
+                    "{c1}": {{
+                        "id": "{c1}",
+                        "seq_no": 12,
+                        "anchor_id": null,
+                        "title": "Legacy Title",
+                        "excerpt_text": "Body",
+                        "note_markdown": "",
+                        "tags": [],
+                        "created_at_ms": 1,
+                        "updated_at_ms": 1
+                    }}
+                }},
+                "mindmap_nodes": {{}},
+                "card_links": {{}}
+            }}"#
+        );
+        let decoded = WorkspaceSnapshot::from_json(&legacy_json).unwrap();
+        assert_eq!(
+            decoded.cards[&c1].custom_title.as_deref(),
+            Some("Legacy Title")
+        );
+        assert_eq!(decoded.cards[&c1].display_label(), "Legacy Title");
+        let restored = WorkspaceState::from_snapshot(decoded);
+        assert_eq!(restored.snapshot().next_card_seq_no, 13);
+        let _ = (n3, n4);
     }
 }
