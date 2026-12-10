@@ -1,0 +1,202 @@
+name: Release Windows
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag (defaults to rolling "latest" release)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release-windows:
+    name: Build & Publish Windows x86_64
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Rust stable toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy gate
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests on Windows
+        run: cargo test --workspace --locked
+
+      - name: Build Windows release binary (x86_64-pc-windows-msvc)
+        run: cargo build --release --locked -p gloss-app --target x86_64-pc-windows-msvc
+
+      - name: Package Windows release artifacts
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = 'dist/glossgraph-windows-x86_64'
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          $exePath = 'target/x86_64-pc-windows-msvc/release/gloss-app.exe'
+          if (-not (Test-Path $exePath)) {
+            throw "Compiled binary not found at $exePath"
+          }
+          Copy-Item $exePath "$stageDir/gloss-app.exe"
+          Copy-Item $exePath 'dist/gloss-app-windows-x86_64.exe'
+
+          # Best-effort bundle of native pdfium.dll next to gloss-app.exe (auto-loaded at runtime).
+          $pdfiumBundled = $false
+          try {
+            $tgz = 'dist/pdfium-win-x64.tgz'
+            $extractDir = 'dist/pdfium-extract'
+            New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+            curl.exe -fsSL --retry 3 --retry-delay 5 `
+              'https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz' `
+              -o $tgz
+            tar.exe -xzf $tgz -C $extractDir
+            if (Test-Path "$extractDir/bin/pdfium.dll") {
+              Copy-Item "$extractDir/bin/pdfium.dll" "$stageDir/pdfium.dll"
+              if (Test-Path "$extractDir/LICENSE") {
+                Copy-Item "$extractDir/LICENSE" "$stageDir/LICENSE-PDFIUM.txt"
+              }
+              $pdfiumBundled = $true
+            }
+          } catch {
+            Write-Warning "Failed to bundle pdfium.dll; GlossGraph will still run with built-in FallbackPdfBackend: $_"
+          }
+
+          $pdfiumNote = if ($pdfiumBundled) {
+            'pdfium.dll is bundled alongside gloss-app.exe and loaded automatically.'
+          } else {
+            'pdfium.dll was not bundled; place pdfium.dll next to gloss-app.exe (or set GLOSS_PDFIUM_PATH) for native PDFium rendering, otherwise built-in fallback rendering is used.'
+          }
+
+          @(
+            'GlossGraph (Windows x86_64)',
+            '===========================',
+            '',
+            'Quick Start:',
+            '1. Extract this archive to any folder.',
+            '2. Double-click gloss-app.exe to launch.',
+            '3. Workspace data (SQLite WAL DB + region crop PNG blobs) is stored in %LOCALAPPDATA%\glossgraph by default, or pass: gloss-app.exe --data-dir <path>',
+            '',
+            "PDF Backend: $pdfiumNote",
+            "Commit: $env:GITHUB_SHA"
+          ) | Set-Content -Encoding UTF8 "$stageDir/README-WINDOWS.txt"
+
+          Compress-Archive -Path "$stageDir/*" -DestinationPath 'dist/glossgraph-windows-x86_64.zip' -Force
+
+          $artifacts = @(
+            'dist/glossgraph-windows-x86_64.zip',
+            'dist/gloss-app-windows-x86_64.exe'
+          )
+          $checksumLines = foreach ($file in $artifacts) {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLowerInvariant()
+            $name = Split-Path -Leaf $file
+            "$hash  $name"
+          }
+          $checksumLines | Set-Content -Encoding UTF8 'dist/SHA256SUMS.txt'
+          Get-Content 'dist/SHA256SUMS.txt'
+
+          "PDFIUM_BUNDLED=$pdfiumBundled" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding UTF8
+
+      - name: Publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          $commitSubject = (git log -1 --pretty=%s).Trim()
+          $rustcVersion = (rustc --version).Trim()
+          $buildDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss UTC')
+
+          $isSemverTag = ($env:GITHUB_REF_TYPE -eq 'tag')
+          if ($isSemverTag) {
+            $tag = $env:GITHUB_REF_NAME
+            $title = "GlossGraph $tag (Windows x86_64)"
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_TAG)) {
+            $tag = $env:INPUT_RELEASE_TAG.Trim()
+            $title = "GlossGraph $tag (Windows x86_64)"
+          } else {
+            $tag = 'latest'
+            $title = "GlossGraph Latest Windows Build ($shortSha)"
+          }
+
+          if (-not $isSemverTag) {
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git tag -f $tag $env:GITHUB_SHA
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create tag $tag" }
+            git push -f origin "refs/tags/$tag"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to push tag $tag" }
+          }
+
+          $pdfiumLine = if ($env:PDFIUM_BUNDLED -eq 'True') {
+            '- `glossgraph-windows-x86_64.zip`: Portable Windows x64 package (`gloss-app.exe` + bundled `pdfium.dll` + `LICENSE-PDFIUM.txt` + `README-WINDOWS.txt`).'
+          } else {
+            '- `glossgraph-windows-x86_64.zip`: Portable Windows x64 package (`gloss-app.exe` + `README-WINDOWS.txt`).'
+          }
+
+          @(
+            "## GlossGraph Windows x86_64 Release",
+            "",
+            "- **Target**: ``x86_64-pc-windows-msvc`` (Pure Rust ``eframe`` + ``wgpu``)",
+            "- **Commit**: ``$shortSha`` — $commitSubject",
+            "- **Built**: $buildDate",
+            "- **Toolchain**: ``$rustcVersion``",
+            "- **Workflow Run**: https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID",
+            "",
+            "### Assets",
+            $pdfiumLine,
+            '- `gloss-app-windows-x86_64.exe`: Standalone Windows x64 executable.',
+            '- `SHA256SUMS.txt`: SHA-256 checksums for verification.'
+          ) | Set-Content -Encoding UTF8 'dist/release-notes.md'
+
+          $assets = @(
+            'dist/glossgraph-windows-x86_64.zip',
+            'dist/gloss-app-windows-x86_64.exe',
+            'dist/SHA256SUMS.txt'
+          )
+
+          $prevNativePref = $PSNativeCommandUseErrorActionPreference
+          $PSNativeCommandUseErrorActionPreference = $false
+          gh release view $tag *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $PSNativeCommandUseErrorActionPreference = $prevNativePref
+
+          if ($releaseExists) {
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed for $tag" }
+            gh release edit $tag --title $title --notes-file 'dist/release-notes.md' --latest
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed for $tag" }
+          } else {
+            gh release create $tag @assets --title $title --notes-file 'dist/release-notes.md' --latest
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed for $tag" }
+          }
