@@ -1,7 +1,7 @@
 # GlossGraph 整体架构设计文档（Option B：纯 Rust 原生方案）
 
 > **文档路径**：`docs/architecture/ARCHITECTURE.md`  
-> **架构路线**：纯 Rust 原生桌面应用（Native GUI + `wgpu` + `cosmic-text` + PDFium + SQLite WAL）  
+> **架构路线**：纯 Rust 原生桌面应用（Native GUI + `wgpu` + `cosmic-text` + `hayro` + SQLite WAL，全 Workspace 零 `unsafe` / 零外部 DLL）  
 > **目标平台**：Windows / Linux / macOS（专注 PC 键鼠精读场景）
 
 ---
@@ -31,7 +31,7 @@ glossgraph/
 ├── crates/
 │   ├── gloss-core/                  # 核心领域模型、Command/Event、Undo/Redo 栈（零 UI/IO 依赖）
 │   ├── gloss-storage/               # SQLite WAL 持久化、FTS5 全文检索、Schema 迁移
-│   ├── gloss-doc/                   # PDFium FFI 封装、坐标归一化、LRU 瓦片缓存、区域截图
+│   ├── gloss-doc/                   # 纯 Rust hayro PDF 解析与光栅化、坐标归一化、LRU 瓦片缓存、区域截图（零 unsafe）
 │   ├── gloss-graph/                 # 脑图森林布局算法、双链邻接表索引、DAG 防环校验
 │   └── gloss-ui/                    # 原生 GUI (egui/iced) + wgpu 自定义渲染管线 + cosmic-text 排版
 └── apps/
@@ -72,7 +72,7 @@ Document (1) ──< (N) Anchor (N) >── (1) Card (1) ──< (N) MindMapNode
 [UI 主线程 (winit + wgpu + egui/iced)]
    │  1. 发送 RenderRequest(doc_id, page, zoom, cancel_token) -> 有界队列 (cap=16)
    ▼
-[Document Worker 线程池 (gloss-doc / PDFium)]
+[Document Worker 线程池 (gloss-doc / 纯 Rust hayro)]
    │  2. 渲染 RGBA 瓦片至内存缓冲区，封装为 Arc<[u8]>
    │  3. 写入受控 LRU 缓存 (硬上限 256 MB)
    ▼
@@ -103,4 +103,4 @@ Document (1) ──< (N) Anchor (N) >── (1) Card (1) ──< (N) MindMapNode
 | **渲染队列堆积 / OOM** | 用户高频滚轮快速翻阅千页扫描版 PDF | 有界通道（cap=16）+ 视口外任务 `CancellationToken` 自动丢弃 + $256\text{ MB}$ LRU 硬淘汰 |
 | **脑图非法环路** | 拖拽节点挂载至自身子树下 | `gloss-graph` 在提交事务前执行 O(depth) 祖先链检测，发现环路直接拒绝并回滚 |
 | **SQLite 写锁争用** | 高频拖拽节点同时触发自动保存 | 单一写者协程（Single-Writer Actor）串行化写事务 + 300ms 批量防抖 |
-| **PDFium FFI 异常** | 打开损坏或畸形 PDF 文件 | 严格隔离在 `gloss-doc` 边界层，前置文件魔数与结构校验，捕获错误并返回 `DocError` 降级提示 |
+| **畸形或零页 PDF** | 打开损坏、加密或 `page_count == 0` 的 PDF 文件 | 纯 Rust `hayro` 内存安全解析（零 `unsafe`），前置 `%PDF-` 魔数校验与 `page_count == 0` 硬拒绝，直接返回 `DocError::InvalidPdf` 且不注册空文档 |

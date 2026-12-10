@@ -1,7 +1,7 @@
 # [FCR-20261210-003] 存量 UI 极简化、全中文界面与 PC 键鼠人体工程学重构（Apple HIG Retrofit）
 
 - **日期**：2026-12-10
-- **状态**：Draft
+- **状态**：Completed
 - **关联模块**：`gloss-ui` / `gloss-app` / `Cargo.toml`（底层 `gloss-core` / `gloss-storage` / `gloss-doc` / `gloss-graph` 严格只读不改）
 
 ---
