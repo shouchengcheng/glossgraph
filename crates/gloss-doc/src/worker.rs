@@ -8,7 +8,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender, TrySendError};
-use gloss_core::{AnnotationStyle, DocumentFingerprint, DocumentId, MindMapInsertSpec, NormRect};
+use gloss_core::{
+    AnchorId, AnnotationStyle, DocumentFingerprint, DocumentId, MindMapInsertSpec, NormRect,
+};
 
 use crate::backend::{BackendKind, LoadedPdfDocument, PageMetrics, PdfEngine};
 use crate::coords::{extract_text_selection, TextSelectionResult};
@@ -77,6 +79,16 @@ pub enum DocRequest {
         mindmap: Option<MindMapInsertSpec>,
         now_ms: i64,
     },
+    RecropRegionAnchor {
+        doc_id: DocumentId,
+        page_idx: u32,
+        anchor_id: AnchorId,
+        norm_rect: NormRect,
+        now_ms: i64,
+    },
+    CloseDocument {
+        doc_id: DocumentId,
+    },
     RelocateScan {
         doc_id: DocumentId,
         search_dir: PathBuf,
@@ -121,6 +133,12 @@ pub enum DocResponse {
         caption: String,
         note_markdown: String,
         mindmap: Option<MindMapInsertSpec>,
+        now_ms: i64,
+    },
+    RegionAnchorRecropped {
+        anchor_id: AnchorId,
+        norm_rect: NormRect,
+        blob_hash: String,
         now_ms: i64,
     },
     RelocateResult {
@@ -379,6 +397,42 @@ fn run_worker_loop(
                     break;
                 }
             }
+            DocRequest::RecropRegionAnchor {
+                doc_id,
+                page_idx,
+                anchor_id,
+                norm_rect,
+                now_ms,
+            } => {
+                let response = match handle_recrop_region_anchor(
+                    doc_id,
+                    page_idx,
+                    anchor_id,
+                    norm_rect,
+                    now_ms,
+                    &tile_cache,
+                    &open_docs,
+                    &blob_dir,
+                ) {
+                    Ok(resp) => resp,
+                    Err(err) => DocResponse::RequestFailed {
+                        context: format!(
+                            "recrop_region_anchor(doc={doc_id}, page={page_idx}, anchor={anchor_id})"
+                        ),
+                        error: err.to_string(),
+                    },
+                };
+                if resp_tx.send(response).is_err() {
+                    break;
+                }
+            }
+            DocRequest::CloseDocument { doc_id } => {
+                open_docs.remove(&doc_id);
+                tile_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .invalidate_doc(doc_id);
+            }
             DocRequest::RelocateScan {
                 doc_id,
                 search_dir,
@@ -557,19 +611,14 @@ fn handle_extract_text(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_crop_region(
+fn crop_page_region_to_blob(
     doc_id: DocumentId,
     page_idx: u32,
     norm_rect: NormRect,
-    caption: String,
-    note_markdown: String,
-    mindmap: Option<MindMapInsertSpec>,
-    now_ms: i64,
     tile_cache: &Arc<Mutex<TileCache>>,
     open_docs: &HashMap<DocumentId, Box<dyn LoadedPdfDocument>>,
     blob_dir: &Path,
-) -> Result<DocResponse, DocError> {
+) -> Result<(NormRect, String), DocError> {
     let valid_rect = NormRect::new(norm_rect.x, norm_rect.y, norm_rect.width, norm_rect.height)
         .map_err(|err| DocError::InvalidNormRect(err.to_string()))?;
 
@@ -596,15 +645,55 @@ fn handle_crop_region(
     };
 
     let blob = crop_rgba_to_png_blob(&rgba, width, height, valid_rect, blob_dir)?;
+    Ok((valid_rect, blob.hash))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_crop_region(
+    doc_id: DocumentId,
+    page_idx: u32,
+    norm_rect: NormRect,
+    caption: String,
+    note_markdown: String,
+    mindmap: Option<MindMapInsertSpec>,
+    now_ms: i64,
+    tile_cache: &Arc<Mutex<TileCache>>,
+    open_docs: &HashMap<DocumentId, Box<dyn LoadedPdfDocument>>,
+    blob_dir: &Path,
+) -> Result<DocResponse, DocError> {
+    let (valid_rect, blob_hash) =
+        crop_page_region_to_blob(doc_id, page_idx, norm_rect, tile_cache, open_docs, blob_dir)?;
 
     Ok(DocResponse::RegionCropped {
         doc_id,
         page_idx,
         norm_rect: valid_rect,
-        blob_hash: blob.hash,
+        blob_hash,
         caption,
         note_markdown,
         mindmap,
+        now_ms,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_recrop_region_anchor(
+    doc_id: DocumentId,
+    page_idx: u32,
+    anchor_id: AnchorId,
+    norm_rect: NormRect,
+    now_ms: i64,
+    tile_cache: &Arc<Mutex<TileCache>>,
+    open_docs: &HashMap<DocumentId, Box<dyn LoadedPdfDocument>>,
+    blob_dir: &Path,
+) -> Result<DocResponse, DocError> {
+    let (valid_rect, blob_hash) =
+        crop_page_region_to_blob(doc_id, page_idx, norm_rect, tile_cache, open_docs, blob_dir)?;
+
+    Ok(DocResponse::RegionAnchorRecropped {
+        anchor_id,
+        norm_rect: valid_rect,
+        blob_hash,
         now_ms,
     })
 }
@@ -900,6 +989,124 @@ mod tests {
             }
             other => panic!("unexpected response: {other:?}"),
         }
+
+        drop(pool);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_recrop_region_anchor_and_close_document_evicts_cache() {
+        let dir = temp_test_dir("worker-recrop-close");
+        let blob_dir = dir.join("blobs");
+        let docs_dir = dir.join("docs");
+        fs::create_dir_all(&docs_dir).unwrap();
+
+        let pdf_path = docs_dir.join("recrop.pdf");
+        fs::write(
+            &pdf_path,
+            create_minimal_test_pdf(&["GlossGraph Recrop Test\nMore text below"]),
+        )
+        .unwrap();
+
+        let pool = DocWorkerPool::new(&blob_dir);
+        let doc_id = DocumentId::new();
+
+        pool.try_submit(DocRequest::OpenDocument {
+            doc_id: Some(doc_id),
+            path: pdf_path,
+        })
+        .unwrap();
+        assert!(matches!(
+            pool.recv_timeout(Duration::from_secs(2)),
+            Some(DocResponse::DocumentOpened { .. })
+        ));
+
+        // Render page to populate tile cache for doc_id
+        pool.try_submit(DocRequest::RenderPage {
+            doc_id,
+            page_idx: 0,
+            zoom: 1.0,
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+        assert!(matches!(
+            pool.recv_timeout(Duration::from_secs(2)),
+            Some(DocResponse::PageRendered {
+                cache_hit: false,
+                ..
+            })
+        ));
+        assert!(pool.cache_bytes() > 0);
+
+        // Initial crop
+        let initial_rect = NormRect::new(0.05, 0.03, 0.25, 0.06).unwrap();
+        pool.try_submit(DocRequest::CropRegion {
+            doc_id,
+            page_idx: 0,
+            norm_rect: initial_rect,
+            caption: "Initial".to_string(),
+            note_markdown: String::new(),
+            mindmap: None,
+            now_ms: 100,
+        })
+        .unwrap();
+        let initial_hash = match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+            DocResponse::RegionCropped { blob_hash, .. } => blob_hash,
+            other => panic!("unexpected response: {other:?}"),
+        };
+
+        // RecropRegionAnchor with adjusted norm_rect
+        let anchor_id = AnchorId::new();
+        let adjusted_rect = NormRect::new(0.05, 0.03, 0.55, 0.14).unwrap();
+        pool.try_submit(DocRequest::RecropRegionAnchor {
+            doc_id,
+            page_idx: 0,
+            anchor_id,
+            norm_rect: adjusted_rect,
+            now_ms: 250,
+        })
+        .unwrap();
+        match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+            DocResponse::RegionAnchorRecropped {
+                anchor_id: resp_anchor_id,
+                norm_rect: resp_rect,
+                blob_hash: new_hash,
+                now_ms,
+            } => {
+                assert_eq!(resp_anchor_id, anchor_id);
+                assert_eq!(resp_rect, adjusted_rect);
+                assert_eq!(now_ms, 250);
+                assert_ne!(new_hash, initial_hash);
+
+                let (w, h, rgba) = load_blob_rgba(&blob_dir, &new_hash).unwrap();
+                assert!(w > 0 && h > 0);
+                assert_eq!(rgba.len(), (w * h * 4) as usize);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // CloseDocument unloads open_docs entry and evicts cached tiles for doc_id
+        pool.try_submit(DocRequest::CloseDocument { doc_id })
+            .unwrap();
+
+        // Subsequent RenderPage acts as a barrier and proves doc_id was removed from open_docs
+        pool.try_submit(DocRequest::RenderPage {
+            doc_id,
+            page_idx: 0,
+            zoom: 1.0,
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+        match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+            DocResponse::RequestFailed { error, .. } => {
+                assert!(
+                    error.contains("not loaded"),
+                    "expected DocumentNotLoaded error, got: {error}"
+                );
+            }
+            other => panic!("expected RequestFailed after CloseDocument, got: {other:?}"),
+        }
+        assert_eq!(pool.cache_bytes(), 0);
 
         drop(pool);
         let _ = fs::remove_dir_all(&dir);

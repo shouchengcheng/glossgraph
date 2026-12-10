@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::theme;
-use crate::view_model::UiIntent;
+use crate::view_model::{clamp_to_viewport, UiIntent, VIEWPORT_CLAMP_MARGIN};
 
 /// Default auto-dismiss duration for floating toast notifications in seconds.
 pub const DEFAULT_TOAST_DURATION_SECS: f64 = 3.5;
@@ -128,13 +128,25 @@ fn render_toast_overlay_inner(
 
     let mut undo_btn_rect = None;
 
-    egui::Area::new(egui::Id::unique("gloss_toast_overlay"))
+    let area_id = egui::Id::unique("gloss_toast_overlay");
+    let viewport = ctx.content_rect();
+    let est_size = ctx
+        .memory(|m| m.area_rect(area_id))
+        .map_or(egui::vec2(260.0, 40.0), |r| r.size());
+    let desired = egui::Rect::from_min_size(
+        egui::pos2(
+            viewport.center().x - est_size.x * 0.5,
+            viewport.max.y - theme::SPACE_LG - est_size.y,
+        ),
+        est_size,
+    );
+    let clamped = clamp_to_viewport(desired, viewport, VIEWPORT_CLAMP_MARGIN);
+    let safe_viewport = clamp_to_viewport(viewport, viewport, VIEWPORT_CLAMP_MARGIN);
+
+    egui::Area::new(area_id)
         .order(egui::Order::Foreground)
-        .anchor(
-            egui::Align2::CENTER_BOTTOM,
-            egui::vec2(0.0, -theme::SPACE_LG),
-        )
-        .constrain(true)
+        .fixed_pos(clamped.min)
+        .constrain_to(safe_viewport)
         .show(ctx, |ui| {
             theme::floating_pill_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {

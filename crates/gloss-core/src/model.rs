@@ -280,6 +280,8 @@ pub enum AnchorPayload {
     Region {
         norm_rect: NormRect,
         image_blob_hash: String,
+        #[serde(default)]
+        color: Option<AnnotationColor>,
     },
 }
 

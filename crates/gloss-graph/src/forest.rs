@@ -17,6 +17,15 @@ pub enum NavDirection {
     Right,
 }
 
+/// Target insertion slot relative to a sibling node during drag-and-drop reordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SiblingInsertSlot {
+    /// Insert immediately before the referenced sibling node.
+    Before(MindMapNodeId),
+    /// Insert immediately after the referenced sibling node.
+    After(MindMapNodeId),
+}
+
 /// In-memory parent/child forest index over [`MindMapNode`]s.
 ///
 /// Roots and child lists are deterministically ordered by `(order_index, node_id)`.
@@ -99,6 +108,59 @@ impl ForestIndex {
         }
 
         false
+    }
+
+    /// Computes the `(target_parent, normalized_order_index)` for dropping `dragged_node_id` into
+    /// a [`SiblingInsertSlot`].
+    ///
+    /// Returns `None` if `dragged_node_id` matches the target sibling, the target is not indexed,
+    /// or the reparenting would introduce a cycle. The returned order index is normalized over the
+    /// target parent's sibling list excluding `dragged_node_id` (`0, 1, 2, ...`).
+    #[must_use]
+    pub fn target_parent_and_order_for_slot(
+        &self,
+        dragged_node_id: MindMapNodeId,
+        slot: SiblingInsertSlot,
+    ) -> Option<(Option<MindMapNodeId>, i32)> {
+        let (target_id, is_after) = match slot {
+            SiblingInsertSlot::Before(id) => (id, false),
+            SiblingInsertSlot::After(id) => (id, true),
+        };
+        if dragged_node_id == target_id || !self.contains(target_id) {
+            return None;
+        }
+
+        let target_parent = self.parent(target_id);
+        if self.would_create_cycle(dragged_node_id, target_parent) {
+            return None;
+        }
+
+        let siblings = match target_parent {
+            Some(parent_id) => self.children(parent_id),
+            None => self.roots(),
+        };
+        let idx = siblings
+            .iter()
+            .copied()
+            .filter(|&id| id != dragged_node_id)
+            .position(|id| id == target_id)?;
+        let order = if is_after { idx + 1 } else { idx };
+        let order_i32 = i32::try_from(order).ok()?;
+        Some((target_parent, order_i32))
+    }
+
+    /// Returns `true` if `dragged_node_id` can safely be reparented as a direct child of
+    /// `target_parent_id` without introducing a cycle.
+    #[must_use]
+    pub fn can_reparent_as_child(
+        &self,
+        dragged_node_id: MindMapNodeId,
+        target_parent_id: MindMapNodeId,
+    ) -> bool {
+        dragged_node_id != target_parent_id
+            && self.contains(dragged_node_id)
+            && self.contains(target_parent_id)
+            && !self.would_create_cycle(dragged_node_id, Some(target_parent_id))
     }
 
     /// Returns the deterministically ordered root node IDs of the forest.
@@ -1222,5 +1284,182 @@ mod tests {
             forest.navigate_direction(state.snapshot(), c1, NavDirection::Right, None),
             None
         );
+    }
+
+    #[test]
+    fn sibling_insert_slot_computes_deterministic_order_and_rejects_cycles() {
+        let mut state = WorkspaceState::new();
+        let mut forest = ForestIndex::new();
+
+        // Roots: [r1, r2, r3]
+        let r1 = add_card_and_node(&mut state, &mut forest, None, Some(0), 1);
+        let r2 = add_card_and_node(&mut state, &mut forest, None, Some(1), 2);
+        let r3 = add_card_and_node(&mut state, &mut forest, None, Some(2), 3);
+
+        // Children of r1: [c1, c2, c3]
+        let c1 = add_card_and_node(&mut state, &mut forest, Some(r1), Some(0), 4);
+        let c2 = add_card_and_node(&mut state, &mut forest, Some(r1), Some(1), 5);
+        let c3 = add_card_and_node(&mut state, &mut forest, Some(r1), Some(2), 6);
+
+        // Grandchild under c1
+        let g1 = add_card_and_node(&mut state, &mut forest, Some(c1), Some(0), 7);
+
+        // Child under r2
+        let r2_c1 = add_card_and_node(&mut state, &mut forest, Some(r2), Some(0), 8);
+
+        let unknown = MindMapNodeId::new();
+
+        // Root sibling reordering (same parent: None).
+        // Filtered list for r3 is [r1, r2].
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(r3, SiblingInsertSlot::Before(r1)),
+            Some((None, 0))
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(r3, SiblingInsertSlot::After(r1)),
+            Some((None, 1))
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(r3, SiblingInsertSlot::After(r2)),
+            Some((None, 2))
+        );
+        // Filtered list for r1 is [r2, r3].
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(r1, SiblingInsertSlot::Before(r2)),
+            Some((None, 0))
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(r1, SiblingInsertSlot::After(r2)),
+            Some((None, 1))
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(r1, SiblingInsertSlot::Before(r3)),
+            Some((None, 1))
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(r1, SiblingInsertSlot::After(r3)),
+            Some((None, 2))
+        );
+
+        // Child sibling reordering within the same parent (Some(r1)).
+        // Filtered list for c1 is [c2, c3].
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(c1, SiblingInsertSlot::Before(c2)),
+            Some((Some(r1), 0))
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(c1, SiblingInsertSlot::After(c2)),
+            Some((Some(r1), 1))
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(c1, SiblingInsertSlot::Before(c3)),
+            Some((Some(r1), 1))
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(c1, SiblingInsertSlot::After(c3)),
+            Some((Some(r1), 2))
+        );
+        // Filtered list for c3 is [c1, c2].
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(c3, SiblingInsertSlot::Before(c1)),
+            Some((Some(r1), 0))
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(c3, SiblingInsertSlot::After(c1)),
+            Some((Some(r1), 1))
+        );
+
+        // Moving across parents (r2_c1 inserted among r1's children [c1, c2, c3]).
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(r2_c1, SiblingInsertSlot::Before(c1)),
+            Some((Some(r1), 0))
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(r2_c1, SiblingInsertSlot::After(c1)),
+            Some((Some(r1), 1))
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(r2_c1, SiblingInsertSlot::Before(c2)),
+            Some((Some(r1), 1))
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(r2_c1, SiblingInsertSlot::After(c3)),
+            Some((Some(r1), 3))
+        );
+
+        // Moving a child to root level relative to an existing root.
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(c2, SiblingInsertSlot::Before(r2)),
+            Some((None, 1))
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(c2, SiblingInsertSlot::After(r2)),
+            Some((None, 2))
+        );
+
+        // Moving a root under another tree's parent via a sibling slot.
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(r3, SiblingInsertSlot::Before(r2_c1)),
+            Some((Some(r2), 0))
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(r3, SiblingInsertSlot::After(r2_c1)),
+            Some((Some(r2), 1))
+        );
+
+        // Reject self-target and unknown target.
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(c1, SiblingInsertSlot::Before(c1)),
+            None
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(c1, SiblingInsertSlot::After(c1)),
+            None
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(c1, SiblingInsertSlot::Before(unknown)),
+            None
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(c1, SiblingInsertSlot::After(unknown)),
+            None
+        );
+
+        // Reject cycles: ancestor dropped before/after its own child or deeper descendant.
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(r1, SiblingInsertSlot::Before(c1)),
+            None
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(r1, SiblingInsertSlot::After(c2)),
+            None
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(r1, SiblingInsertSlot::Before(g1)),
+            None
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(r1, SiblingInsertSlot::After(g1)),
+            None
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(c1, SiblingInsertSlot::Before(g1)),
+            None
+        );
+        assert_eq!(
+            forest.target_parent_and_order_for_slot(c1, SiblingInsertSlot::After(g1)),
+            None
+        );
+
+        // `can_reparent_as_child` checks valid moves, self, unknown, and ancestor cycles.
+        assert!(forest.can_reparent_as_child(r3, r1));
+        assert!(forest.can_reparent_as_child(c2, r2));
+        assert!(forest.can_reparent_as_child(g1, r1));
+        assert!(!forest.can_reparent_as_child(r1, r1));
+        assert!(!forest.can_reparent_as_child(r1, c1));
+        assert!(!forest.can_reparent_as_child(r1, g1));
+        assert!(!forest.can_reparent_as_child(c1, g1));
+        assert!(!forest.can_reparent_as_child(unknown, r1));
+        assert!(!forest.can_reparent_as_child(r1, unknown));
     }
 }

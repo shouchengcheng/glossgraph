@@ -20,7 +20,7 @@ use gloss_graph::{
     compute_forest_layout, suggest_child_position, ForestIndex, LayoutConfig, LinkIndex,
 };
 use gloss_storage::{StorageEngine, StorageError, StorageWriterHandle, DEFAULT_DEBOUNCE_MS};
-use gloss_ui::{PageTextureView, RegionPreview, UiIntent, UiViewModel};
+use gloss_ui::{CardRegionTexture, PageTextureView, RegionPreview, UiIntent, UiViewModel};
 
 /// Unified error type returned by [`AppController`] and [`crate::GlossDesktopApp`].
 #[derive(Debug)]
@@ -174,6 +174,7 @@ pub struct AppController {
     pub status_message: Option<String>,
     pub status_undoable: bool,
     pub open_requested_doc_ids: HashSet<DocumentId>,
+    pub doc_path_exists: HashMap<DocumentId, bool>,
     loaded_doc_ids: HashSet<DocumentId>,
     last_requested_render_key: Option<(DocumentId, u32, u32)>,
     pending_doc_tasks: usize,
@@ -181,8 +182,8 @@ pub struct AppController {
     waiting_active_page_render: bool,
     pending_render_retry: bool,
     blob_loader: BlobLoaderWorker,
-    last_queued_region_hash: Option<String>,
-    resolved_region_hash: Option<String>,
+    queued_blob_hashes: HashSet<String>,
+    decoded_blob_hashes: HashSet<String>,
     inflight_blob_count: usize,
     failed_blob_hashes: HashSet<String>,
 }
@@ -213,6 +214,13 @@ impl AppController {
         let docs = DocWorkerPool::new(&blob_dir);
         let blob_loader = BlobLoaderWorker::spawn(blob_dir.clone());
 
+        let doc_path_exists: HashMap<DocumentId, bool> = state
+            .snapshot()
+            .documents
+            .values()
+            .map(|doc| (doc.id, Path::new(&doc.file_path).exists()))
+            .collect();
+
         let mut controller = Self {
             state,
             link_index,
@@ -237,6 +245,7 @@ impl AppController {
             status_message: None,
             status_undoable: false,
             open_requested_doc_ids: HashSet::new(),
+            doc_path_exists,
             loaded_doc_ids: HashSet::new(),
             last_requested_render_key: None,
             pending_doc_tasks: 0,
@@ -244,8 +253,8 @@ impl AppController {
             waiting_active_page_render: false,
             pending_render_retry: false,
             blob_loader,
-            last_queued_region_hash: None,
-            resolved_region_hash: None,
+            queued_blob_hashes: HashSet::new(),
+            decoded_blob_hashes: HashSet::new(),
             inflight_blob_count: 0,
             failed_blob_hashes: HashSet::new(),
         };
@@ -333,14 +342,49 @@ impl AppController {
     pub fn dispatch_command(&mut self, cmd: Command) -> Result<Vec<DomainEvent>, CoreError> {
         let events = self.state.apply(cmd)?;
         let mut jump_target: Option<(DocumentId, u32)> = None;
+        let mut active_doc_removed = false;
 
         for ev in &events {
             self.link_index.apply_event(ev);
             self.forest.apply_event(ev, self.state.snapshot());
 
             match ev {
+                DomainEvent::DocumentRegistered(doc) => {
+                    self.doc_path_exists
+                        .insert(doc.id, Path::new(&doc.file_path).exists());
+                }
+                DomainEvent::DocumentRelocated { doc_id, new_path } => {
+                    self.doc_path_exists
+                        .insert(*doc_id, Path::new(new_path).exists());
+                }
+                DomainEvent::DocumentRemoved(doc_id) => {
+                    self.doc_page_metrics.remove(doc_id);
+                    self.loaded_doc_ids.remove(doc_id);
+                    self.open_requested_doc_ids.remove(doc_id);
+                    self.doc_path_exists.remove(doc_id);
+                    if self
+                        .last_requested_render_key
+                        .is_some_and(|(d, _, _)| d == *doc_id)
+                    {
+                        self.last_requested_render_key = None;
+                    }
+                    let _ = self
+                        .docs
+                        .try_submit(DocRequest::CloseDocument { doc_id: *doc_id });
+                    if self.active_doc_id == Some(*doc_id) {
+                        active_doc_removed = true;
+                    }
+                }
                 DomainEvent::AnchorCreated(anchor) => {
                     self.focused_anchor_id = Some(anchor.id);
+                }
+                DomainEvent::AnchorUpdated(anchor) => {
+                    if let AnchorPayload::Region {
+                        image_blob_hash, ..
+                    } = &anchor.payload
+                    {
+                        self.failed_blob_hashes.remove(image_blob_hash);
+                    }
                 }
                 DomainEvent::AnchorRemoved(anchor_id) => {
                     if self.focused_anchor_id == Some(*anchor_id) {
@@ -380,14 +424,26 @@ impl AppController {
                     }
                     jump_target = Some((*doc_id, *page_idx));
                 }
-                DomainEvent::DocumentRegistered(_)
-                | DomainEvent::DocumentRelocated { .. }
-                | DomainEvent::AnchorUpdated(_)
-                | DomainEvent::CardUpdated(_)
+                DomainEvent::CardUpdated(_)
                 | DomainEvent::MindMapNodeMoved { .. }
                 | DomainEvent::MindMapNodeUpdated(_)
                 | DomainEvent::CardLinkCreated(_)
                 | DomainEvent::CardLinkRemoved(_) => {}
+            }
+        }
+
+        if active_doc_removed {
+            if let Some(prev) = self.active_render_cancel.take() {
+                prev.cancel();
+            }
+            self.waiting_active_page_render = false;
+            self.active_page_idx = 0;
+            self.focused_anchor_id = None;
+            self.pending_page_texture = None;
+            let next_doc_id = self.state.snapshot().documents.keys().next().copied();
+            self.active_doc_id = next_doc_id;
+            if let Some(next_id) = next_doc_id {
+                self.request_active_page_render_or_open(next_id);
             }
         }
 
@@ -687,6 +743,18 @@ impl AppController {
                 })?;
                 self.set_status("已调整节点父级关系", true);
             }
+            UiIntent::ReparentMindMapNodeAtOrder {
+                node_id,
+                new_parent_id,
+                new_order_index,
+            } => {
+                self.dispatch_command(Command::ReparentMindMapNode {
+                    node_id,
+                    new_parent_id,
+                    new_order_index,
+                })?;
+                self.set_status("已调整节点位置", true);
+            }
             UiIntent::ToggleMindMapNodeCollapse { node_id } => {
                 self.dispatch_command(Command::ToggleMindMapNodeCollapse { node_id })?;
             }
@@ -845,6 +913,29 @@ impl AppController {
             UiIntent::RemoveCardLink { link_id } => {
                 self.dispatch_command(Command::RemoveCardLink { link_id })?;
                 self.set_status("已移除双链", true);
+            }
+            UiIntent::DeleteCardPermanently { card_id } => {
+                self.dispatch_command(Command::DeleteCardPermanently { card_id })?;
+                self.set_status("已彻底删除卡片及相关锚点", true);
+            }
+            UiIntent::RecropRegionAnchor {
+                anchor_id,
+                doc_id,
+                page_idx,
+                norm_rect,
+            } => {
+                self.docs.try_submit(DocRequest::RecropRegionAnchor {
+                    doc_id,
+                    page_idx,
+                    anchor_id,
+                    norm_rect,
+                    now_ms: Self::now_ms(),
+                })?;
+                self.pending_doc_tasks += 1;
+            }
+            UiIntent::RemoveDocument { doc_id } => {
+                self.dispatch_command(Command::RemoveDocument { doc_id })?;
+                self.set_status("已从文档库移除文档（本地原文件未受影响）", false);
             }
             UiIntent::Undo => {
                 self.dispatch_command(Command::Undo)?;
@@ -1136,6 +1227,28 @@ impl AppController {
                         }
                     }
                 }
+                DocResponse::RegionAnchorRecropped {
+                    anchor_id,
+                    norm_rect,
+                    blob_hash,
+                    now_ms,
+                } => {
+                    self.pending_doc_tasks = self.pending_doc_tasks.saturating_sub(1);
+                    self.failed_blob_hashes.remove(&blob_hash);
+                    match self.dispatch_command(Command::UpdateRegionAnchorRect {
+                        anchor_id,
+                        norm_rect,
+                        image_blob_hash: blob_hash,
+                        now_ms,
+                    }) {
+                        Ok(_) => {
+                            self.set_status("已更新截图范围", true);
+                        }
+                        Err(err) => {
+                            self.set_status(format!("更新截图范围失败：{err}"), false);
+                        }
+                    }
+                }
                 DocResponse::RelocateResult {
                     doc_id,
                     matched_path,
@@ -1207,11 +1320,12 @@ impl AppController {
 
         while let Some((hash, result)) = self.blob_loader.try_recv() {
             self.inflight_blob_count = self.inflight_blob_count.saturating_sub(1);
+            self.queued_blob_hashes.remove(&hash);
             changed = true;
             match result {
                 Ok((width, height, rgba)) => {
                     self.failed_blob_hashes.remove(&hash);
-                    self.resolved_region_hash = Some(hash.clone());
+                    self.decoded_blob_hashes.insert(hash.clone());
                     self.pending_region_textures
                         .retain(|item| item.blob_hash != hash);
                     self.pending_region_textures.push(PendingRegionTexture {
@@ -1236,52 +1350,44 @@ impl AppController {
         changed
     }
 
-    /// Triggers an asynchronous background PNG decode if the selected card has an uncached region anchor.
+    /// Triggers non-blocking background PNG decoding for all cards with uncached region anchors.
+    pub fn request_all_card_region_previews(&mut self) {
+        let hashes_to_request: Vec<String> = {
+            let snapshot = self.state.snapshot();
+            let mut seen = HashSet::new();
+            let mut pending = Vec::new();
+            for card in snapshot.cards.values() {
+                for anchor_id in card.all_anchor_ids() {
+                    if let Some(anchor) = snapshot.anchors.get(&anchor_id) {
+                        if let AnchorPayload::Region {
+                            image_blob_hash, ..
+                        } = &anchor.payload
+                        {
+                            if !image_blob_hash.is_empty()
+                                && !self.decoded_blob_hashes.contains(image_blob_hash)
+                                && !self.queued_blob_hashes.contains(image_blob_hash)
+                                && !self.failed_blob_hashes.contains(image_blob_hash)
+                                && seen.insert(image_blob_hash.clone())
+                            {
+                                pending.push(image_blob_hash.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            pending
+        };
+
+        for hash in hashes_to_request {
+            self.queued_blob_hashes.insert(hash.clone());
+            self.inflight_blob_count += 1;
+            self.blob_loader.request(hash);
+        }
+    }
+
+    /// Triggers asynchronous background PNG decoding for any uncached region anchors.
     pub fn request_region_preview_if_needed(&mut self) {
-        let Some(card_id) = self.selected_card_id else {
-            return;
-        };
-        let Some(card) = self.state.snapshot().cards.get(&card_id) else {
-            return;
-        };
-        let Some(anchor_id) = card.anchor_id else {
-            return;
-        };
-        let Some(anchor) = self.state.snapshot().anchors.get(&anchor_id) else {
-            return;
-        };
-        let AnchorPayload::Region {
-            image_blob_hash, ..
-        } = &anchor.payload
-        else {
-            return;
-        };
-
-        if self.failed_blob_hashes.contains(image_blob_hash) {
-            return;
-        }
-        if self.resolved_region_hash.as_deref() == Some(image_blob_hash.as_str())
-            && self.inflight_blob_count == 0
-        {
-            return;
-        }
-        if self
-            .pending_region_textures
-            .iter()
-            .any(|item| item.blob_hash == *image_blob_hash)
-            && self.inflight_blob_count == 0
-        {
-            return;
-        }
-        if self.last_queued_region_hash.as_deref() == Some(image_blob_hash.as_str())
-            && self.inflight_blob_count > 0
-        {
-            return;
-        }
-
-        self.last_queued_region_hash = Some(image_blob_hash.clone());
-        self.inflight_blob_count += 1;
-        self.blob_loader.request(image_blob_hash.clone());
+        self.request_all_card_region_previews();
     }
 
     /// Flushes all pending SQLite storage transactions synchronously.
@@ -1296,6 +1402,7 @@ impl AppController {
         &'a self,
         page_tex: Option<PageTextureView>,
         region_tex: Option<RegionPreview<'a>>,
+        card_region_textures: &'a HashMap<CardId, CardRegionTexture>,
     ) -> UiViewModel<'a> {
         let active_page_size_pt = self.active_doc_id.and_then(|doc_id| {
             self.doc_page_metrics
@@ -1315,6 +1422,8 @@ impl AppController {
             zoom: self.zoom,
             active_page_texture: page_tex,
             region_preview: region_tex,
+            card_region_textures,
+            doc_path_exists: &self.doc_path_exists,
             focused_anchor_id: self.focused_anchor_id,
             selected_card_id: self.selected_card_id,
             selected_node_id: self.selected_node_id,
@@ -1694,16 +1803,17 @@ trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n109\n%%EOF\n";
         let pdf_path = dir.join("letter.pdf");
         std::fs::write(&pdf_path, create_minimal_test_pdf(&["HiDPI Letter Page"])).unwrap();
 
+        let empty_region_tex = HashMap::new();
         let mut ctrl = AppController::open_with_debounce(&data_dir, 20).unwrap();
         assert!(ctrl.fit_to_width);
-        assert!(ctrl.view_model(None, None).fit_to_width);
+        assert!(ctrl.view_model(None, None, &empty_region_tex).fit_to_width);
 
         ctrl.open_pdf_path(&pdf_path);
         wait_for(&mut ctrl, "initial letter.pdf open and 1x render", |c| {
             c.state.snapshot().documents.len() == 1 && c.pending_page_texture.is_some()
         });
 
-        let vm = ctrl.view_model(None, None);
+        let vm = ctrl.view_model(None, None, &empty_region_tex);
         assert!(vm.fit_to_width);
         assert_eq!(vm.active_page_size_pt, Some([612.0, 792.0]));
 
@@ -1734,9 +1844,9 @@ trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n109\n%%EOF\n";
         );
 
         ctrl.handle_intent(UiIntent::SetFitToWidth(false));
-        assert!(!ctrl.view_model(None, None).fit_to_width);
+        assert!(!ctrl.view_model(None, None, &empty_region_tex).fit_to_width);
         ctrl.handle_intent(UiIntent::SetFitToWidth(true));
-        assert!(ctrl.view_model(None, None).fit_to_width);
+        assert!(ctrl.view_model(None, None, &empty_region_tex).fit_to_width);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

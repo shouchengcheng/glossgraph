@@ -1,14 +1,15 @@
 //! `eframe` + `wgpu` desktop application shell wrapping [`AppController`] and `gloss-ui`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
-use gloss_core::DocumentId;
+use gloss_core::{AnchorPayload, CardId, DocumentId};
 use gloss_ui::{
-    apply_theme, install_cjk_fallback_fonts, render_workspace_ui, PageTextureView, RegionPreview,
-    TextShaper, UiIntent, UiLocalState,
+    apply_theme, install_cjk_fallback_fonts, render_workspace_ui, CardRegionTexture,
+    PageTextureView, RegionPreview, TextShaper, UiIntent, UiLocalState,
 };
 
 use crate::controller::{AppController, AppError};
@@ -25,7 +26,8 @@ pub struct GlossDesktopApp {
     local: UiLocalState,
     shaper: TextShaper,
     active_page_tex: Option<(DocumentId, u32, u32, egui::TextureHandle)>,
-    cached_region_tex: Option<(String, egui::TextureHandle)>,
+    blob_tex_cache: HashMap<String, egui::TextureHandle>,
+    card_region_tex_cache: HashMap<CardId, (String, egui::TextureHandle)>,
     dialog_tx: Sender<DialogOutcome>,
     dialog_rx: Receiver<DialogOutcome>,
     dialog_in_flight: bool,
@@ -49,7 +51,8 @@ impl GlossDesktopApp {
             local: UiLocalState::new(),
             shaper,
             active_page_tex: None,
-            cached_region_tex: None,
+            blob_tex_cache: HashMap::new(),
+            card_region_tex_cache: HashMap::new(),
             dialog_tx,
             dialog_rx,
             dialog_in_flight: false,
@@ -177,13 +180,49 @@ impl GlossDesktopApp {
         }
 
         for pending in self.controller.pending_region_textures.drain(..) {
-            let image = egui::ColorImage::from_rgba_unmultiplied(
-                [pending.width as usize, pending.height as usize],
-                &pending.rgba,
-            );
             let tex_name = format!("gloss_region_{}", pending.blob_hash);
-            let handle = ctx.load_texture(tex_name, image, egui::TextureOptions::LINEAR);
-            self.cached_region_tex = Some((pending.blob_hash, handle));
+            self.blob_tex_cache
+                .entry(pending.blob_hash)
+                .or_insert_with(|| {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [pending.width as usize, pending.height as usize],
+                        &pending.rgba,
+                    );
+                    ctx.load_texture(tex_name, image, egui::TextureOptions::LINEAR)
+                });
+        }
+
+        let snapshot = self.controller.state.snapshot();
+        self.card_region_tex_cache
+            .retain(|card_id, _| snapshot.cards.contains_key(card_id));
+        for (&card_id, card) in &snapshot.cards {
+            let region_hash = card.all_anchor_ids().into_iter().find_map(|aid| {
+                snapshot.anchors.get(&aid).and_then(|a| match &a.payload {
+                    AnchorPayload::Region {
+                        image_blob_hash, ..
+                    } if !image_blob_hash.is_empty() => Some(image_blob_hash.as_str()),
+                    _ => None,
+                })
+            });
+            match region_hash {
+                Some(hash) => {
+                    let already_matches = self
+                        .card_region_tex_cache
+                        .get(&card_id)
+                        .is_some_and(|(cached_hash, _)| cached_hash == hash);
+                    if !already_matches {
+                        if let Some(handle) = self.blob_tex_cache.get(hash) {
+                            self.card_region_tex_cache
+                                .insert(card_id, (hash.to_owned(), handle.clone()));
+                        } else {
+                            self.card_region_tex_cache.remove(&card_id);
+                        }
+                    }
+                }
+                None => {
+                    self.card_region_tex_cache.remove(&card_id);
+                }
+            }
         }
     }
 }
@@ -194,7 +233,7 @@ impl eframe::App for GlossDesktopApp {
 
         self.poll_dialog_results();
         let _bg_changed = self.controller.poll_background_events();
-        self.controller.request_region_preview_if_needed();
+        self.controller.request_all_card_region_previews();
         self.upload_pending_textures(&ctx);
 
         let page_tex_view =
@@ -214,17 +253,38 @@ impl eframe::App for GlossDesktopApp {
                     }
                 });
 
-        let region_tex_view = self.cached_region_tex.as_ref().map(|(hash, handle)| {
-            let size = handle.resolution();
-            RegionPreview {
-                blob_hash: hash.as_str(),
-                texture_id: handle.id(),
-                size_px: [size[0] as u32, size[1] as u32],
-            }
-        });
+        let card_region_textures: HashMap<CardId, CardRegionTexture> = self
+            .card_region_tex_cache
+            .iter()
+            .map(|(&card_id, (_, handle))| {
+                let size = handle.resolution();
+                (
+                    card_id,
+                    CardRegionTexture {
+                        texture_id: handle.id(),
+                        size_px: [size[0] as u32, size[1] as u32],
+                    },
+                )
+            })
+            .collect();
+
+        let region_tex_view = self
+            .controller
+            .selected_card_id
+            .and_then(|card_id| self.card_region_tex_cache.get(&card_id))
+            .map(|(hash, handle)| {
+                let size = handle.resolution();
+                RegionPreview {
+                    blob_hash: hash.as_str(),
+                    texture_id: handle.id(),
+                    size_px: [size[0] as u32, size[1] as u32],
+                }
+            });
 
         let intents = {
-            let vm = self.controller.view_model(page_tex_view, region_tex_view);
+            let vm =
+                self.controller
+                    .view_model(page_tex_view, region_tex_view, &card_region_textures);
             render_workspace_ui(ui, &vm, &mut self.local, &mut self.shaper)
         };
         self.controller.focus_mindmap_node_request = None;

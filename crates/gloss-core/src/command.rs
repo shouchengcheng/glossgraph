@@ -32,6 +32,9 @@ pub enum Command {
         doc_id: DocumentId,
         new_path: String,
     },
+    RemoveDocument {
+        doc_id: DocumentId,
+    },
     CreateTextExcerpt {
         doc_id: DocumentId,
         page_idx: u32,
@@ -80,6 +83,15 @@ pub enum Command {
         card_ids: Vec<CardId>,
         color: AnnotationColor,
         now_ms: i64,
+    },
+    UpdateRegionAnchorRect {
+        anchor_id: AnchorId,
+        norm_rect: NormRect,
+        image_blob_hash: String,
+        now_ms: i64,
+    },
+    DeleteCardPermanently {
+        card_id: CardId,
     },
     AddCardToMindMap {
         card_id: CardId,
@@ -165,6 +177,7 @@ pub enum DomainEvent {
         doc_id: DocumentId,
         new_path: String,
     },
+    DocumentRemoved(DocumentId),
     AnchorCreated(Anchor),
     AnchorUpdated(Anchor),
     AnchorRemoved(AnchorId),
@@ -208,6 +221,9 @@ pub enum CoreError {
 
     #[error("anchor not found: {0}")]
     AnchorNotFound(AnchorId),
+
+    #[error("anchor is not a region excerpt: {0}")]
+    AnchorIsNotRegion(AnchorId),
 
     #[error("card not found: {0}")]
     CardNotFound(CardId),

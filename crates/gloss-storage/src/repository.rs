@@ -401,6 +401,10 @@ fn apply_single_event(tx: &Transaction<'_>, event: &DomainEvent) -> Result<(), S
                 tx.prepare_cached("UPDATE documents SET file_path = ?1 WHERE id = ?2")?;
             stmt.execute(params![new_path, doc_id.to_string()])?;
         }
+        DomainEvent::DocumentRemoved(doc_id) => {
+            let mut stmt = tx.prepare_cached("DELETE FROM documents WHERE id = ?1")?;
+            stmt.execute(params![doc_id.to_string()])?;
+        }
         DomainEvent::AnchorCreated(anchor) => {
             let kind = match &anchor.payload {
                 AnchorPayload::Text { .. } => "text",

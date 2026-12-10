@@ -1287,3 +1287,364 @@ fn round_trip_v2_mindmap_interactions_and_atomic_undo_matches_snapshot() {
         other => panic!("expected text anchor, got {other:?}"),
     }
 }
+
+#[test]
+fn round_trip_delete_card_permanently_update_region_and_remove_document() {
+    let dir = TempDbDir::new("delete_region_remove_doc");
+    let db_path = dir.path("workspace.db");
+
+    let engine = StorageEngine::open(&db_path).unwrap();
+    let writer = StorageWriterHandle::spawn(engine, DEFAULT_DEBOUNCE_MS);
+    let mut state = WorkspaceState::new();
+
+    // Register two documents.
+    let ev = state
+        .apply(Command::RegisterDocument {
+            doc_id: None,
+            title: "Doc One".to_string(),
+            file_path: "/docs/doc1.pdf".to_string(),
+            page_count: 20,
+            fingerprint: sample_fingerprint("doc1"),
+            now_ms: 1_000,
+        })
+        .unwrap();
+    let doc1 = match &ev[0] {
+        DomainEvent::DocumentRegistered(d) => d.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    writer.enqueue_events(ev).unwrap();
+
+    let ev = state
+        .apply(Command::RegisterDocument {
+            doc_id: None,
+            title: "Doc Two".to_string(),
+            file_path: "/docs/doc2.pdf".to_string(),
+            page_count: 15,
+            fingerprint: sample_fingerprint("doc2"),
+            now_ms: 1_100,
+        })
+        .unwrap();
+    let doc2 = match &ev[0] {
+        DomainEvent::DocumentRegistered(d) => d.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    writer.enqueue_events(ev).unwrap();
+
+    // 1. Region excerpt + SetCardsColor + UpdateRegionAnchorRect.
+    let ev = state
+        .apply(Command::CreateRegionExcerpt {
+            doc_id: doc1,
+            page_idx: 2,
+            norm_rect: NormRect::new(0.1, 0.15, 0.3, 0.2).unwrap(),
+            image_blob_hash: "initial_region_hash".to_string(),
+            caption: "Figure 1".to_string(),
+            note_markdown: "Initial region note".to_string(),
+            mindmap: Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 0.0,
+                y: 0.0,
+            }),
+            now_ms: 2_000,
+        })
+        .unwrap();
+    let region_anchor = match &ev[0] {
+        DomainEvent::AnchorCreated(a) => a.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    let region_card = match &ev[1] {
+        DomainEvent::CardCreated(c) => c.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    let region_node = match &ev[2] {
+        DomainEvent::MindMapNodeCreated(n) => n.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    writer.enqueue_events(ev).unwrap();
+
+    let ev = state
+        .apply(Command::SetCardsColor {
+            card_ids: vec![region_card],
+            color: AnnotationColor::Pink,
+            now_ms: 2_100,
+        })
+        .unwrap();
+    writer.enqueue_events(ev).unwrap();
+
+    let updated_rect = NormRect::new(0.2, 0.25, 0.45, 0.35).unwrap();
+    let ev = state
+        .apply(Command::UpdateRegionAnchorRect {
+            anchor_id: region_anchor,
+            norm_rect: updated_rect,
+            image_blob_hash: "recropped_region_hash".to_string(),
+            now_ms: 2_200,
+        })
+        .unwrap();
+    writer.enqueue_events(ev).unwrap();
+    writer.flush().unwrap();
+
+    {
+        let reader = StorageEngine::open(&db_path).unwrap();
+        let snap = reader.load_snapshot().unwrap();
+        assert_eq!(&snap, state.snapshot());
+        assert_eq!(snap.cards[&region_card].color, Some(AnnotationColor::Pink));
+        match &snap.anchors[&region_anchor].payload {
+            AnchorPayload::Region {
+                norm_rect,
+                image_blob_hash,
+                color,
+            } => {
+                assert_eq!(*norm_rect, updated_rect);
+                assert_eq!(image_blob_hash, "recropped_region_hash");
+                assert_eq!(*color, Some(AnnotationColor::Pink));
+            }
+            other => panic!("expected region anchor, got {other:?}"),
+        }
+    }
+
+    // 2. DeleteCardPermanently + Undo + Redo (with child node reparenting and card link).
+    let ev = state
+        .apply(Command::CreateTextExcerpt {
+            doc_id: doc1,
+            page_idx: 3,
+            char_start: 10,
+            char_end: 40,
+            quad_points: vec![quad_from_rect(0.1, 0.4, 0.5, 0.04)],
+            style: AnnotationStyle::Highlight {
+                color: AnnotationColor::Green,
+            },
+            excerpt_text: "Pure doc1 excerpt".to_string(),
+            note_markdown: "Will be deleted permanently".to_string(),
+            mindmap: Some(MindMapInsertSpec {
+                parent_id: Some(region_node),
+                x: 200.0,
+                y: 0.0,
+            }),
+            now_ms: 2_300,
+        })
+        .unwrap();
+    let doc1_text_anchor = match &ev[0] {
+        DomainEvent::AnchorCreated(a) => a.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    let doc1_text_card = match &ev[1] {
+        DomainEvent::CardCreated(c) => c.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    let doc1_text_node = match &ev[2] {
+        DomainEvent::MindMapNodeCreated(n) => n.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    writer.enqueue_events(ev).unwrap();
+
+    let ev = state
+        .apply(Command::CreateStandaloneCard {
+            title_or_excerpt: "Surviving child".to_string(),
+            note_markdown: "Should survive reparenting".to_string(),
+            tags: vec!["keep".to_string()],
+            mindmap: Some(MindMapInsertSpec {
+                parent_id: Some(doc1_text_node),
+                x: 400.0,
+                y: 0.0,
+            }),
+            now_ms: 2_400,
+        })
+        .unwrap();
+    let standalone_card = match &ev[0] {
+        DomainEvent::CardCreated(c) => c.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    let standalone_node = match &ev[1] {
+        DomainEvent::MindMapNodeCreated(n) => n.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    writer.enqueue_events(ev).unwrap();
+
+    let ev = state
+        .apply(Command::CreateCardLink {
+            source_id: doc1_text_card,
+            target_id: standalone_card,
+            label: Some("explains".to_string()),
+            now_ms: 2_500,
+        })
+        .unwrap();
+    let link_id = match &ev[0] {
+        DomainEvent::CardLinkCreated(l) => l.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    writer.enqueue_events(ev).unwrap();
+
+    // Permanently delete doc1_text_card.
+    let ev = state
+        .apply(Command::DeleteCardPermanently {
+            card_id: doc1_text_card,
+        })
+        .unwrap();
+    writer.enqueue_events(ev).unwrap();
+    writer.flush().unwrap();
+
+    {
+        let reader = StorageEngine::open(&db_path).unwrap();
+        let snap = reader.load_snapshot().unwrap();
+        assert_eq!(&snap, state.snapshot());
+        assert!(!snap.cards.contains_key(&doc1_text_card));
+        assert!(!snap.anchors.contains_key(&doc1_text_anchor));
+        assert!(!snap.mindmap_nodes.contains_key(&doc1_text_node));
+        assert!(!snap.card_links.contains_key(&link_id));
+        assert_eq!(
+            snap.mindmap_nodes[&standalone_node].parent_id,
+            Some(region_node)
+        );
+    }
+
+    // Undo DeleteCardPermanently -> restores anchor, card, node, child parent, and link.
+    let ev = state.apply(Command::Undo).unwrap();
+    writer.enqueue_events(ev).unwrap();
+    writer.flush().unwrap();
+
+    {
+        let reader = StorageEngine::open(&db_path).unwrap();
+        let snap = reader.load_snapshot().unwrap();
+        assert_eq!(&snap, state.snapshot());
+        assert!(snap.cards.contains_key(&doc1_text_card));
+        assert!(snap.anchors.contains_key(&doc1_text_anchor));
+        assert!(snap.mindmap_nodes.contains_key(&doc1_text_node));
+        assert!(snap.card_links.contains_key(&link_id));
+        assert_eq!(
+            snap.mindmap_nodes[&standalone_node].parent_id,
+            Some(doc1_text_node)
+        );
+    }
+
+    // Redo DeleteCardPermanently -> removes them again.
+    let ev = state.apply(Command::Redo).unwrap();
+    writer.enqueue_events(ev).unwrap();
+    writer.flush().unwrap();
+
+    {
+        let reader = StorageEngine::open(&db_path).unwrap();
+        let snap = reader.load_snapshot().unwrap();
+        assert_eq!(&snap, state.snapshot());
+        assert!(!snap.cards.contains_key(&doc1_text_card));
+        assert!(!snap.anchors.contains_key(&doc1_text_anchor));
+        assert!(!snap.mindmap_nodes.contains_key(&doc1_text_node));
+        assert!(!snap.card_links.contains_key(&link_id));
+    }
+
+    // Undo once more so doc1_text_card and its link are present when testing RemoveDocument.
+    let ev = state.apply(Command::Undo).unwrap();
+    writer.enqueue_events(ev).unwrap();
+
+    // 3. RemoveDocument with a cross-document merged card (primary anchor in doc1, extra in doc2).
+    let ev = state
+        .apply(Command::CreateTextExcerpt {
+            doc_id: doc1,
+            page_idx: 5,
+            char_start: 0,
+            char_end: 15,
+            quad_points: vec![quad_from_rect(0.1, 0.5, 0.3, 0.04)],
+            style: AnnotationStyle::Highlight {
+                color: AnnotationColor::Yellow,
+            },
+            excerpt_text: "Cross-doc part 1".to_string(),
+            note_markdown: "From doc1".to_string(),
+            mindmap: Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 0.0,
+                y: 300.0,
+            }),
+            now_ms: 3_000,
+        })
+        .unwrap();
+    let merge_anchor_doc1 = match &ev[0] {
+        DomainEvent::AnchorCreated(a) => a.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    let merged_card = match &ev[1] {
+        DomainEvent::CardCreated(c) => c.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    let merged_node = match &ev[2] {
+        DomainEvent::MindMapNodeCreated(n) => n.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    writer.enqueue_events(ev).unwrap();
+
+    let ev = state
+        .apply(Command::CreateTextExcerpt {
+            doc_id: doc2,
+            page_idx: 1,
+            char_start: 5,
+            char_end: 25,
+            quad_points: vec![quad_from_rect(0.2, 0.6, 0.35, 0.04)],
+            style: AnnotationStyle::Underline {
+                color: AnnotationColor::Blue,
+            },
+            excerpt_text: "Cross-doc part 2".to_string(),
+            note_markdown: "From doc2".to_string(),
+            mindmap: Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 200.0,
+                y: 300.0,
+            }),
+            now_ms: 3_100,
+        })
+        .unwrap();
+    let merge_anchor_doc2 = match &ev[0] {
+        DomainEvent::AnchorCreated(a) => a.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    let doc2_source_node = match &ev[2] {
+        DomainEvent::MindMapNodeCreated(n) => n.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    writer.enqueue_events(ev).unwrap();
+
+    let ev = state
+        .apply(Command::MergeCards {
+            source_node_id: doc2_source_node,
+            target_node_id: merged_node,
+            now_ms: 3_200,
+        })
+        .unwrap();
+    writer.enqueue_events(ev).unwrap();
+    writer.flush().unwrap();
+
+    let tx_before_remove = writer.committed_tx_count();
+    let ev = state
+        .apply(Command::RemoveDocument { doc_id: doc1 })
+        .unwrap();
+    writer.enqueue_events(ev).unwrap();
+    writer.flush().unwrap();
+
+    // RemoveDocument must commit all cascading deletions and updates in a single SQLite transaction.
+    assert_eq!(writer.committed_tx_count(), tx_before_remove + 1);
+
+    writer.shutdown().unwrap();
+
+    let reopened = StorageEngine::open(&db_path).unwrap();
+    let loaded = reopened.load_snapshot().unwrap();
+    assert_eq!(&loaded, state.snapshot());
+
+    // doc1, pure-doc1 cards, all doc1 anchors, their mindmap nodes, and touching links are gone.
+    assert!(!loaded.documents.contains_key(&doc1));
+    assert!(loaded.documents.contains_key(&doc2));
+    assert!(!loaded.cards.contains_key(&region_card));
+    assert!(!loaded.cards.contains_key(&doc1_text_card));
+    assert!(!loaded.anchors.contains_key(&region_anchor));
+    assert!(!loaded.anchors.contains_key(&doc1_text_anchor));
+    assert!(!loaded.anchors.contains_key(&merge_anchor_doc1));
+    assert!(!loaded.mindmap_nodes.contains_key(&region_node));
+    assert!(!loaded.mindmap_nodes.contains_key(&doc1_text_node));
+    assert!(!loaded.card_links.contains_key(&link_id));
+
+    // Standalone card survives and its node is reparented to root.
+    assert!(loaded.cards.contains_key(&standalone_card));
+    assert_eq!(loaded.mindmap_nodes[&standalone_node].parent_id, None);
+
+    // Cross-document merged card survives with only doc2's anchor promoted to primary anchor_id.
+    let surviving_merged = &loaded.cards[&merged_card];
+    assert_eq!(surviving_merged.anchor_id, Some(merge_anchor_doc2));
+    assert!(surviving_merged.extra_anchor_ids.is_empty());
+    assert!(loaded.anchors.contains_key(&merge_anchor_doc2));
+    assert!(loaded.mindmap_nodes.contains_key(&merged_node));
+}

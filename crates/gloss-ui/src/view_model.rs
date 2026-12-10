@@ -1,6 +1,6 @@
 //! Pure view-model projection, intent capture types, local transient UI state, and coordinate math.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use gloss_core::{
     AnchorId, AnnotationColor, AnnotationStyle, CardId, DocumentId, LinkId, MindMapNodeId,
@@ -8,7 +8,69 @@ use gloss_core::{
 };
 use gloss_graph::{ForestIndex, LinkIndex};
 
+use crate::theme;
 use crate::toast::{ToastKind, ToastState};
+
+/// Unified safe margin (in logical points) kept around all floating overlays.
+pub const VIEWPORT_CLAMP_MARGIN: f32 = 12.0;
+
+/// Maximum logical width of an embedded region screenshot preview inside a mind map node.
+pub const MINDMAP_REGION_MAX_WIDTH: f32 = 240.0;
+
+/// Maximum logical height of an embedded region screenshot preview inside a mind map node.
+pub const MINDMAP_REGION_MAX_HEIGHT: f32 = 150.0;
+
+/// Minimum normalized width/height when resizing a PDF region anchor.
+pub const MIN_REGION_NORM_SIZE: f32 = 0.02;
+
+/// Clamps `rect` so that it stays strictly inside `viewport.shrink(margin)`.
+///
+/// If `viewport.shrink(margin)` collapses to non-positive width or height, falls back to `viewport`.
+#[must_use]
+pub fn clamp_to_viewport(rect: egui::Rect, viewport: egui::Rect, margin: f32) -> egui::Rect {
+    if !viewport.is_finite() {
+        return rect;
+    }
+    let m = if margin.is_finite() && margin >= 0.0 {
+        margin
+    } else {
+        0.0
+    };
+    let shrunk = viewport.shrink(m);
+    let safe = if shrunk.width() <= 0.0 || shrunk.height() <= 0.0 {
+        viewport
+    } else {
+        shrunk
+    };
+
+    let raw_w = if rect.width().is_finite() {
+        rect.width()
+    } else {
+        0.0
+    };
+    let raw_h = if rect.height().is_finite() {
+        rect.height()
+    } else {
+        0.0
+    };
+    let w = raw_w.min(safe.width()).max(0.0);
+    let h = raw_h.min(safe.height()).max(0.0);
+
+    let raw_x = if rect.min.x.is_finite() {
+        rect.min.x
+    } else {
+        safe.min.x
+    };
+    let raw_y = if rect.min.y.is_finite() {
+        rect.min.y
+    } else {
+        safe.min.y
+    };
+    let x = raw_x.clamp(safe.min.x, (safe.max.x - w).max(safe.min.x));
+    let y = raw_y.clamp(safe.min.y, (safe.max.y - h).max(safe.min.y));
+
+    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+}
 
 /// Default canvas pan offset so roots placed at `(0, 0)` start inside the visible viewport.
 pub const DEFAULT_PAN_OFFSET: egui::Vec2 = egui::vec2(48.0, 48.0);
@@ -122,6 +184,13 @@ pub struct RegionPreview<'a> {
     pub size_px: [u32; 2],
 }
 
+/// Read-only GPU texture metadata cached per card for mind map & card pool region previews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardRegionTexture {
+    pub texture_id: egui::TextureId,
+    pub size_px: [u32; 2],
+}
+
 /// Pending PDF drag selection awaiting action in the in-place contextual popover.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PendingReaderSelection {
@@ -199,6 +268,8 @@ pub struct UiViewModel<'a> {
     pub zoom: f32,
     pub active_page_texture: Option<PageTextureView>,
     pub region_preview: Option<RegionPreview<'a>>,
+    pub card_region_textures: &'a HashMap<CardId, CardRegionTexture>,
+    pub doc_path_exists: &'a HashMap<DocumentId, bool>,
     pub focused_anchor_id: Option<AnchorId>,
     pub selected_card_id: Option<CardId>,
     pub selected_node_id: Option<MindMapNodeId>,
@@ -269,6 +340,11 @@ pub enum UiIntent {
         node_id: MindMapNodeId,
         new_parent_id: Option<MindMapNodeId>,
     },
+    ReparentMindMapNodeAtOrder {
+        node_id: MindMapNodeId,
+        new_parent_id: Option<MindMapNodeId>,
+        new_order_index: i32,
+    },
     ToggleMindMapNodeCollapse {
         node_id: MindMapNodeId,
     },
@@ -334,8 +410,66 @@ pub enum UiIntent {
     RemoveCardLink {
         link_id: LinkId,
     },
+    DeleteCardPermanently {
+        card_id: CardId,
+    },
+    RecropRegionAnchor {
+        anchor_id: AnchorId,
+        doc_id: DocumentId,
+        page_idx: u32,
+        norm_rect: NormRect,
+    },
+    RemoveDocument {
+        doc_id: DocumentId,
+    },
     Undo,
     Redo,
+}
+
+/// Active tab inside the right inspector drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InspectorTab {
+    #[default]
+    Details,
+    CardPool,
+}
+
+/// Filter pill selection inside the inspector Card Pool tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CardPoolFilter {
+    #[default]
+    All,
+    NotOnMindMap,
+}
+
+/// One of the 8 interactive resize handles on a focused PDF region anchor box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionResizeHandle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+/// Active drag state while resizing a focused PDF region anchor box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveRegionResize {
+    pub anchor_id: AnchorId,
+    pub handle: RegionResizeHandle,
+    pub preview_rect: NormRect,
+}
+
+/// Semantic drop target computed during single-node drag on the mind map canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MindMapDragDropTarget {
+    InsertBefore(MindMapNodeId),
+    InsertAfter(MindMapNodeId),
+    MountAsChild(MindMapNodeId),
+    DetachToRoot,
 }
 
 /// Active drag state for a mind map node being repositioned on the canvas.
@@ -390,9 +524,16 @@ pub struct UiLocalState {
     pub hovered_mindmap_node_id: Option<MindMapNodeId>,
     pub reparent_source_node_id: Option<MindMapNodeId>,
     pub inspector_open: bool,
+    pub inspector_tab: InspectorTab,
+    pub card_pool_filter: CardPoolFilter,
     pub command_palette_open: bool,
     pub command_palette_query: String,
     pub command_palette_selected_idx: usize,
+    pub help_overlay_open: bool,
+    pub doc_library_open: bool,
+    pub pending_delete_doc_id: Option<DocumentId>,
+    pub active_region_resize: Option<ActiveRegionResize>,
+    pub mindmap_drop_target: Option<MindMapDragDropTarget>,
     pub focus_pulse: Option<AnchorPulse>,
     pub last_seen_focused_anchor: Option<AnchorId>,
     pub toast: ToastState,
@@ -442,9 +583,16 @@ impl Default for UiLocalState {
             hovered_mindmap_node_id: None,
             reparent_source_node_id: None,
             inspector_open: false,
+            inspector_tab: InspectorTab::Details,
+            card_pool_filter: CardPoolFilter::All,
             command_palette_open: false,
             command_palette_query: String::new(),
             command_palette_selected_idx: 0,
+            help_overlay_open: false,
+            doc_library_open: false,
+            pending_delete_doc_id: None,
+            active_region_resize: None,
+            mindmap_drop_target: None,
             focus_pulse: None,
             last_seen_focused_anchor: None,
             toast: ToastState::new(),
@@ -839,6 +987,114 @@ pub fn truncate_preview(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Applies an interactive resize handle drag at normalized page position `norm_pos` to `rect`,
+/// clamping coordinates within `[0.0, 1.0]` and enforcing a minimum size of `0.02`.
+#[must_use]
+pub fn apply_region_resize_handle(
+    rect: NormRect,
+    handle: RegionResizeHandle,
+    norm_pos: egui::Pos2,
+) -> Option<NormRect> {
+    if !norm_pos.x.is_finite() || !norm_pos.y.is_finite() {
+        return None;
+    }
+
+    let px = norm_pos.x.clamp(0.0, 1.0);
+    let py = norm_pos.y.clamp(0.0, 1.0);
+    let mut left = rect.x.clamp(0.0, 1.0);
+    let mut top = rect.y.clamp(0.0, 1.0);
+    let mut right = (rect.x + rect.width).clamp(0.0, 1.0);
+    let mut bottom = (rect.y + rect.height).clamp(0.0, 1.0);
+
+    match handle {
+        RegionResizeHandle::TopLeft => {
+            left = px.min(right - MIN_REGION_NORM_SIZE).max(0.0);
+            top = py.min(bottom - MIN_REGION_NORM_SIZE).max(0.0);
+        }
+        RegionResizeHandle::Top => {
+            top = py.min(bottom - MIN_REGION_NORM_SIZE).max(0.0);
+        }
+        RegionResizeHandle::TopRight => {
+            right = px.max(left + MIN_REGION_NORM_SIZE).min(1.0);
+            top = py.min(bottom - MIN_REGION_NORM_SIZE).max(0.0);
+        }
+        RegionResizeHandle::Right => {
+            right = px.max(left + MIN_REGION_NORM_SIZE).min(1.0);
+        }
+        RegionResizeHandle::BottomRight => {
+            right = px.max(left + MIN_REGION_NORM_SIZE).min(1.0);
+            bottom = py.max(top + MIN_REGION_NORM_SIZE).min(1.0);
+        }
+        RegionResizeHandle::Bottom => {
+            bottom = py.max(top + MIN_REGION_NORM_SIZE).min(1.0);
+        }
+        RegionResizeHandle::BottomLeft => {
+            left = px.min(right - MIN_REGION_NORM_SIZE).max(0.0);
+            bottom = py.max(top + MIN_REGION_NORM_SIZE).min(1.0);
+        }
+        RegionResizeHandle::Left => {
+            left = px.min(right - MIN_REGION_NORM_SIZE).max(0.0);
+        }
+    }
+
+    NormRect::new(left, top, right - left, bottom - top).ok()
+}
+
+/// Classifies where `pointer_pos` falls vertically inside `node_rect` during mind map drag-and-drop:
+/// top 25% -> `InsertBefore`, bottom 25% -> `InsertAfter`, middle 50% -> `MountAsChild`.
+#[must_use]
+pub fn classify_node_drop_zone(
+    target_node_id: MindMapNodeId,
+    node_rect: egui::Rect,
+    pointer_pos: egui::Pos2,
+) -> Option<MindMapDragDropTarget> {
+    if !node_rect.is_finite()
+        || !pointer_pos.x.is_finite()
+        || !pointer_pos.y.is_finite()
+        || node_rect.height() <= 0.0
+        || !node_rect.contains(pointer_pos)
+    {
+        return None;
+    }
+
+    let rel_y = (pointer_pos.y - node_rect.min.y) / node_rect.height();
+    if rel_y < 0.25 {
+        Some(MindMapDragDropTarget::InsertBefore(target_node_id))
+    } else if rel_y > 0.75 {
+        Some(MindMapDragDropTarget::InsertAfter(target_node_id))
+    } else {
+        Some(MindMapDragDropTarget::MountAsChild(target_node_id))
+    }
+}
+
+/// Computes the proportionally scaled display size (in logical points) for a region screenshot
+/// inside a mind map node, capped at `240.0 x 150.0` pt without upscaling beyond native pixels.
+#[must_use]
+pub fn compute_mindmap_image_size(size_px: [u32; 2]) -> egui::Vec2 {
+    let pw = size_px[0].max(1) as f32;
+    let ph = size_px[1].max(1) as f32;
+    let scale = (MINDMAP_REGION_MAX_WIDTH / pw)
+        .min(MINDMAP_REGION_MAX_HEIGHT / ph)
+        .min(1.0);
+    egui::vec2((pw * scale).max(1.0), (ph * scale).max(1.0))
+}
+
+/// Computes the world-space `(width, height)` of a mind map node card, expanding proportionally
+/// when a cached region screenshot preview is present while keeping text-only nodes standard.
+#[must_use]
+pub fn compute_mindmap_node_size(has_region_img: Option<[u32; 2]>) -> (f32, f32) {
+    use crate::mindmap_pane::{NODE_HEIGHT, NODE_WIDTH};
+
+    let Some(size_px) = has_region_img else {
+        return (NODE_WIDTH, NODE_HEIGHT);
+    };
+    let img = compute_mindmap_image_size(size_px);
+    let header_and_padding = 48.0 + theme::SPACE_SM;
+    let width = (img.x + 2.0 * theme::SPACE_SM).max(NODE_WIDTH);
+    let height = (img.y + header_and_padding).max(NODE_HEIGHT);
+    (width, height)
+}
+
 #[cfg(test)]
 mod tests {
     use gloss_core::{Command, MindMapInsertSpec, WorkspaceState};
@@ -1066,6 +1322,8 @@ mod tests {
 
         let forest = ForestIndex::new();
         let links = LinkIndex::new();
+        let empty_region_tex = HashMap::new();
+        let empty_doc_exists = HashMap::new();
         let vm = UiViewModel {
             snapshot: state.snapshot(),
             forest: &forest,
@@ -1077,6 +1335,8 @@ mod tests {
             zoom: 1.0,
             active_page_texture: None,
             region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
             focused_anchor_id: None,
             selected_card_id: None,
             selected_node_id: None,
@@ -1222,5 +1482,128 @@ mod tests {
         assert!(point_to_cubic_bezier_dist_sq(near, pts) <= 17.0);
         let far = egui::pos2(mid.x, mid.y + 100.0);
         assert!(point_to_cubic_bezier_dist_sq(far, pts) > 9000.0);
+    }
+
+    #[test]
+    fn clamp_to_viewport_keeps_rects_inside_safe_margin_on_all_edges_and_oversized_rects() {
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let margin = VIEWPORT_CLAMP_MARGIN;
+
+        // Top-left overflow
+        let tl = clamp_to_viewport(
+            egui::Rect::from_min_size(egui::pos2(-50.0, -30.0), egui::vec2(120.0, 40.0)),
+            viewport,
+            margin,
+        );
+        assert_eq!(tl.min, egui::pos2(12.0, 12.0));
+        assert_eq!(tl.size(), egui::vec2(120.0, 40.0));
+
+        // Bottom-right overflow
+        let br = clamp_to_viewport(
+            egui::Rect::from_min_size(egui::pos2(750.0, 580.0), egui::vec2(120.0, 40.0)),
+            viewport,
+            margin,
+        );
+        assert_eq!(br.max, egui::pos2(788.0, 588.0));
+        assert_eq!(br.min, egui::pos2(668.0, 548.0));
+
+        // Oversized rect clamped to safe viewport dimensions
+        let huge = clamp_to_viewport(
+            egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(1200.0, 900.0)),
+            viewport,
+            margin,
+        );
+        assert_eq!(huge.min, egui::pos2(12.0, 12.0));
+        assert_eq!(huge.size(), egui::vec2(776.0, 576.0));
+
+        // Tiny viewport falls back to viewport when shrink collapses
+        let tiny = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(16.0, 16.0));
+        let clamped_tiny = clamp_to_viewport(
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0)),
+            tiny,
+            margin,
+        );
+        assert_eq!(clamped_tiny, tiny);
+    }
+
+    #[test]
+    fn region_resize_handles_update_norm_rect_within_bounds() {
+        let base = NormRect::new(0.2, 0.3, 0.4, 0.3).unwrap();
+
+        let tl =
+            apply_region_resize_handle(base, RegionResizeHandle::TopLeft, egui::pos2(-0.5, 0.1))
+                .unwrap();
+        assert_eq!(tl.x, 0.0);
+        assert!((tl.y - 0.1).abs() < 1e-5);
+        assert!((tl.x + tl.width - 0.6).abs() < 1e-5);
+        assert!((tl.y + tl.height - 0.6).abs() < 1e-5);
+
+        let br =
+            apply_region_resize_handle(base, RegionResizeHandle::BottomRight, egui::pos2(1.5, 1.2))
+                .unwrap();
+        assert!((br.x - 0.2).abs() < 1e-5);
+        assert!((br.y - 0.3).abs() < 1e-5);
+        assert!((br.x + br.width - 1.0).abs() < 1e-5);
+        assert!((br.y + br.height - 1.0).abs() < 1e-5);
+
+        // Pulling left past right enforces MIN_REGION_NORM_SIZE (0.02)
+        let pinched =
+            apply_region_resize_handle(base, RegionResizeHandle::Left, egui::pos2(0.9, 0.4))
+                .unwrap();
+        assert!((pinched.width - MIN_REGION_NORM_SIZE).abs() < 1e-5);
+        assert!((pinched.x + pinched.width - 0.6).abs() < 1e-5);
+
+        // Pulling bottom above top enforces MIN_REGION_NORM_SIZE
+        let pinched_v =
+            apply_region_resize_handle(base, RegionResizeHandle::Bottom, egui::pos2(0.4, 0.0))
+                .unwrap();
+        assert!((pinched_v.height - MIN_REGION_NORM_SIZE).abs() < 1e-5);
+        assert!((pinched_v.y - 0.3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn mindmap_drop_zone_classifies_top_middle_bottom_accurately() {
+        let target = MindMapNodeId::new();
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 200.0), egui::vec2(220.0, 100.0));
+
+        assert_eq!(
+            classify_node_drop_zone(target, rect, egui::pos2(150.0, 210.0)),
+            Some(MindMapDragDropTarget::InsertBefore(target))
+        );
+        assert_eq!(
+            classify_node_drop_zone(target, rect, egui::pos2(150.0, 250.0)),
+            Some(MindMapDragDropTarget::MountAsChild(target))
+        );
+        assert_eq!(
+            classify_node_drop_zone(target, rect, egui::pos2(150.0, 290.0)),
+            Some(MindMapDragDropTarget::InsertAfter(target))
+        );
+        assert_eq!(
+            classify_node_drop_zone(target, rect, egui::pos2(50.0, 250.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn compute_mindmap_node_size_respects_240pt_max_width_and_aspect_ratio() {
+        use crate::mindmap_pane::{NODE_HEIGHT, NODE_WIDTH};
+
+        assert_eq!(compute_mindmap_node_size(None), (NODE_WIDTH, NODE_HEIGHT));
+
+        // Wide 480x240 image -> scaled to 240x120
+        let img_wide = compute_mindmap_image_size([480, 240]);
+        assert!((img_wide.x - 240.0).abs() < 1e-4);
+        assert!((img_wide.y - 120.0).abs() < 1e-4);
+        let (nw, nh) = compute_mindmap_node_size(Some([480, 240]));
+        assert!((nw - (240.0 + 2.0 * theme::SPACE_SM)).abs() < 1e-4);
+        assert!(nh > 120.0);
+
+        // Tall 200x600 image -> capped at max height 150 -> 50x150
+        let img_tall = compute_mindmap_image_size([200, 600]);
+        assert!((img_tall.x - 50.0).abs() < 1e-4);
+        assert!((img_tall.y - 150.0).abs() < 1e-4);
+        let (nw_tall, nh_tall) = compute_mindmap_node_size(Some([200, 600]));
+        assert_eq!(nw_tall, NODE_WIDTH);
+        assert!(nh_tall > 150.0);
     }
 }

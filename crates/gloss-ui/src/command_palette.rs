@@ -3,7 +3,9 @@
 use gloss_core::{Card, WorkspaceSnapshot};
 
 use crate::theme;
-use crate::view_model::{truncate_preview, UiIntent, UiLocalState, UiViewModel};
+use crate::view_model::{
+    clamp_to_viewport, truncate_preview, UiIntent, UiLocalState, UiViewModel, VIEWPORT_CLAMP_MARGIN,
+};
 
 /// Maximum number of card entries displayed concurrently inside the Command Palette.
 pub const MAX_PALETTE_CARDS: usize = 12;
@@ -228,44 +230,56 @@ pub fn render_command_palette(
         }
     }
 
-    let viewport_w = ctx.content_rect().width();
-    let palette_w = (viewport_w - theme::SPACE_XL).clamp(280.0, theme::COMMAND_PALETTE_WIDTH);
+    let viewport = ctx.content_rect();
+    let palette_w = (viewport.width() - theme::SPACE_XL).clamp(280.0, theme::COMMAND_PALETTE_WIDTH);
+    let area_id = egui::Id::unique("gloss_command_palette");
+    let est_h = ctx
+        .memory(|m| m.area_rect(area_id))
+        .map_or(360.0, |r| r.height());
+    let desired = egui::Rect::from_min_size(
+        egui::pos2(
+            viewport.center().x - palette_w * 0.5,
+            viewport.min.y + theme::COMMAND_PALETTE_TOP_OFFSET,
+        ),
+        egui::vec2(palette_w, est_h),
+    );
+    let clamped = clamp_to_viewport(desired, viewport, VIEWPORT_CLAMP_MARGIN);
+    let safe_viewport = clamp_to_viewport(viewport, viewport, VIEWPORT_CLAMP_MARGIN);
 
-    let area_resp = egui::Area::new(egui::Id::unique("gloss_command_palette"))
+    let area_resp = egui::Area::new(area_id)
         .order(egui::Order::Foreground)
-        .anchor(
-            egui::Align2::CENTER_TOP,
-            egui::vec2(0.0, theme::COMMAND_PALETTE_TOP_OFFSET),
-        )
-        .constrain(true)
+        .fixed_pos(clamped.min)
+        .constrain_to(safe_viewport)
         .show(ctx, |ui| {
-            ui.set_width(palette_w);
+            ui.set_width(clamped.width());
             theme::floating_pill_frame().show(ui, |ui| {
-                ui.set_width(palette_w - theme::SPACE_XL);
+                ui.vertical(|ui| {
+                    ui.set_width((clamped.width() - theme::SPACE_XL).max(200.0));
 
-                let input_id = egui::Id::unique("gloss_command_palette_input");
-                let search_resp = ui.add(
-                    egui::TextEdit::singleline(&mut local.command_palette_query)
-                        .id(input_id)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(
-                            "搜索卡片、快速建双链或执行命令…（Enter 跳转 / Shift+Enter 链接当前卡片）",
-                        ),
-                );
-                if !search_resp.has_focus() {
-                    search_resp.request_focus();
-                }
-                if search_resp.changed() {
-                    local.command_palette_selected_idx = 0;
-                }
+                    let input_id = egui::Id::unique("gloss_command_palette_input");
+                    let search_resp = ui.add(
+                        egui::TextEdit::singleline(&mut local.command_palette_query)
+                            .id(input_id)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(
+                                "搜索卡片、快速建双链或执行命令…（Enter 跳转 / Shift+Enter 链接当前卡片）",
+                            ),
+                    );
+                    if !search_resp.has_focus() {
+                        search_resp.request_focus();
+                    }
+                    if search_resp.changed() {
+                        local.command_palette_selected_idx = 0;
+                    }
 
-                ui.add_space(theme::SPACE_XS);
-                ui.separator();
+                    ui.add_space(theme::SPACE_XS);
+                    ui.add(egui::Separator::default().horizontal());
 
-                egui::ScrollArea::vertical()
-                    .id_salt("gloss_command_palette_scroll")
-                    .max_height(320.0)
-                    .show(ui, |ui| {
+                    let max_scroll_h = (safe_viewport.height() - 120.0).clamp(120.0, 320.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("gloss_command_palette_scroll")
+                        .max_height(max_scroll_h)
+                        .show(ui, |ui| {
                         if !commands.is_empty() {
                             ui.label(
                                 egui::RichText::new("工作区命令")
@@ -345,7 +359,8 @@ pub fn render_command_palette(
                                     .color(theme::TEXT_SECONDARY),
                             );
                         }
-                    });
+                        });
+                });
             });
         });
 
@@ -451,6 +466,8 @@ mod tests {
 
         let forest = ForestIndex::rebuild(state.snapshot());
         let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
         let vm = UiViewModel {
             snapshot: state.snapshot(),
             forest: &forest,
@@ -462,6 +479,8 @@ mod tests {
             zoom: 1.0,
             active_page_texture: None,
             region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
             focused_anchor_id: None,
             selected_card_id: Some(card_a),
             selected_node_id: None,

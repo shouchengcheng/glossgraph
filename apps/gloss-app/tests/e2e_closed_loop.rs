@@ -1,5 +1,6 @@
 //! Headless end-to-end closed-loop integration tests for `gloss-app`.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::thread;
@@ -975,8 +976,11 @@ fn e2e_marginnote_mindmap_merge_group_color_sync_hoist_detach_and_auto_expand_pe
         .contains(&node_a));
     assert_eq!(controller.selected_node_id, Some(node_a));
     assert_eq!(controller.focus_mindmap_node_request, Some(node_a));
+    let empty_region_tex = HashMap::new();
     assert_eq!(
-        controller.view_model(None, None).focus_mindmap_node_request,
+        controller
+            .view_model(None, None, &empty_region_tex)
+            .focus_mindmap_node_request,
         Some(node_a)
     );
 
@@ -1034,4 +1038,371 @@ fn e2e_marginnote_mindmap_merge_group_color_sync_hoist_detach_and_auto_expand_pe
         reopened.forest,
         ForestIndex::rebuild(reopened.state.snapshot())
     );
+}
+
+#[test]
+fn e2e_card_pool_permanent_delete_region_recrop_drag_order_and_remove_document() {
+    let temp = TempDirGuard::new("card-pool-recrop-remove");
+    let data_dir = temp.path.join("workspace_data");
+    let pdf_dir = temp.path.join("pdfs");
+    fs::create_dir_all(&pdf_dir).unwrap();
+
+    let pdf1_path = pdf_dir.join("doc1.pdf");
+    let pdf2_path = pdf_dir.join("doc2.pdf");
+    fs::write(
+        &pdf1_path,
+        create_minimal_test_pdf(&["Document One Primary Excerpt"]),
+    )
+    .unwrap();
+    fs::write(
+        &pdf2_path,
+        create_minimal_test_pdf(&["Document Two Secondary Excerpt"]),
+    )
+    .unwrap();
+
+    let mut controller = AppController::open_with_debounce(&data_dir, 25).unwrap();
+
+    // 1. Open 2 minimal PDFs on disk (`doc1`, `doc2`).
+    controller.open_pdf_path(&pdf1_path);
+    poll_until(&mut controller, Duration::from_secs(5), "open doc1", |c| {
+        c.state.snapshot().documents.len() == 1 && c.pending_page_texture.is_some()
+    });
+    let doc1 = controller.active_doc_id.unwrap();
+    controller.pending_page_texture.take();
+    assert_eq!(controller.doc_path_exists.get(&doc1), Some(&true));
+
+    controller.open_pdf_path(&pdf2_path);
+    poll_until(&mut controller, Duration::from_secs(5), "open doc2", |c| {
+        c.state.snapshot().documents.len() == 2
+            && c.active_doc_id != Some(doc1)
+            && c.pending_page_texture.is_some()
+    });
+    let doc2 = controller.active_doc_id.unwrap();
+    controller.pending_page_texture.take();
+    assert_eq!(controller.doc_path_exists.get(&doc2), Some(&true));
+
+    // Switch back to doc1 so active_doc_id == Some(doc1).
+    controller.handle_intent(UiIntent::SelectDocument(doc1));
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "switch back to doc1",
+        |c| {
+            c.pending_page_texture
+                .as_ref()
+                .is_some_and(|t| t.doc_id == doc1)
+        },
+    );
+    controller.pending_page_texture.take();
+
+    // 2. Create a region crop excerpt on doc1 -> verify initial blob_hash, then RecropRegionAnchor -> verify update & Undo.
+    let initial_rect = NormRect::new(0.05, 0.03, 0.25, 0.12).unwrap();
+    controller.handle_intent(UiIntent::CropRegionExcerpt {
+        doc_id: doc1,
+        page_idx: 0,
+        norm_rect: initial_rect,
+        caption: "初始截图".to_owned(),
+        add_to_mindmap: true,
+    });
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "initial region crop on doc1",
+        |c| c.state.snapshot().cards.len() == 1,
+    );
+
+    let region_card_id = *controller.state.snapshot().cards.keys().next().unwrap();
+    let region_anchor_id = controller.state.snapshot().cards[&region_card_id]
+        .anchor_id
+        .unwrap();
+    let region_node_id = controller.state.nodes_for_card(region_card_id)[0].id;
+    let initial_blob_hash = match &controller.state.snapshot().anchors[&region_anchor_id].payload {
+        AnchorPayload::Region {
+            norm_rect,
+            image_blob_hash,
+            ..
+        } => {
+            assert_eq!(*norm_rect, initial_rect);
+            image_blob_hash.clone()
+        }
+        other => panic!("expected Region anchor, got {other:?}"),
+    };
+
+    let adjusted_rect = NormRect::new(0.08, 0.04, 0.45, 0.22).unwrap();
+    controller.handle_intent(UiIntent::RecropRegionAnchor {
+        anchor_id: region_anchor_id,
+        doc_id: doc1,
+        page_idx: 0,
+        norm_rect: adjusted_rect,
+    });
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "recrop region anchor on doc1",
+        |c| match &c.state.snapshot().anchors[&region_anchor_id].payload {
+            AnchorPayload::Region {
+                norm_rect,
+                image_blob_hash,
+                ..
+            } => *norm_rect == adjusted_rect && *image_blob_hash != initial_blob_hash,
+            _ => false,
+        },
+    );
+    let recropped_blob_hash = match &controller.state.snapshot().anchors[&region_anchor_id].payload
+    {
+        AnchorPayload::Region {
+            norm_rect,
+            image_blob_hash,
+            ..
+        } => {
+            assert_eq!(*norm_rect, adjusted_rect);
+            assert_ne!(*image_blob_hash, initial_blob_hash);
+            image_blob_hash.clone()
+        }
+        other => panic!("expected Region anchor, got {other:?}"),
+    };
+    assert_eq!(controller.status_message.as_deref(), Some("已更新截图范围"));
+    assert!(controller.status_undoable);
+
+    // Verify background per-card region decoder fetches the newly recropped PNG once.
+    controller.request_all_card_region_previews();
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "decode recropped region PNG",
+        |c| {
+            c.pending_region_textures
+                .iter()
+                .any(|tex| tex.blob_hash == recropped_blob_hash)
+        },
+    );
+    controller.pending_region_textures.clear();
+
+    // Undo restores old norm_rect and old blob_hash atomically.
+    controller.handle_intent(UiIntent::Undo);
+    match &controller.state.snapshot().anchors[&region_anchor_id].payload {
+        AnchorPayload::Region {
+            norm_rect,
+            image_blob_hash,
+            ..
+        } => {
+            assert_eq!(*norm_rect, initial_rect);
+            assert_eq!(*image_blob_hash, initial_blob_hash);
+        }
+        other => panic!("expected Region anchor after undo, got {other:?}"),
+    }
+
+    // 3. Create a text excerpt on doc1 and a text excerpt on doc2; test DeleteCardPermanently + atomic Undo.
+    controller.selected_node_id = None;
+    controller.handle_intent(UiIntent::ExtractTextExcerpt {
+        doc_id: doc1,
+        page_idx: 0,
+        selection_rect: NormRect::new(0.05, 0.03, 0.65, 0.12).unwrap(),
+        style: AnnotationStyle::Highlight {
+            color: AnnotationColor::Yellow,
+        },
+        add_to_mindmap: true,
+    });
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "text excerpt on doc1",
+        |c| c.state.snapshot().cards.len() == 2,
+    );
+    let doc1_text_card = *controller
+        .state
+        .snapshot()
+        .cards
+        .keys()
+        .find(|&&id| id != region_card_id)
+        .unwrap();
+    let doc1_text_anchor = controller.state.snapshot().cards[&doc1_text_card]
+        .anchor_id
+        .unwrap();
+    let doc1_text_node = controller.state.nodes_for_card(doc1_text_card)[0].id;
+
+    controller.selected_node_id = None;
+    controller.handle_intent(UiIntent::ExtractTextExcerpt {
+        doc_id: doc2,
+        page_idx: 0,
+        selection_rect: NormRect::new(0.05, 0.03, 0.65, 0.12).unwrap(),
+        style: AnnotationStyle::Underline {
+            color: AnnotationColor::Blue,
+        },
+        add_to_mindmap: true,
+    });
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "text excerpt on doc2",
+        |c| c.state.snapshot().cards.len() == 3,
+    );
+    let doc2_text_card = *controller
+        .state
+        .snapshot()
+        .cards
+        .keys()
+        .find(|&&id| id != region_card_id && id != doc1_text_card)
+        .unwrap();
+    let doc2_text_anchor = controller.state.snapshot().cards[&doc2_text_card]
+        .anchor_id
+        .unwrap();
+    let doc2_text_node = controller.state.nodes_for_card(doc2_text_card)[0].id;
+
+    // DeleteCardPermanently removes Card, MindMapNode, and PDF Anchor together.
+    controller.handle_intent(UiIntent::DeleteCardPermanently {
+        card_id: doc1_text_card,
+    });
+    assert_eq!(
+        controller.status_message.as_deref(),
+        Some("已彻底删除卡片及相关锚点")
+    );
+    assert!(controller.status_undoable);
+    assert!(!controller
+        .state
+        .snapshot()
+        .cards
+        .contains_key(&doc1_text_card));
+    assert!(!controller
+        .state
+        .snapshot()
+        .mindmap_nodes
+        .contains_key(&doc1_text_node));
+    assert!(!controller
+        .state
+        .snapshot()
+        .anchors
+        .contains_key(&doc1_text_anchor));
+    assert!(!controller.forest.contains(doc1_text_node));
+
+    // Undo restores Card, MindMapNode, and PDF Anchor atomically!
+    controller.handle_intent(UiIntent::Undo);
+    assert!(controller
+        .state
+        .snapshot()
+        .cards
+        .contains_key(&doc1_text_card));
+    assert!(controller
+        .state
+        .snapshot()
+        .mindmap_nodes
+        .contains_key(&doc1_text_node));
+    assert!(controller
+        .state
+        .snapshot()
+        .anchors
+        .contains_key(&doc1_text_anchor));
+    assert!(controller.forest.contains(doc1_text_node));
+
+    // 4. Test ReparentMindMapNodeAtOrder -> verify sibling order_index updates cleanly and persists across SQLite reopen.
+    // Reorder roots so `doc2_text_node` moves to order_index 0 ahead of `region_node_id` and `doc1_text_node`.
+    controller.handle_intent(UiIntent::ReparentMindMapNodeAtOrder {
+        node_id: doc2_text_node,
+        new_parent_id: None,
+        new_order_index: 0,
+    });
+    assert_eq!(controller.status_message.as_deref(), Some("已调整节点位置"));
+    assert!(controller.status_undoable);
+    assert_eq!(controller.forest.roots()[0], doc2_text_node);
+    assert_eq!(
+        controller.state.snapshot().mindmap_nodes[&doc2_text_node].order_index,
+        0
+    );
+
+    controller.flush_storage().unwrap();
+    drop(controller);
+
+    let mut reopened = AppController::open_with_debounce(&data_dir, 25).unwrap();
+    assert_eq!(reopened.forest.roots()[0], doc2_text_node);
+    assert_eq!(
+        reopened.state.snapshot().mindmap_nodes[&doc2_text_node].order_index,
+        0
+    );
+    assert_eq!(reopened.doc_path_exists.get(&doc1), Some(&true));
+    assert_eq!(reopened.doc_path_exists.get(&doc2), Some(&true));
+
+    // Ensure doc1 is active before removing it so we test automatic fallback to doc2.
+    reopened.handle_intent(UiIntent::SelectDocument(doc1));
+    assert_eq!(reopened.active_doc_id, Some(doc1));
+
+    // 5. RemoveDocument { doc_id: doc1 } -> verify cascade removal in memory & SQLite, active_doc_id switches to doc2, and doc1.pdf untouched on disk.
+    reopened.handle_intent(UiIntent::RemoveDocument { doc_id: doc1 });
+    assert_eq!(
+        reopened.status_message.as_deref(),
+        Some("已从文档库移除文档（本地原文件未受影响）")
+    );
+    assert!(!reopened.status_undoable);
+    assert!(!reopened.state.snapshot().documents.contains_key(&doc1));
+    assert!(reopened.state.snapshot().documents.contains_key(&doc2));
+    assert!(!reopened
+        .state
+        .snapshot()
+        .anchors
+        .contains_key(&region_anchor_id));
+    assert!(!reopened
+        .state
+        .snapshot()
+        .anchors
+        .contains_key(&doc1_text_anchor));
+    assert!(!reopened
+        .state
+        .snapshot()
+        .cards
+        .contains_key(&region_card_id));
+    assert!(!reopened
+        .state
+        .snapshot()
+        .cards
+        .contains_key(&doc1_text_card));
+    assert!(!reopened
+        .state
+        .snapshot()
+        .mindmap_nodes
+        .contains_key(&region_node_id));
+    assert!(!reopened
+        .state
+        .snapshot()
+        .mindmap_nodes
+        .contains_key(&doc1_text_node));
+    // doc2 and its excerpt remain completely intact.
+    assert!(reopened
+        .state
+        .snapshot()
+        .anchors
+        .contains_key(&doc2_text_anchor));
+    assert!(reopened
+        .state
+        .snapshot()
+        .cards
+        .contains_key(&doc2_text_card));
+    assert!(reopened
+        .state
+        .snapshot()
+        .mindmap_nodes
+        .contains_key(&doc2_text_node));
+    assert_eq!(reopened.active_doc_id, Some(doc2));
+    assert!(!reopened.doc_path_exists.contains_key(&doc1));
+    assert_eq!(reopened.doc_path_exists.get(&doc2), Some(&true));
+
+    // Original doc1.pdf file STILL EXISTS untouched on disk!
+    assert!(
+        pdf1_path.exists(),
+        "RemoveDocument must never delete the user's original PDF on disk"
+    );
+
+    reopened.flush_storage().unwrap();
+    drop(reopened);
+
+    // Verify SQLite persisted the removal cleanly.
+    let db_path = data_dir.join("glossgraph.db");
+    let reader = StorageEngine::open(&db_path).unwrap();
+    let persisted = reader.load_snapshot().unwrap();
+    assert!(!persisted.documents.contains_key(&doc1));
+    assert!(persisted.documents.contains_key(&doc2));
+    assert_eq!(persisted.anchors.len(), 1);
+    assert!(persisted.anchors.contains_key(&doc2_text_anchor));
+    assert_eq!(persisted.cards.len(), 1);
+    assert!(persisted.cards.contains_key(&doc2_text_card));
+    assert_eq!(persisted.mindmap_nodes.len(), 1);
+    assert!(persisted.mindmap_nodes.contains_key(&doc2_text_node));
 }

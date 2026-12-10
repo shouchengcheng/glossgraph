@@ -1,10 +1,211 @@
 //! Right progressive-disclosure drawer: Chinese card details, excerpt snapshot, region preview, notes/tags, and bidirectional links.
 
-use gloss_core::AnchorPayload;
+use std::collections::HashSet;
+
+use gloss_core::{AnchorPayload, Card, CardId};
 
 use crate::text_shaper::TextShaper;
 use crate::theme;
-use crate::view_model::{truncate_preview, UiIntent, UiLocalState, UiViewModel};
+use crate::view_model::{
+    truncate_preview, CardPoolFilter, InspectorTab, UiIntent, UiLocalState, UiViewModel,
+};
+
+fn render_card_pool_tab(
+    ui: &mut egui::Ui,
+    vm: &UiViewModel<'_>,
+    local: &mut UiLocalState,
+    intents: &mut Vec<UiIntent>,
+) {
+    let mapped_cards: HashSet<CardId> = vm
+        .snapshot
+        .mindmap_nodes
+        .values()
+        .map(|n| n.card_id)
+        .collect();
+    let total = vm.snapshot.cards.len();
+    let unmapped = vm
+        .snapshot
+        .cards
+        .keys()
+        .filter(|id| !mapped_cards.contains(id))
+        .count();
+
+    ui.horizontal(|ui| {
+        let all_selected = local.card_pool_filter == CardPoolFilter::All;
+        if ui
+            .add(egui::Button::selectable(all_selected, format!("全部 ({total})")).small())
+            .clicked()
+        {
+            local.card_pool_filter = CardPoolFilter::All;
+        }
+        let unmapped_selected = local.card_pool_filter == CardPoolFilter::NotOnMindMap;
+        if ui
+            .add(
+                egui::Button::selectable(unmapped_selected, format!("未在脑图中 ({unmapped})"))
+                    .small(),
+            )
+            .clicked()
+        {
+            local.card_pool_filter = CardPoolFilter::NotOnMindMap;
+        }
+    });
+
+    ui.add_space(theme::SPACE_XS);
+    ui.add(egui::Separator::default().horizontal());
+    ui.add_space(theme::SPACE_XS);
+
+    let mut cards: Vec<&Card> = vm
+        .snapshot
+        .cards
+        .values()
+        .filter(|c| match local.card_pool_filter {
+            CardPoolFilter::All => true,
+            CardPoolFilter::NotOnMindMap => !mapped_cards.contains(&c.id),
+        })
+        .collect();
+    cards.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    if cards.is_empty() {
+        let empty_msg = match local.card_pool_filter {
+            CardPoolFilter::All => "工作区暂无卡片，请在左侧文档框选摘录或新建脑图节点。",
+            CardPoolFilter::NotOnMindMap => "所有卡片均已加入脑图。",
+        };
+        ui.label(
+            egui::RichText::new(empty_msg)
+                .size(theme::FONT_BODY)
+                .color(theme::TEXT_SECONDARY),
+        );
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("inspector_card_pool_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for card in cards {
+                let on_map = mapped_cards.contains(&card.id);
+                let is_selected = vm.selected_card_id == Some(card.id);
+                let dot_color = card
+                    .color
+                    .map_or(theme::BORDER_STRONG, theme::annotation_stroke_color);
+
+                let frame = if is_selected {
+                    theme::card_group_frame().stroke(egui::Stroke::new(1.5, theme::ACCENT))
+                } else {
+                    theme::card_group_frame()
+                };
+
+                frame.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (dot_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(theme::SPACE_SM, theme::SPACE_SM),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), theme::SPACE_XS, dot_color);
+
+                        let title = {
+                            let t = truncate_preview(card.display_title(), 22);
+                            if t.is_empty() {
+                                "未命名卡片".to_owned()
+                            } else {
+                                t
+                            }
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(title)
+                                        .size(theme::FONT_BODY)
+                                        .color(theme::TEXT_PRIMARY),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("查看卡片详情")
+                            .clicked()
+                        {
+                            intents.push(UiIntent::SelectCard(card.id));
+                            local.inspector_tab = InspectorTab::Details;
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if on_map {
+                                ui.label(
+                                    egui::RichText::new("已入图")
+                                        .size(theme::FONT_CAPTION)
+                                        .color(theme::STATUS_SUCCESS),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("未入图")
+                                        .size(theme::FONT_CAPTION)
+                                        .color(theme::TEXT_TERTIARY),
+                                );
+                            }
+                        });
+                    });
+
+                    if let Some(region_tex) = vm.card_region_textures.get(&card.id) {
+                        ui.add_space(theme::SPACE_XS);
+                        let tex = egui::load::SizedTexture::new(
+                            region_tex.texture_id,
+                            egui::vec2(
+                                region_tex.size_px[0].max(1) as f32,
+                                region_tex.size_px[1].max(1) as f32,
+                            ),
+                        );
+                        let max_w = ui.available_width().clamp(48.0, 120.0);
+                        ui.add(
+                            egui::Image::from_texture(tex)
+                                .max_size(egui::vec2(max_w, 56.0))
+                                .corner_radius(theme::corner_sm()),
+                        );
+                    } else if card
+                        .anchor_id
+                        .and_then(|aid| vm.snapshot.anchors.get(&aid))
+                        .is_some_and(|a| matches!(a.payload, AnchorPayload::Region { .. }))
+                    {
+                        ui.label(
+                            egui::RichText::new("区域截图卡片")
+                                .size(theme::FONT_CAPTION)
+                                .color(theme::TEXT_TERTIARY),
+                        );
+                    }
+
+                    ui.add_space(theme::SPACE_XS);
+                    ui.horizontal(|ui| {
+                        if !on_map && ui.small_button("加入脑图").clicked() {
+                            intents.push(UiIntent::AddCardToMindMap {
+                                card_id: card.id,
+                                parent_id: vm.selected_node_id,
+                            });
+                        }
+                        let del_btn = egui::Button::new(
+                            egui::RichText::new("彻底删除")
+                                .size(theme::FONT_CAPTION)
+                                .color(theme::STATUS_DANGER),
+                        )
+                        .small();
+                        if ui
+                            .add(del_btn)
+                            .on_hover_text(
+                                "彻底删除卡片、脑图节点、PDF 锚点与双链（可 Ctrl+Z 撤销）",
+                            )
+                            .clicked()
+                        {
+                            intents.push(UiIntent::DeleteCardPermanently { card_id: card.id });
+                        }
+                    });
+                });
+                ui.add_space(theme::SPACE_XS);
+            }
+        });
+}
 
 /// Renders the card inspector & bidirectional links drawer and appends user intents to `intents`.
 pub fn render_inspector_pane(
@@ -16,13 +217,26 @@ pub fn render_inspector_pane(
 ) {
     local.sync_selected_card(vm.snapshot, vm.selected_card_id);
 
+    let total_cards = vm.snapshot.cards.len();
     ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new("卡片详情")
-                .size(theme::FONT_TITLE)
-                .color(theme::TEXT_PRIMARY)
-                .strong(),
-        );
+        if ui
+            .add(egui::Button::selectable(
+                local.inspector_tab == InspectorTab::Details,
+                "卡片详情",
+            ))
+            .clicked()
+        {
+            local.inspector_tab = InspectorTab::Details;
+        }
+        if ui
+            .add(egui::Button::selectable(
+                local.inspector_tab == InspectorTab::CardPool,
+                format!("卡片列表 ({total_cards})"),
+            ))
+            .clicked()
+        {
+            local.inspector_tab = InspectorTab::CardPool;
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .small_button("×")
@@ -35,8 +249,13 @@ pub fn render_inspector_pane(
     });
 
     ui.add_space(theme::SPACE_XS);
-    ui.separator();
+    ui.add(egui::Separator::default().horizontal());
     ui.add_space(theme::SPACE_XS);
+
+    if local.inspector_tab == InspectorTab::CardPool {
+        render_card_pool_tab(ui, vm, local, intents);
+        return;
+    }
 
     let Some(card) = vm
         .selected_card_id
@@ -175,30 +394,26 @@ pub fn render_inspector_pane(
                     } = &anchor.payload
                     {
                         ui.add_space(theme::SPACE_XS);
-                        if let Some(preview) = vm.region_preview {
-                            if preview.blob_hash == image_blob_hash {
-                                let tex = egui::load::SizedTexture::new(
-                                    preview.texture_id,
-                                    egui::vec2(
-                                        preview.size_px[0].max(1) as f32,
-                                        preview.size_px[1].max(1) as f32,
-                                    ),
-                                );
-                                let max_w = ui.available_width().max(64.0);
-                                ui.add(
-                                    egui::Image::from_texture(tex)
-                                        .max_size(egui::vec2(max_w, 180.0)),
-                                );
-                            } else {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "区域截图（{}）",
-                                        truncate_preview(image_blob_hash, 16)
-                                    ))
-                                    .size(theme::FONT_CAPTION)
-                                    .color(theme::TEXT_TERTIARY),
-                                );
-                            }
+                        let matched_preview = vm
+                            .region_preview
+                            .filter(|p| p.blob_hash == image_blob_hash)
+                            .map(|p| (p.texture_id, p.size_px))
+                            .or_else(|| {
+                                vm.card_region_textures
+                                    .get(&card.id)
+                                    .map(|t| (t.texture_id, t.size_px))
+                            });
+                        if let Some((texture_id, size_px)) = matched_preview {
+                            let tex = egui::load::SizedTexture::new(
+                                texture_id,
+                                egui::vec2(size_px[0].max(1) as f32, size_px[1].max(1) as f32),
+                            );
+                            let max_w = ui.available_width().max(64.0);
+                            ui.add(
+                                egui::Image::from_texture(tex)
+                                    .max_size(egui::vec2(max_w, 180.0))
+                                    .corner_radius(theme::corner_sm()),
+                            );
                         } else {
                             ui.label(
                                 egui::RichText::new(format!(
@@ -519,5 +734,24 @@ pub fn render_inspector_pane(
                     }
                 });
             });
+
+            ui.add_space(theme::SPACE_MD);
+            ui.add(egui::Separator::default().horizontal());
+            ui.add_space(theme::SPACE_SM);
+
+            let delete_btn = egui::Button::new(
+                egui::RichText::new("彻底删除卡片")
+                    .size(theme::FONT_BODY)
+                    .color(theme::STATUS_DANGER),
+            )
+            .fill(theme::STATUS_DANGER_SOFT)
+            .stroke(egui::Stroke::new(1.0, theme::STATUS_DANGER));
+            if ui
+                .add(delete_btn)
+                .on_hover_text("彻底删除卡片、脑图节点、PDF 锚点与双链（可 Ctrl+Z 撤销）")
+                .clicked()
+            {
+                intents.push(UiIntent::DeleteCardPermanently { card_id: card.id });
+            }
         });
 }

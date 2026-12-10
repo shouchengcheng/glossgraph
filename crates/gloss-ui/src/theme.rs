@@ -86,6 +86,9 @@ pub const ACCENT_SOFT: egui::Color32 =
 
 pub const STATUS_WARNING: egui::Color32 = egui::Color32::from_rgb(217, 155, 38);
 pub const STATUS_SUCCESS: egui::Color32 = egui::Color32::from_rgb(94, 184, 122);
+pub const STATUS_DANGER: egui::Color32 = egui::Color32::from_rgb(229, 83, 83);
+pub const STATUS_DANGER_SOFT: egui::Color32 =
+    egui::Color32::from_rgba_unmultiplied_const(229, 83, 83, 36);
 pub const PAPER_BG: egui::Color32 = egui::Color32::WHITE;
 pub const PAPER_BORDER: egui::Color32 = egui::Color32::from_gray(205);
 pub const PAPER_TEXT_MUTED: egui::Color32 = egui::Color32::from_gray(115);

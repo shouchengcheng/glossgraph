@@ -45,7 +45,13 @@ pub fn process_global_shortcuts(
     });
 
     if escape {
-        if local.inline_edit_node_id.is_some() {
+        if local.help_overlay_open {
+            local.help_overlay_open = false;
+        } else if local.pending_delete_doc_id.is_some() {
+            local.pending_delete_doc_id = None;
+        } else if local.doc_library_open {
+            local.doc_library_open = false;
+        } else if local.inline_edit_node_id.is_some() {
             local.inline_edit_node_id = None;
             local.inline_edit_just_opened = false;
         } else if local.command_palette_open {
@@ -74,7 +80,36 @@ pub fn process_global_shortcuts(
         return;
     }
 
-    if wants_text_input || local.command_palette_open {
+    if !wants_text_input && !local.command_palette_open && !local.doc_library_open {
+        let toggle_help = ctx.input(|i| {
+            i.events.iter().any(|ev| match ev {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    let m = *modifiers | i.modifiers;
+                    let no_mods = !m.command && !m.alt && !m.ctrl && !m.shift;
+                    let shift_only = m.shift && !m.command && !m.alt && !m.ctrl;
+                    (*key == egui::Key::F1 && no_mods)
+                        || ((*key == egui::Key::Questionmark || *key == egui::Key::Slash)
+                            && shift_only)
+                }
+                _ => false,
+            })
+        });
+        if toggle_help {
+            local.help_overlay_open = !local.help_overlay_open;
+            return;
+        }
+    }
+
+    if wants_text_input
+        || local.command_palette_open
+        || local.help_overlay_open
+        || local.doc_library_open
+    {
         return;
     }
 
@@ -563,6 +598,8 @@ mod tests {
 
         let forest = ForestIndex::rebuild(state.snapshot());
         let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
         let vm = UiViewModel {
             snapshot: state.snapshot(),
             forest: &forest,
@@ -574,6 +611,8 @@ mod tests {
             zoom: 1.5,
             active_page_texture: None,
             region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
             focused_anchor_id: None,
             selected_card_id: Some(card_id),
             selected_node_id: Some(node_id),
@@ -866,6 +905,8 @@ mod tests {
 
         let forest = ForestIndex::rebuild(state.snapshot());
         let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
         let vm = UiViewModel {
             snapshot: state.snapshot(),
             forest: &forest,
@@ -877,6 +918,8 @@ mod tests {
             zoom: 1.0,
             active_page_texture: None,
             region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
             focused_anchor_id: None,
             selected_card_id: Some(root_card),
             selected_node_id: Some(root_node),

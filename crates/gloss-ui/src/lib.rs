@@ -2,7 +2,9 @@
 //! Pure Rust UI projection and input capture layer for GlossGraph.
 
 pub mod command_palette;
+pub mod doc_library;
 pub mod gpu;
+pub mod help_overlay;
 pub mod inspector_pane;
 pub mod mindmap_pane;
 pub mod reader_pane;
@@ -18,13 +20,16 @@ pub use text_shaper::{TextMetrics, TextShaper};
 pub use theme::{apply_theme, install_cjk_fallback_fonts};
 pub use toast::{ToastKind, ToastMessage, ToastState, DEFAULT_TOAST_DURATION_SECS};
 pub use view_model::{
-    anchor_pulse_intensity, compute_fit_to_view_camera, compute_reader_page_layout,
-    eval_cubic_bezier, hit_test_marquee_nodes, node_focus_pulse_intensity, norm_rect_to_screen,
-    point_to_cubic_bezier_dist_sq, screen_rect_to_norm, screen_to_world, truncate_preview,
-    world_to_screen, ActiveBatchDrag, ActiveNodeDrag, AnchorPulse, PageTextureView,
-    PendingReaderSelection, ReaderPageLayout, ReaderToolMode, RegionPreview, UiIntent,
-    UiLocalState, UiViewModel, ANCHOR_PULSE_DURATION_SECS, DEFAULT_PAGE_SIZE_PT,
-    MIN_READER_PAGE_WIDTH_PT, READER_HORIZONTAL_MARGIN_PT,
+    anchor_pulse_intensity, apply_region_resize_handle, clamp_to_viewport, classify_node_drop_zone,
+    compute_fit_to_view_camera, compute_mindmap_image_size, compute_mindmap_node_size,
+    compute_reader_page_layout, eval_cubic_bezier, hit_test_marquee_nodes,
+    node_focus_pulse_intensity, norm_rect_to_screen, point_to_cubic_bezier_dist_sq,
+    screen_rect_to_norm, screen_to_world, truncate_preview, world_to_screen, ActiveBatchDrag,
+    ActiveNodeDrag, ActiveRegionResize, AnchorPulse, CardPoolFilter, CardRegionTexture,
+    InspectorTab, MindMapDragDropTarget, PageTextureView, PendingReaderSelection, ReaderPageLayout,
+    ReaderToolMode, RegionPreview, RegionResizeHandle, UiIntent, UiLocalState, UiViewModel,
+    ANCHOR_PULSE_DURATION_SECS, DEFAULT_PAGE_SIZE_PT, MIN_READER_PAGE_WIDTH_PT,
+    READER_HORIZONTAL_MARGIN_PT, VIEWPORT_CLAMP_MARGIN,
 };
 
 /// Projects `vm` onto the root `egui::Context` and collects user intents for this frame.
@@ -137,6 +142,10 @@ pub fn render_workspace_ui(
                         if ui.button("打开 PDF… (Ctrl+O)").clicked() {
                             intents.push(UiIntent::RequestOpenDocumentDialog);
                         }
+                        if ui.button("文档库管理…").clicked() {
+                            local.doc_library_open = true;
+                            local.pending_delete_doc_id = None;
+                        }
                         if let Some(doc) = active_doc {
                             if ui
                                 .button("重新定位文档路径…")
@@ -155,6 +164,14 @@ pub fn render_workspace_ui(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let help_resp = ui.add(egui::Button::selectable(local.help_overlay_open, "?"));
+                    if help_resp
+                        .on_hover_text("快捷键与功能说明 (F1 / Shift+?)")
+                        .clicked()
+                    {
+                        local.help_overlay_open = !local.help_overlay_open;
+                    }
+
                     let inspector_resp =
                         ui.add(egui::Button::selectable(local.inspector_open, "检查器 ⌘I"));
                     if inspector_resp
@@ -242,6 +259,8 @@ pub fn render_workspace_ui(
 
     // Floating overlays
     command_palette::render_command_palette(&ctx, vm, local, &mut intents);
+    help_overlay::render_help_overlay(&ctx, local);
+    doc_library::render_doc_library_overlay(&ctx, vm, local, &mut intents);
     toast::render_toast_overlay(&ctx, &mut local.toast, vm.can_undo, &mut intents);
 
     intents
@@ -274,6 +293,8 @@ mod tests {
         let empty_state = WorkspaceState::new();
         let empty_forest = ForestIndex::new();
         let empty_links = LinkIndex::new();
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
         let empty_vm = UiViewModel {
             snapshot: empty_state.snapshot(),
             forest: &empty_forest,
@@ -285,6 +306,8 @@ mod tests {
             zoom: 1.0,
             active_page_texture: None,
             region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
             focused_anchor_id: None,
             selected_card_id: None,
             selected_node_id: None,
@@ -402,6 +425,17 @@ mod tests {
             links.apply_event(ev);
         }
 
+        let mut populated_region_tex = std::collections::HashMap::new();
+        populated_region_tex.insert(
+            card_b,
+            CardRegionTexture {
+                texture_id: egui::TextureId::User(2),
+                size_px: [200, 120],
+            },
+        );
+        let mut populated_doc_exists = std::collections::HashMap::new();
+        populated_doc_exists.insert(doc_id, true);
+
         let populated_vm = UiViewModel {
             snapshot: state.snapshot(),
             forest: &forest,
@@ -420,6 +454,8 @@ mod tests {
                 texture_id: egui::TextureId::User(2),
                 size_px: [200, 120],
             }),
+            card_region_textures: &populated_region_tex,
+            doc_path_exists: &populated_doc_exists,
             focused_anchor_id: Some(anchor_id),
             selected_card_id: Some(card_b),
             selected_node_id: Some(node_a),
@@ -568,5 +604,157 @@ mod tests {
         );
         out_inspector.drop_without_applying_deltas();
         assert!(local.inspector_open);
+    }
+
+    #[test]
+    fn help_overlay_and_doc_library_render_headlessly_and_escape_closes_them() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        apply_theme(&ctx);
+
+        let mut state = WorkspaceState::new();
+        let doc_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "操作系统导论".to_owned(),
+                file_path: "/tmp/os.pdf".to_owned(),
+                page_count: 12,
+                fingerprint: DocumentFingerprint {
+                    file_size: 2048,
+                    head_tail_blake3: "os_hash".to_owned(),
+                },
+                now_ms: 100,
+            })
+            .unwrap();
+        let doc_id = match &doc_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let region_tex = std::collections::HashMap::new();
+        let mut doc_exists = std::collections::HashMap::new();
+        doc_exists.insert(doc_id, false);
+
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 842.0]),
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            region_preview: None,
+            card_region_textures: &region_tex,
+            doc_path_exists: &doc_exists,
+            focused_anchor_id: None,
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1280.0, 800.0),
+        ));
+        let mut local = UiLocalState::new();
+        let mut shaper = TextShaper::new();
+
+        // F1 opens help overlay
+        let out_f1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.1),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::F1,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_workspace_ui(ui, &vm, &mut local, &mut shaper);
+            },
+        );
+        out_f1.drop_without_applying_deltas();
+        assert!(local.help_overlay_open);
+
+        // Open doc library + pending delete simultaneously; Esc closes help_overlay first
+        local.doc_library_open = true;
+        local.pending_delete_doc_id = Some(doc_id);
+
+        let out_esc1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.2),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_workspace_ui(ui, &vm, &mut local, &mut shaper);
+            },
+        );
+        out_esc1.drop_without_applying_deltas();
+        assert!(!local.help_overlay_open);
+        assert!(local.doc_library_open);
+        assert_eq!(local.pending_delete_doc_id, Some(doc_id));
+
+        // Second Esc clears pending_delete_doc_id; third Esc closes doc_library_open
+        let out_esc2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.3),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_workspace_ui(ui, &vm, &mut local, &mut shaper);
+            },
+        );
+        out_esc2.drop_without_applying_deltas();
+        assert!(local.pending_delete_doc_id.is_none());
+        assert!(local.doc_library_open);
+
+        let out_esc3 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.4),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_workspace_ui(ui, &vm, &mut local, &mut shaper);
+            },
+        );
+        out_esc3.drop_without_applying_deltas();
+        assert!(!local.doc_library_open);
     }
 }
