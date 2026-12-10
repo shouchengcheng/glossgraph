@@ -10,7 +10,7 @@ use std::time::Duration;
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender, TrySendError};
 use gloss_core::{AnnotationStyle, DocumentFingerprint, DocumentId, MindMapInsertSpec, NormRect};
 
-use crate::backend::{BackendKind, LoadedPdfDocument, PdfEngine};
+use crate::backend::{BackendKind, LoadedPdfDocument, PageMetrics, PdfEngine};
 use crate::coords::{extract_text_selection, TextSelectionResult};
 use crate::crop::crop_rgba_to_png_blob;
 use crate::error::DocError;
@@ -92,6 +92,7 @@ pub enum DocResponse {
         path: PathBuf,
         title: String,
         page_count: u32,
+        page_metrics: Vec<PageMetrics>,
         fingerprint: DocumentFingerprint,
         backend: BackendKind,
     },
@@ -409,8 +410,19 @@ fn handle_open_document(
     open_docs: &mut HashMap<DocumentId, Box<dyn LoadedPdfDocument>>,
 ) -> Result<DocResponse, DocError> {
     let loaded = engine.open_file(path)?;
-    let fingerprint = compute_file_fingerprint(path)?;
     let page_count = loaded.page_count();
+    if page_count == 0 {
+        return Err(DocError::InvalidPdf(format!(
+            "PDF '{}' contains 0 pages",
+            path.display()
+        )));
+    }
+    let mut page_metrics = Vec::with_capacity(page_count as usize);
+    for page_idx in 0..page_count {
+        page_metrics.push(loaded.page_metrics(page_idx)?);
+    }
+
+    let fingerprint = compute_file_fingerprint(path)?;
     let title = title_from_path(path);
     let resolved_id = doc_id.unwrap_or_default();
 
@@ -425,6 +437,7 @@ fn handle_open_document(
         path: path.to_path_buf(),
         title,
         page_count,
+        page_metrics,
         fingerprint,
         backend: engine.backend_kind(),
     })
@@ -625,7 +638,7 @@ mod tests {
 
     impl PdfBackend for BlockingMockBackend {
         fn kind(&self) -> BackendKind {
-            BackendKind::FallbackPureRust
+            BackendKind::Hayro
         }
 
         fn open_file(&self, _path: &Path) -> Result<Box<dyn LoadedPdfDocument>, DocError> {
@@ -746,13 +759,9 @@ mod tests {
         let pdf_bytes = create_minimal_test_pdf(&["GlossGraph Research\nSecond line"]);
         fs::write(&pdf_path, &pdf_bytes).unwrap();
 
-        let pool = DocWorkerPool::with_engine(
-            &blob_dir,
-            DEFAULT_TILE_CACHE_MAX_BYTES,
-            PdfEngine::fallback_only(),
-        );
-        assert_eq!(pool.backend_kind(), BackendKind::FallbackPureRust);
-        assert!(!pool.backend_status().is_empty());
+        let pool = DocWorkerPool::new(&blob_dir);
+        assert_eq!(pool.backend_kind(), BackendKind::Hayro);
+        assert_eq!(pool.backend_status(), "纯 Rust Hayro 引擎");
 
         let doc_id = DocumentId::new();
         pool.try_submit(DocRequest::OpenDocument {
@@ -767,6 +776,7 @@ mod tests {
                 doc_id: opened_id,
                 title,
                 page_count,
+                page_metrics,
                 fingerprint,
                 backend,
                 ..
@@ -774,7 +784,10 @@ mod tests {
                 assert_eq!(opened_id, Some(doc_id));
                 assert_eq!(title, "paper");
                 assert_eq!(page_count, 1);
-                assert_eq!(backend, BackendKind::FallbackPureRust);
+                assert_eq!(page_metrics.len(), 1);
+                assert!((page_metrics[0].width_pt - 612.0).abs() < 1e-3);
+                assert!((page_metrics[0].height_pt - 792.0).abs() < 1e-3);
+                assert_eq!(backend, BackendKind::Hayro);
                 fingerprint
             }
             other => panic!("unexpected response: {other:?}"),

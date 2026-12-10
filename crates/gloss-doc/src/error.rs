@@ -21,10 +21,6 @@ pub enum DocError {
     #[error("invalid page index {page_idx} (page count: {page_count})")]
     InvalidPageIndex { page_idx: u32, page_count: u32 },
 
-    /// Host system does not have a compatible PDFium dynamic library available.
-    #[error("PDFium library unavailable: {0}")]
-    PdfiumUnavailable(String),
-
     /// PNG encoding or decoding error from the `image` crate.
     #[error("image error: {0}")]
     Image(#[from] image::ImageError),

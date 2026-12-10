@@ -124,6 +124,7 @@ pub fn process_global_shortcuts(
 
     if snapshot.cmd_reset_zoom {
         if vm.active_doc_id.is_some() {
+            intents.push(UiIntent::SetFitToWidth(true));
             intents.push(UiIntent::SetZoom(1.0));
         }
         local.reset_view();
@@ -369,6 +370,8 @@ mod tests {
             link_index: &links,
             active_doc_id: Some(doc_id),
             active_page_idx: 1,
+            active_page_size_pt: Some([595.0, 842.0]),
+            fit_to_width: true,
             zoom: 1.5,
             active_page_texture: None,
             region_preview: None,
@@ -495,6 +498,7 @@ mod tests {
         }));
         assert!(intents.contains(&UiIntent::JumpToCardSource { card_id }));
         assert!(intents.contains(&UiIntent::SetPage(0)));
+        assert!(intents.contains(&UiIntent::SetFitToWidth(true)));
         assert!(intents.contains(&UiIntent::SetZoom(1.0)));
         assert!(intents.contains(&UiIntent::Undo));
 

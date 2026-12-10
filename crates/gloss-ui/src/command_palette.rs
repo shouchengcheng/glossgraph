@@ -457,6 +457,8 @@ mod tests {
             link_index: &links,
             active_doc_id: None,
             active_page_idx: 0,
+            active_page_size_pt: None,
+            fit_to_width: true,
             zoom: 1.0,
             active_page_texture: None,
             region_preview: None,

@@ -1,16 +1,21 @@
 //! Left pane: pure PDF canvas, vector anchor overlays, pulse feedback, and in-place contextual popover.
 
+use std::time::Duration;
+
 use gloss_core::{Anchor, AnchorId, AnchorPayload, AnnotationColor, AnnotationStyle, NormQuad};
 
 use crate::theme;
 use crate::view_model::{
-    anchor_pulse_intensity, norm_rect_to_screen, screen_rect_to_norm, AnchorPulse,
-    PendingReaderSelection, ReaderToolMode, UiIntent, UiLocalState, UiViewModel,
+    anchor_pulse_intensity, compute_reader_page_layout, norm_rect_to_screen, screen_rect_to_norm,
+    AnchorPulse, PendingReaderSelection, ReaderToolMode, UiIntent, UiLocalState, UiViewModel,
+    DEFAULT_PAGE_SIZE_PT, READER_HORIZONTAL_MARGIN_PT,
 };
 
 const MIN_DRAG_PIXELS: f32 = 4.0;
-const FALLBACK_PAGE_WIDTH: f32 = 520.0;
-const FALLBACK_PAGE_HEIGHT: f32 = 680.0;
+const RESIZE_DEBOUNCE_SECS: f64 = 0.08;
+const PANE_WIDTH_EPSILON_PT: f32 = 0.5;
+const TEXTURE_WIDTH_REL_TOLERANCE: f32 = 0.04;
+const TEXTURE_WIDTH_ABS_TOLERANCE_PX: f32 = 12.0;
 
 fn hit_test_anchor(
     anchors: &[&Anchor],
@@ -286,18 +291,112 @@ fn render_reader_micro_pill(
                     let zoom_pct = (vm.zoom * 100.0).round() as i32;
                     if ui
                         .button(format!("{zoom_pct}%"))
-                        .on_hover_text("重置缩放至 100% (Ctrl+0)")
+                        .on_hover_text("重置为适应宽度 100% (Ctrl+0)")
                         .clicked()
                     {
+                        intents.push(UiIntent::SetFitToWidth(true));
                         intents.push(UiIntent::SetZoom(1.0));
                     }
 
                     if ui.button("+").on_hover_text("放大视图").clicked() {
                         intents.push(UiIntent::SetZoom((vm.zoom + 0.25).clamp(0.25, 4.0)));
                     }
+
+                    ui.label(egui::RichText::new("·").color(theme::TEXT_TERTIARY));
+
+                    let mut fit_btn = egui::Button::new(
+                        egui::RichText::new("适宽").size(theme::FONT_BODY).color(
+                            if vm.fit_to_width {
+                                theme::TEXT_PRIMARY
+                            } else {
+                                theme::TEXT_SECONDARY
+                            },
+                        ),
+                    );
+                    if vm.fit_to_width {
+                        fit_btn = fit_btn
+                            .fill(theme::ACCENT_SOFT)
+                            .stroke(egui::Stroke::new(1.0, theme::ACCENT));
+                    }
+                    let fit_tooltip = if vm.fit_to_width {
+                        "当前已开启适应宽度，点击切换为原始比例"
+                    } else {
+                        "开启适应宽度并重置缩放 (Ctrl+0)"
+                    };
+                    if ui.add(fit_btn).on_hover_text(fit_tooltip).clicked() {
+                        if vm.fit_to_width {
+                            intents.push(UiIntent::SetFitToWidth(false));
+                        } else {
+                            intents.push(UiIntent::SetFitToWidth(true));
+                            if (vm.zoom - 1.0).abs() > 1.0e-3 {
+                                intents.push(UiIntent::SetZoom(1.0));
+                            }
+                        }
+                    }
                 });
             });
         });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_request_render_scale(
+    ctx: &egui::Context,
+    pane_width: f32,
+    logical_width: f32,
+    target_scale: f32,
+    pixels_per_point: f32,
+    now_secs: f64,
+    vm: &UiViewModel<'_>,
+    local: &mut UiLocalState,
+    intents: &mut Vec<UiIntent>,
+) {
+    let width_changed = match local.last_reader_pane_width {
+        Some(prev_w) => (pane_width - prev_w).abs() > PANE_WIDTH_EPSILON_PT,
+        None => {
+            local.last_reader_pane_width = Some(pane_width);
+            false
+        }
+    };
+
+    if width_changed {
+        local.last_reader_pane_width = Some(pane_width);
+        local.last_reader_resize_time_secs = Some(now_secs);
+    }
+
+    if let Some(last_resize_t) = local.last_reader_resize_time_secs {
+        let elapsed = now_secs - last_resize_t;
+        if (0.0..RESIZE_DEBOUNCE_SECS).contains(&elapsed) {
+            let remaining_ms = ((RESIZE_DEBOUNCE_SECS - elapsed) * 1000.0).ceil().max(1.0) as u64;
+            ctx.request_repaint_after(Duration::from_millis(remaining_ms));
+            return;
+        }
+        local.last_reader_resize_time_secs = None;
+    }
+
+    let scale_changed = match local.last_requested_render_scale {
+        Some(prev_scale) => (target_scale - prev_scale).abs() > (prev_scale * 0.02).max(0.01),
+        None => true,
+    };
+
+    let target_px_w = (logical_width * pixels_per_point).round().max(1.0);
+    let texture_needs_refresh = match vm.active_page_texture {
+        None => true,
+        Some(tex) => {
+            let actual_px_w = tex.size_px[0] as f32;
+            let diff_px = (actual_px_w - target_px_w).abs();
+            diff_px
+                > (target_px_w * TEXTURE_WIDTH_REL_TOLERANCE).max(TEXTURE_WIDTH_ABS_TOLERANCE_PX)
+        }
+    };
+
+    if scale_changed {
+        local.last_requested_render_scale = Some(target_scale);
+        if texture_needs_refresh {
+            intents.push(UiIntent::RequestRenderScale {
+                scale: target_scale,
+            });
+        }
+    }
 }
 
 /// Renders the simplified Chinese PDF reader pane and appends user intents to `intents`.
@@ -317,6 +416,9 @@ pub fn render_reader_pane(
 
     let Some(doc) = active_doc else {
         local.pending_reader_selection = None;
+        local.last_requested_render_scale = None;
+        local.last_reader_pane_width = None;
+        local.last_reader_resize_time_secs = None;
         let center_ui_rect = pane_rect;
         ui.painter()
             .rect_filled(center_ui_rect, 0.0, theme::SURFACE_CANVAS);
@@ -373,20 +475,46 @@ pub fn render_reader_pane(
         }
     }
 
+    let page_size_pt = vm.active_page_size_pt.unwrap_or(DEFAULT_PAGE_SIZE_PT);
+    let pixels_per_point = ctx.pixels_per_point();
+    let layout = compute_reader_page_layout(
+        pane_rect.width(),
+        page_size_pt,
+        vm.fit_to_width,
+        safe_zoom,
+        pixels_per_point,
+    );
+
+    maybe_request_render_scale(
+        &ctx,
+        pane_rect.width(),
+        layout.logical_size.x,
+        layout.render_scale,
+        pixels_per_point,
+        now_secs,
+        vm,
+        local,
+        intents,
+    );
+
     egui::ScrollArea::both()
         .id_salt("reader_page_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let canvas_size = match vm.active_page_texture {
-                Some(tex) => egui::vec2(tex.size_px[0].max(1) as f32, tex.size_px[1].max(1) as f32),
-                None => egui::vec2(
-                    FALLBACK_PAGE_WIDTH * safe_zoom,
-                    FALLBACK_PAGE_HEIGHT * safe_zoom,
-                ),
-            };
+            ui.add_space(theme::SPACE_LG);
 
-            let (canvas_rect, response) =
-                ui.allocate_exact_size(canvas_size, egui::Sense::click_and_drag());
+            let side_pad = ((pane_rect.width() - layout.logical_size.x) * 0.5)
+                .max(READER_HORIZONTAL_MARGIN_PT);
+            let (canvas_rect, response) = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(side_pad);
+                    let allocated =
+                        ui.allocate_exact_size(layout.logical_size, egui::Sense::click_and_drag());
+                    ui.add_space(side_pad);
+                    allocated
+                })
+                .inner;
             let painter = ui.painter_at(canvas_rect);
 
             painter.rect_filled(canvas_rect, theme::radius_sm_f32(), theme::PAPER_BG);
@@ -522,8 +650,8 @@ pub fn render_reader_pane(
                 }
             }
 
-            // Extra bottom clearance so floating micro-pill does not obscure bottom of last page line
-            ui.add_space(theme::SPACE_2XL + theme::SPACE_LG);
+            // Bottom breathing room + extra clearance so floating micro-pill does not obscure last page line
+            ui.add_space(theme::SPACE_2XL + theme::SPACE_LG + theme::SPACE_LG);
         });
 
     if let Some(sel) = local.pending_reader_selection {

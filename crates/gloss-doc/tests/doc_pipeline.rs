@@ -1,4 +1,4 @@
-//! Integration tests verifying gloss-doc <-> gloss-core end-to-end flow and FFI isolation invariants.
+//! Integration tests verifying gloss-doc <-> gloss-core end-to-end flow and pure-Rust safety invariants.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,8 +8,8 @@ use gloss_core::{
     AnnotationColor, AnnotationStyle, Command, DocumentId, DomainEvent, NormRect, WorkspaceState,
 };
 use gloss_doc::{
-    create_minimal_test_pdf, load_blob_rgba, CancellationToken, DocRequest, DocResponse,
-    DocWorkerPool, PdfEngine, DEFAULT_TILE_CACHE_MAX_BYTES,
+    create_minimal_test_pdf, load_blob_rgba, BackendKind, CancellationToken, DocError, DocRequest,
+    DocResponse, DocWorkerPool, PdfEngine,
 };
 
 fn temp_test_dir(tag: &str) -> PathBuf {
@@ -27,14 +27,15 @@ fn integration_doc_worker_drives_core_commands() {
     let dir = temp_test_dir("core-sync");
     let blob_dir = dir.join("blobs");
     let pdf_path = dir.join("notes.pdf");
-    let pdf_bytes = create_minimal_test_pdf(&["First paragraph line\nSecond line", "Page two"]);
+    let pdf_bytes = create_minimal_test_pdf(&[
+        "GlossGraph Page One Anchor\nSecond line",
+        "GlossGraph Page Two Target",
+    ]);
     fs::write(&pdf_path, &pdf_bytes).unwrap();
 
-    let pool = DocWorkerPool::with_engine(
-        &blob_dir,
-        DEFAULT_TILE_CACHE_MAX_BYTES,
-        PdfEngine::fallback_only(),
-    );
+    let pool = DocWorkerPool::new(&blob_dir);
+    assert_eq!(pool.backend_kind(), BackendKind::Hayro);
+    assert_eq!(pool.backend_status(), "纯 Rust Hayro 引擎");
     let mut state = WorkspaceState::new();
 
     pool.try_submit(DocRequest::OpenDocument {
@@ -49,9 +50,17 @@ fn integration_doc_worker_drives_core_commands() {
             path,
             title,
             page_count,
+            page_metrics,
             fingerprint,
-            ..
+            backend,
         } => {
+            assert_eq!(backend, BackendKind::Hayro);
+            assert_eq!(page_count, 2);
+            assert_eq!(page_metrics.len(), 2);
+            for m in &page_metrics {
+                assert!((m.width_pt - 612.0).abs() < 1e-3);
+                assert!((m.height_pt - 792.0).abs() < 1e-3);
+            }
             let resolved_id = doc_id.expect("worker assigns DocumentId when None passed");
             let events = state
                 .apply(Command::RegisterDocument {
@@ -76,14 +85,35 @@ fn integration_doc_worker_drives_core_commands() {
         cancel: CancellationToken::new(),
     })
     .unwrap();
-    assert!(matches!(
-        pool.recv_timeout(Duration::from_secs(2)).unwrap(),
+    match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
         DocResponse::PageRendered {
-            cache_hit: false,
-            zoom_thousandths: 1500,
+            cache_hit,
+            zoom_thousandths,
+            width,
+            height,
+            rgba,
             ..
+        } => {
+            assert!(!cache_hit);
+            assert_eq!(zoom_thousandths, 1500);
+            assert_eq!(width, 918);
+            assert_eq!(height, 1188);
+            assert_eq!(rgba.len(), (width * height * 4) as usize);
+            let has_white = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] == 255 && px[1] == 255 && px[2] == 255 && px[3] == 255);
+            let has_dark = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] < 128 && px[1] < 128 && px[2] < 128 && px[3] == 255);
+            assert!(has_white, "hayro render must include white background");
+            assert!(has_dark, "hayro render must include dark text glyphs");
         }
-    ));
+        other => panic!("unexpected response: {other:?}"),
+    }
 
     // Extract text -> CreateTextExcerpt in gloss-core
     pool.try_submit(DocRequest::ExtractText {
@@ -107,6 +137,11 @@ fn integration_doc_worker_drives_core_commands() {
             now_ms,
             selection,
         } => {
+            assert!(
+                selection.text.contains("GlossGraph Page One Anchor"),
+                "unexpected extracted text: {:?}",
+                selection.text
+            );
             let events = state
                 .apply(Command::CreateTextExcerpt {
                     doc_id,
@@ -191,6 +226,61 @@ fn integration_doc_worker_drives_core_commands() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn zero_page_and_corrupt_pdfs_rejected_by_engine_and_worker() {
+    let dir = temp_test_dir("invalid-pdfs");
+    let blob_dir = dir.join("blobs");
+
+    // Valid %PDF-1.4 header + /Type /Pages /Count 0 /Kids []
+    let zero_page_path = dir.join("zero_pages.pdf");
+    fs::write(&zero_page_path, create_minimal_test_pdf(&[])).unwrap();
+
+    // Corrupt/truncated PDF
+    let corrupt_path = dir.join("corrupt.pdf");
+    fs::write(
+        &corrupt_path,
+        b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\ntruncated %%EOF\n",
+    )
+    .unwrap();
+
+    let engine = PdfEngine::new();
+    assert!(matches!(
+        engine.open_file(&zero_page_path),
+        Err(DocError::InvalidPdf(_))
+    ));
+    assert!(matches!(
+        engine.open_file(&corrupt_path),
+        Err(DocError::InvalidPdf(_))
+    ));
+
+    let pool = DocWorkerPool::new(&blob_dir);
+
+    pool.try_submit(DocRequest::OpenDocument {
+        doc_id: None,
+        path: zero_page_path,
+    })
+    .unwrap();
+    let resp_zero = pool.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(
+        matches!(resp_zero, DocResponse::RequestFailed { .. }),
+        "0-page PDF must emit RequestFailed, got: {resp_zero:?}"
+    );
+
+    pool.try_submit(DocRequest::OpenDocument {
+        doc_id: None,
+        path: corrupt_path,
+    })
+    .unwrap();
+    let resp_corrupt = pool.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(
+        matches!(resp_corrupt, DocResponse::RequestFailed { .. }),
+        "corrupt PDF must emit RequestFailed, got: {resp_corrupt:?}"
+    );
+
+    drop(pool);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -205,55 +295,39 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn zero_unsafe_outside_pdfium_ffi_and_every_unsafe_has_safety_comment() {
+fn zero_unsafe_anywhere_in_gloss_doc_and_forbid_attribute_present() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    assert!(
+        !manifest_dir.join("src/pdfium_ffi.rs").exists(),
+        "pdfium_ffi.rs must be completely deleted"
+    );
+
+    let lib_rs = fs::read_to_string(manifest_dir.join("src/lib.rs")).unwrap();
+    let first_line = lib_rs.lines().next().unwrap_or("");
+    let expected_attr = concat!("#![forbid(un", "safe_code)]");
+    assert_eq!(
+        first_line, expected_attr,
+        "crates/gloss-doc/src/lib.rs line 1 must be `{expected_attr}`"
+    );
+
     let mut rs_files = Vec::new();
     collect_rs_files(&manifest_dir.join("src"), &mut rs_files);
     collect_rs_files(&manifest_dir.join("tests"), &mut rs_files);
+    assert!(!rs_files.is_empty());
 
     let forbidden_kw = concat!("un", "safe");
-    let safety_tag = "// SAFETY:";
-
-    let mut checked_ffi = false;
     for path in rs_files {
         let content = fs::read_to_string(&path).unwrap();
-        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if file_name == "pdfium_ffi.rs" {
-            checked_ffi = true;
-            let lines: Vec<&str> = content.lines().collect();
-            for (idx, line) in lines.iter().enumerate() {
-                let trimmed = line.trim_start();
-                let is_unsafe_block = trimmed.starts_with(&format!("{forbidden_kw} {{"))
-                    || trimmed.contains(&format!("= {forbidden_kw} {{"))
-                    || trimmed.starts_with(&format!("{forbidden_kw} impl"));
-                if is_unsafe_block {
-                    let window_start = idx.saturating_sub(5);
-                    let has_safety = lines[window_start..idx]
-                        .iter()
-                        .any(|prev| prev.trim_start().starts_with(safety_tag));
-                    assert!(
-                        has_safety,
-                        "missing `{safety_tag}` comment above line {} in {}: {}",
-                        idx + 1,
-                        path.display(),
-                        line
-                    );
-                }
-            }
-        } else {
-            for (idx, line) in content.lines().enumerate() {
-                let has_kw = line
-                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                    .any(|tok| tok == forbidden_kw);
-                assert!(
-                    !has_kw,
-                    "forbidden `{forbidden_kw}` token found outside pdfium_ffi.rs at {}:{}",
-                    path.display(),
-                    idx + 1
-                );
-            }
+        for (idx, line) in content.lines().enumerate() {
+            let has_kw = line
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|tok| tok == forbidden_kw);
+            assert!(
+                !has_kw,
+                "forbidden `{forbidden_kw}` token found at {}:{}",
+                path.display(),
+                idx + 1
+            );
         }
     }
-
-    assert!(checked_ffi, "pdfium_ffi.rs must exist and be audited");
 }

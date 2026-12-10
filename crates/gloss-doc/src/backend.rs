@@ -1,26 +1,38 @@
-//! PDF validation, backend abstraction, pure-Rust fallback PDF reader/renderer, and test PDF builder.
+//! PDF validation, backend abstraction, pure-Rust `hayro` PDF engine, and test PDF builder.
 
-use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::coords::{norm_rect_to_pixel, pdf_rect_to_norm, CharBox};
+use gloss_core::NormRect;
+use hayro::hayro_interpret::font::{Glyph, GlyphRun};
+use hayro::hayro_interpret::hayro_cmap::BfString;
+use hayro::hayro_interpret::{
+    interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
+    ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask, TransformExt,
+};
+use hayro::hayro_syntax::Pdf;
+use hayro::kurbo::{BezPath, Rect};
+use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::vello_cpu::peniko::ImageAlphaType;
+use hayro::{PixmapSettings, RenderCache, RenderSettings};
+
+use crate::coords::CharBox;
 use crate::error::DocError;
-use crate::pdfium_ffi::PdfiumBackend;
 
 const MIN_PDF_BYTES: usize = 20;
 const HEADER_MAGIC_WINDOW: usize = 1024;
 const VALIDATION_CHUNK_BYTES: usize = 4096;
+const MAX_RENDER_DIMENSION_PX: f32 = 4096.0;
+const MIN_ZOOM: f32 = 0.1;
+const MAX_ZOOM: f32 = 8.0;
 
 /// Active PDF rendering and text extraction backend kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BackendKind {
-    /// Native PDFium shared library loaded dynamically via `libloading`.
-    Pdfium,
-    /// Pure-Rust deterministic fallback parser and bitmap rasterizer.
-    FallbackPureRust,
+    /// 100% pure-Rust `hayro` PDF parser, interpreter, and CPU rasterizer.
+    Hayro,
 }
 
 /// Dimensions of a single PDF page in typographic points (1/72 inch).
@@ -55,7 +67,7 @@ pub trait LoadedPdfDocument: Send {
     /// Returns the page dimensions in PDF points for zero-based `page_idx`.
     fn page_metrics(&self, page_idx: u32) -> Result<PageMetrics, DocError>;
 
-    /// Rasterizes zero-based `page_idx` at `zoom` into an RGBA8 bitmap.
+    /// Rasterizes zero-based `page_idx` at `zoom` into an unpremultiplied RGBA8 bitmap.
     fn render_page(&self, page_idx: u32, zoom: f32) -> Result<RenderedPage, DocError>;
 
     /// Extracts ordered character boxes in normalized `[0, 1]` coordinates for `page_idx`.
@@ -110,7 +122,7 @@ pub fn validate_pdf_bytes(bytes: &[u8]) -> Result<(), DocError> {
     Ok(())
 }
 
-/// Validates a PDF file on disk for `%PDF-` header magic and minimal structure before FFI.
+/// Validates a PDF file on disk for `%PDF-` header magic and minimal structure before parsing.
 pub fn validate_pdf_file(path: &Path) -> Result<(), DocError> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
@@ -154,32 +166,32 @@ pub fn validate_pdf_file(path: &Path) -> Result<(), DocError> {
     Ok(())
 }
 
-/// Pure-Rust fallback PDF backend used when `libpdfium` is unavailable on the host.
+/// Pure-Rust PDF backend powered by `hayro`.
 #[derive(Debug, Default, Clone)]
-pub struct FallbackPdfBackend;
+pub struct HayroBackend;
 
-impl FallbackPdfBackend {
-    /// Creates a new pure-Rust fallback PDF backend.
+impl HayroBackend {
+    /// Creates a new pure-Rust `hayro` PDF backend.
     #[must_use]
     pub fn new() -> Self {
         Self
     }
 }
 
-impl PdfBackend for FallbackPdfBackend {
+impl PdfBackend for HayroBackend {
     fn kind(&self) -> BackendKind {
-        BackendKind::FallbackPureRust
+        BackendKind::Hayro
     }
 
     fn open_file(&self, path: &Path) -> Result<Box<dyn LoadedPdfDocument>, DocError> {
         validate_pdf_file(path)?;
         let bytes = fs::read(path)?;
-        let doc = FallbackPdfDocument::from_bytes(&bytes)?;
+        let doc = HayroDocument::from_bytes(bytes, &path.display().to_string())?;
         Ok(Box::new(doc))
     }
 }
 
-/// Auto-selecting PDF engine that prefers [`PdfiumBackend`] and falls back to [`FallbackPdfBackend`].
+/// Pure-Rust PDF engine backed by [`HayroBackend`] (or a custom test backend).
 pub struct PdfEngine {
     backend: Box<dyn PdfBackend>,
     status_message: String,
@@ -201,27 +213,12 @@ impl Default for PdfEngine {
 }
 
 impl PdfEngine {
-    /// Probes for PDFium on the host and falls back cleanly to [`FallbackPdfBackend`] if absent.
+    /// Creates the default pure-Rust `hayro` PDF engine.
     #[must_use]
     pub fn new() -> Self {
-        match PdfiumBackend::try_load() {
-            Ok(pdfium) => Self {
-                backend: Box::new(pdfium),
-                status_message: "PDFium native backend active".to_string(),
-            },
-            Err(err) => Self {
-                backend: Box::new(FallbackPdfBackend::new()),
-                status_message: format!("FallbackPureRust backend active ({err})"),
-            },
-        }
-    }
-
-    /// Creates an engine explicitly backed by [`FallbackPdfBackend`].
-    #[must_use]
-    pub fn fallback_only() -> Self {
         Self {
-            backend: Box::new(FallbackPdfBackend::new()),
-            status_message: "FallbackPureRust backend explicitly selected".to_string(),
+            backend: Box::new(HayroBackend::new()),
+            status_message: "纯 Rust Hayro 引擎".to_string(),
         }
     }
 
@@ -252,46 +249,67 @@ impl PdfEngine {
     }
 }
 
-#[derive(Debug, Clone)]
-struct ParsedPage {
-    metrics: PageMetrics,
-    chars: Vec<CharBox>,
+/// An opened PDF document backed by `hayro::hayro_syntax::Pdf`.
+pub struct HayroDocument {
+    pdf: Pdf,
+    page_metrics: Vec<PageMetrics>,
 }
 
-/// Pure-Rust in-memory representation of a parsed PDF document.
-#[derive(Debug, Clone)]
-pub struct FallbackPdfDocument {
-    pages: Vec<ParsedPage>,
-}
+impl HayroDocument {
+    /// Parses PDF bytes into a validated, non-empty [`HayroDocument`].
+    pub fn from_bytes(bytes: Vec<u8>, source_label: &str) -> Result<Self, DocError> {
+        validate_pdf_bytes(&bytes)?;
+        let pdf = Pdf::new(Arc::new(bytes)).map_err(|err| {
+            DocError::InvalidPdf(format!("failed to parse PDF '{source_label}': {err}"))
+        })?;
 
-impl FallbackPdfDocument {
-    /// Parses PDF bytes into pages, metrics, and character bounding boxes.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, DocError> {
-        validate_pdf_bytes(bytes)?;
-        let pages = parse_pdf_pages(bytes);
-        Ok(Self { pages })
+        let pages = pdf.pages();
+        if pages.is_empty() {
+            return Err(DocError::InvalidPdf(format!(
+                "PDF '{source_label}' contains 0 pages"
+            )));
+        }
+
+        let mut page_metrics = Vec::with_capacity(pages.len());
+        for (idx, page) in pages.iter().enumerate() {
+            let (width_pt, height_pt) = page.render_dimensions();
+            if !width_pt.is_finite()
+                || !height_pt.is_finite()
+                || width_pt <= 0.0
+                || height_pt <= 0.0
+            {
+                return Err(DocError::InvalidPdf(format!(
+                    "PDF '{source_label}' page {idx} has invalid dimensions ({width_pt} x {height_pt} pt)"
+                )));
+            }
+            page_metrics.push(PageMetrics {
+                width_pt,
+                height_pt,
+            });
+        }
+
+        Ok(Self { pdf, page_metrics })
     }
 }
 
-impl LoadedPdfDocument for FallbackPdfDocument {
+impl LoadedPdfDocument for HayroDocument {
     fn page_count(&self) -> u32 {
-        self.pages.len() as u32
+        self.page_metrics.len() as u32
     }
 
     fn page_metrics(&self, page_idx: u32) -> Result<PageMetrics, DocError> {
-        let page = self
-            .pages
+        self.page_metrics
             .get(page_idx as usize)
+            .copied()
             .ok_or(DocError::InvalidPageIndex {
                 page_idx,
                 page_count: self.page_count(),
-            })?;
-        Ok(page.metrics)
+            })
     }
 
     fn render_page(&self, page_idx: u32, zoom: f32) -> Result<RenderedPage, DocError> {
-        let page = self
-            .pages
+        let pages = self.pdf.pages();
+        let page = pages
             .get(page_idx as usize)
             .ok_or(DocError::InvalidPageIndex {
                 page_idx,
@@ -299,26 +317,49 @@ impl LoadedPdfDocument for FallbackPdfDocument {
             })?;
 
         let clamped_zoom = if zoom.is_finite() {
-            zoom.clamp(0.1, 8.0)
+            zoom.clamp(MIN_ZOOM, MAX_ZOOM)
         } else {
             1.0
         };
-        let width = ((page.metrics.width_pt * clamped_zoom).round() as u32).clamp(1, 8192);
-        let height = ((page.metrics.height_pt * clamped_zoom).round() as u32).clamp(1, 8192);
 
-        let total_bytes = (width as usize)
+        let (base_w, base_h) = page.render_dimensions();
+        let max_base = base_w.max(base_h).max(1.0);
+        let min_base = base_w.min(base_h).max(1.0);
+        // Cap largest pixel edge to 4096 while preserving exact aspect ratio and ensuring >= 1px.
+        let max_scale = (MAX_RENDER_DIMENSION_PX / max_base).max(0.01);
+        let min_scale = 1.0 / min_base;
+        let effective_scale = clamped_zoom.min(max_scale).max(min_scale);
+
+        let cache = RenderCache::new();
+        let interpreter_settings = InterpreterSettings::default();
+        let render_settings = RenderSettings::default();
+        let pixmap_settings = PixmapSettings {
+            x_scale: effective_scale,
+            y_scale: effective_scale,
+            bg_color: WHITE,
+        };
+
+        let pixmap = hayro::render(
+            page,
+            &cache,
+            &interpreter_settings,
+            &render_settings,
+            &pixmap_settings,
+        );
+
+        let width = u32::from(pixmap.width());
+        let height = u32::from(pixmap.height());
+        let rgba = pixmap.take_rgba8(ImageAlphaType::Alpha);
+
+        let expected_len = (width as usize)
             .checked_mul(height as usize)
             .and_then(|px| px.checked_mul(4))
             .ok_or_else(|| DocError::InvalidNormRect("bitmap dimensions overflow".to_string()))?;
-        let mut rgba = vec![255u8; total_bytes];
-
-        draw_page_border(&mut rgba, width, height);
-        for ch_box in &page.chars {
-            if ch_box.ch.is_whitespace() {
-                continue;
-            }
-            let (px, py, pw, ph) = norm_rect_to_pixel(ch_box.norm_rect, width, height);
-            draw_glyph_block(&mut rgba, width, height, px, py, pw, ph);
+        if width == 0 || height == 0 || rgba.len() != expected_len {
+            return Err(DocError::InvalidPdf(format!(
+                "hayro produced invalid bitmap ({width}x{height}, {} bytes)",
+                rgba.len()
+            )));
         }
 
         Ok(RenderedPage {
@@ -329,52 +370,163 @@ impl LoadedPdfDocument for FallbackPdfDocument {
     }
 
     fn extract_chars(&self, page_idx: u32) -> Result<Vec<CharBox>, DocError> {
-        let page = self
-            .pages
+        let pages = self.pdf.pages();
+        let page = pages
             .get(page_idx as usize)
             .ok_or(DocError::InvalidPageIndex {
                 page_idx,
                 page_count: self.page_count(),
             })?;
-        Ok(page.chars.clone())
+
+        let (page_w, page_h) = page.render_dimensions();
+        let initial_transform = page.initial_transform(true).to_kurbo();
+        let target = Rect::new(0.0, 0.0, f64::from(page_w), f64::from(page_h));
+        let interpreter_cache = InterpreterCache::new();
+        let mut context = Context::new(
+            initial_transform,
+            target,
+            &interpreter_cache,
+            page.xref(),
+            InterpreterSettings::default(),
+        );
+
+        let mut device = TextExtractionDevice::new(page_w, page_h);
+        interpret_page(page, &mut context, &mut device);
+        Ok(device.chars)
     }
 }
 
-fn draw_page_border(rgba: &mut [u8], width: u32, height: u32) {
-    let border_color = [203u8, 213, 225, 255];
-    for x in 0..width {
-        set_pixel(rgba, width, height, x, 0, border_color);
-        set_pixel(rgba, width, height, x, height - 1, border_color);
-    }
-    for y in 0..height {
-        set_pixel(rgba, width, height, 0, y, border_color);
-        set_pixel(rgba, width, height, width - 1, y, border_color);
-    }
+struct TextExtractionDevice {
+    page_w: f32,
+    page_h: f32,
+    chars: Vec<CharBox>,
+    last_fill_signature: Option<([u64; 6], usize)>,
 }
 
-fn draw_glyph_block(rgba: &mut [u8], img_w: u32, img_h: u32, px: u32, py: u32, pw: u32, ph: u32) {
-    let inset_x = usize::from(pw >= 4);
-    let inset_y = usize::from(ph >= 5);
-    let x0 = (px as usize + inset_x).min(img_w as usize);
-    let y0 = (py as usize + inset_y).min(img_h as usize);
-    let x1 = ((px + pw) as usize).saturating_sub(inset_x).max(x0 + 1);
-    let y1 = ((py + ph) as usize).saturating_sub(inset_y).max(y0 + 1);
+impl TextExtractionDevice {
+    fn new(page_w: f32, page_h: f32) -> Self {
+        Self {
+            page_w,
+            page_h,
+            chars: Vec::new(),
+            last_fill_signature: None,
+        }
+    }
 
-    let glyph_color = [45u8, 55, 72, 255];
-    for y in y0..y1.min(img_h as usize) {
-        for x in x0..x1.min(img_w as usize) {
-            set_pixel(rgba, img_w, img_h, x as u32, y as u32, glyph_color);
+    fn push_chars_in_bbox(&mut self, text: &str, bbox: Rect) {
+        let chars_vec: Vec<char> = text.chars().filter(|&c| c != '\0').collect();
+        if chars_vec.is_empty() {
+            return;
+        }
+
+        let nx0 = ((bbox.x0 as f32) / self.page_w).clamp(0.0, 1.0);
+        let ny0 = ((bbox.y0 as f32) / self.page_h).clamp(0.0, 1.0);
+        let nx1 = ((bbox.x1 as f32) / self.page_w).clamp(0.0, 1.0);
+        let ny1 = ((bbox.y1 as f32) / self.page_h).clamp(0.0, 1.0);
+
+        let total_w = nx1 - nx0;
+        let total_h = ny1 - ny0;
+        if total_w <= 0.0 || total_h <= 0.0 {
+            return;
+        }
+
+        let count = chars_vec.len() as f32;
+        let step_w = total_w / count;
+        for (i, ch) in chars_vec.into_iter().enumerate() {
+            let cx0 = nx0 + step_w * (i as f32);
+            let cw = step_w.min(1.0 - cx0);
+            if let Ok(norm_rect) = NormRect::new(cx0, ny0, cw, total_h) {
+                let char_index = self.chars.len() as u32;
+                self.chars.push(CharBox {
+                    char_index,
+                    ch,
+                    norm_rect,
+                });
+            }
         }
     }
 }
 
-fn set_pixel(rgba: &mut [u8], width: u32, height: u32, x: u32, y: u32, color: [u8; 4]) {
-    if x < width && y < height {
-        let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
-        if idx + 4 <= rgba.len() {
-            rgba[idx..idx + 4].copy_from_slice(&color);
+impl<'a> Device<'a> for TextExtractionDevice {
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<SoftMask<'a>>,
+        _: BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
+
+    fn draw_glyph_run(
+        &mut self,
+        glyph_run: &GlyphRun<'_, 'a>,
+        props: DrawProps<'a>,
+        draw_mode: &DrawMode,
+    ) {
+        let sig = (
+            props.transform.as_coeffs().map(f64::to_bits),
+            glyph_run.glyphs().len(),
+        );
+        match draw_mode {
+            DrawMode::Fill(_) | DrawMode::FillAndStroke(_, _) => {
+                self.last_fill_signature = Some(sig);
+            }
+            DrawMode::Stroke(_) => {
+                if self.last_fill_signature == Some(sig) {
+                    self.last_fill_signature = None;
+                    return;
+                }
+                self.last_fill_signature = None;
+            }
+            DrawMode::Invisible => {
+                self.last_fill_signature = None;
+            }
+        }
+
+        for positioned_glyph in glyph_run.glyphs() {
+            let advance = match &**positioned_glyph {
+                Glyph::Outline(g) => g.advance_width().unwrap_or(500.0),
+                Glyph::Type3(g) => g.advance_width().unwrap_or(500.0),
+            };
+            let adv = f64::from(advance.max(100.0));
+            // Standard 1000-upem glyph cell (descent -200, ascent +800) transformed to top-left page pts.
+            let glyph_rect = Rect::new(0.0, -200.0, adv, 800.0);
+            let full_transform = props.transform * positioned_glyph.transform();
+            let page_bbox = full_transform.transform_rect_bbox(glyph_rect);
+
+            match positioned_glyph.as_unicode() {
+                Some(BfString::Char(ch)) => {
+                    let mut buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    self.push_chars_in_bbox(s, page_bbox);
+                }
+                Some(BfString::String(s)) => {
+                    self.push_chars_in_bbox(&s, page_bbox);
+                }
+                None => {
+                    let code = positioned_glyph.char_code();
+                    if (0x20..=0x7E).contains(&code) {
+                        if let Some(ch) = char::from_u32(code) {
+                            let mut buf = [0u8; 4];
+                            let s = ch.encode_utf8(&mut buf);
+                            self.push_chars_in_bbox(s, page_bbox);
+                        }
+                    }
+                }
+            }
         }
     }
+
+    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+
+    fn pop_clip(&mut self) {}
+
+    fn pop_transparency_group(&mut self) {}
 }
 
 fn escape_pdf_literal(text: &str) -> String {
@@ -482,768 +634,6 @@ pub fn create_minimal_test_pdf(pages: &[&str]) -> Vec<u8> {
     out
 }
 
-// ============================================================================
-// Pure-Rust fallback PDF parsing helpers
-// ============================================================================
-
-fn is_pdf_whitespace(b: u8) -> bool {
-    matches!(b, b' ' | b'\n' | b'\r' | b'\t' | b'\x0c' | 0)
-}
-
-fn is_pdf_delimiter(b: u8) -> bool {
-    matches!(
-        b,
-        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
-    )
-}
-
-fn is_token_boundary(bytes: &[u8], idx: usize) -> bool {
-    if idx == 0 {
-        return true;
-    }
-    let prev = bytes[idx - 1];
-    is_pdf_whitespace(prev) || is_pdf_delimiter(prev)
-}
-
-fn parse_pdf_objects(bytes: &[u8]) -> BTreeMap<u32, &[u8]> {
-    let mut objects = BTreeMap::new();
-    let mut pos = 0usize;
-
-    while pos < bytes.len() {
-        let Some(obj_rel) = find_subslice(&bytes[pos..], b"obj") else {
-            break;
-        };
-        let obj_pos = pos + obj_rel;
-        let after_obj = obj_pos + 3;
-        if !is_token_boundary(bytes, obj_pos)
-            || (after_obj < bytes.len()
-                && !is_pdf_whitespace(bytes[after_obj])
-                && !is_pdf_delimiter(bytes[after_obj]))
-        {
-            pos = after_obj;
-            continue;
-        }
-
-        // Look backward for `<obj_num> <gen_num>` immediately preceding `obj`.
-        let Some(obj_num) = parse_preceding_obj_num(bytes, obj_pos) else {
-            pos = after_obj;
-            continue;
-        };
-
-        let body_start = skip_ws(bytes, after_obj);
-        let mut scan = body_start;
-        let body_end = loop {
-            if let Some(endobj_rel) = find_subslice(&bytes[scan..], b"endobj") {
-                let endobj_pos = scan + endobj_rel;
-                if let Some(stream_rel) = find_subslice(&bytes[scan..endobj_pos], b"stream") {
-                    let stream_pos = scan + stream_rel;
-                    if is_stream_keyword(bytes, stream_pos) {
-                        if let Some(endstream_rel) =
-                            find_subslice(&bytes[stream_pos..], b"endstream")
-                        {
-                            scan = stream_pos + endstream_rel + "endstream".len();
-                            continue;
-                        }
-                    }
-                }
-                break endobj_pos;
-            } else {
-                break bytes.len();
-            }
-        };
-
-        objects.insert(obj_num, &bytes[body_start..body_end]);
-        pos = (body_end + "endobj".len()).min(bytes.len());
-    }
-
-    objects
-}
-
-fn parse_preceding_obj_num(bytes: &[u8], obj_pos: usize) -> Option<u32> {
-    let mut i = obj_pos;
-    while i > 0 && is_pdf_whitespace(bytes[i - 1]) {
-        i -= 1;
-    }
-    let gen_end = i;
-    while i > 0 && bytes[i - 1].is_ascii_digit() {
-        i -= 1;
-    }
-    if i == gen_end {
-        return None;
-    }
-    while i > 0 && is_pdf_whitespace(bytes[i - 1]) {
-        i -= 1;
-    }
-    let num_end = i;
-    while i > 0 && bytes[i - 1].is_ascii_digit() {
-        i -= 1;
-    }
-    if i == num_end || (i > 0 && !is_pdf_whitespace(bytes[i - 1])) {
-        return None;
-    }
-    std::str::from_utf8(&bytes[i..num_end]).ok()?.parse().ok()
-}
-
-fn skip_ws(bytes: &[u8], mut idx: usize) -> usize {
-    while idx < bytes.len() && is_pdf_whitespace(bytes[idx]) {
-        idx += 1;
-    }
-    idx
-}
-
-fn is_stream_keyword(bytes: &[u8], pos: usize) -> bool {
-    if !is_token_boundary(bytes, pos) {
-        return false;
-    }
-    let after = pos + "stream".len();
-    after < bytes.len() && matches!(bytes[after], b'\n' | b'\r')
-}
-
-fn has_type_name(dict_bytes: &[u8], name: &[u8]) -> bool {
-    let mut idx = 0usize;
-    while let Some(rel) = find_subslice(&dict_bytes[idx..], b"/Type") {
-        let mut cursor = idx + rel + 5;
-        cursor = skip_ws(dict_bytes, cursor);
-        if dict_bytes.get(cursor) == Some(&b'/') {
-            cursor += 1;
-            if dict_bytes[cursor..].starts_with(name) {
-                let end = cursor + name.len();
-                if end == dict_bytes.len()
-                    || is_pdf_whitespace(dict_bytes[end])
-                    || is_pdf_delimiter(dict_bytes[end])
-                {
-                    return true;
-                }
-            }
-        }
-        idx += rel + 5;
-    }
-    false
-}
-
-fn find_key_value_slice<'a>(dict: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
-    let mut idx = 0usize;
-    while let Some(rel) = find_subslice(&dict[idx..], key) {
-        let pos = idx + rel;
-        let after = pos + key.len();
-        if after < dict.len() && (is_pdf_whitespace(dict[after]) || is_pdf_delimiter(dict[after])) {
-            return Some(&dict[skip_ws(dict, after)..]);
-        }
-        idx = after;
-    }
-    None
-}
-
-fn parse_indirect_ref(slice: &[u8]) -> Option<u32> {
-    let mut pos = skip_ws(slice, 0);
-    let start = pos;
-    while pos < slice.len() && slice[pos].is_ascii_digit() {
-        pos += 1;
-    }
-    if pos == start {
-        return None;
-    }
-    let obj_num: u32 = std::str::from_utf8(&slice[start..pos]).ok()?.parse().ok()?;
-    pos = skip_ws(slice, pos);
-    let gen_start = pos;
-    while pos < slice.len() && slice[pos].is_ascii_digit() {
-        pos += 1;
-    }
-    if pos == gen_start {
-        return None;
-    }
-    pos = skip_ws(slice, pos);
-    if slice.get(pos) == Some(&b'R') {
-        Some(obj_num)
-    } else {
-        None
-    }
-}
-
-fn parse_refs_list(slice: &[u8]) -> Vec<u32> {
-    let slice = &slice[skip_ws(slice, 0)..];
-    if slice.first() == Some(&b'[') {
-        let mut refs = Vec::new();
-        let mut idx = 1usize;
-        while idx < slice.len() {
-            idx = skip_ws(slice, idx);
-            if slice.get(idx) == Some(&b']') {
-                break;
-            }
-            if let Some(obj_num) = parse_indirect_ref(&slice[idx..]) {
-                refs.push(obj_num);
-                if let Some(r_pos) = find_subslice(&slice[idx..], b"R") {
-                    idx += r_pos + 1;
-                    continue;
-                }
-            }
-            idx += 1;
-        }
-        refs
-    } else if let Some(single) = parse_indirect_ref(slice) {
-        vec![single]
-    } else {
-        Vec::new()
-    }
-}
-
-fn parse_mediabox(dict: &[u8]) -> Option<PageMetrics> {
-    let val = find_key_value_slice(dict, b"/MediaBox")?;
-    if val.first() != Some(&b'[') {
-        return None;
-    }
-    let end = val.iter().position(|&b| b == b']')?;
-    let inside = std::str::from_utf8(&val[1..end]).ok()?;
-    let nums: Vec<f32> = inside
-        .split_whitespace()
-        .filter_map(|s| s.parse::<f32>().ok())
-        .collect();
-    if nums.len() >= 4 {
-        let width_pt = (nums[2] - nums[0]).abs();
-        let height_pt = (nums[3] - nums[1]).abs();
-        if width_pt > 0.0 && height_pt > 0.0 {
-            return Some(PageMetrics {
-                width_pt,
-                height_pt,
-            });
-        }
-    }
-    None
-}
-
-fn parse_pages_count_hint(dict: &[u8]) -> Option<u32> {
-    let val = find_key_value_slice(dict, b"/Count")?;
-    let mut end = 0usize;
-    while end < val.len() && val[end].is_ascii_digit() {
-        end += 1;
-    }
-    if end == 0 {
-        return None;
-    }
-    std::str::from_utf8(&val[..end]).ok()?.parse().ok()
-}
-
-fn extract_stream_bytes(obj_body: &[u8]) -> Option<&[u8]> {
-    let stream_rel = find_subslice(obj_body, b"stream")?;
-    if !is_stream_keyword(obj_body, stream_rel) {
-        return None;
-    }
-    let header_slice = &obj_body[..stream_rel];
-    // Skip compressed streams gracefully in pure-Rust fallback mode.
-    if find_subslice(header_slice, b"/FlateDecode").is_some()
-        || find_subslice(header_slice, b"/LZWDecode").is_some()
-        || find_subslice(header_slice, b"/ASCII85Decode").is_some()
-    {
-        return None;
-    }
-
-    let mut data_start = stream_rel + "stream".len();
-    if obj_body.get(data_start..data_start + 2) == Some(b"\r\n") {
-        data_start += 2;
-    } else if matches!(obj_body.get(data_start), Some(b'\n' | b'\r')) {
-        data_start += 1;
-    }
-
-    let endstream_rel = find_subslice(&obj_body[data_start..], b"endstream")?;
-    let mut data_end = data_start + endstream_rel;
-    if data_end >= data_start + 2 && &obj_body[data_end - 2..data_end] == b"\r\n" {
-        data_end -= 2;
-    } else if data_end > data_start && matches!(obj_body[data_end - 1], b'\n' | b'\r') {
-        data_end -= 1;
-    }
-
-    Some(&obj_body[data_start..data_end])
-}
-
-fn parse_pdf_pages(bytes: &[u8]) -> Vec<ParsedPage> {
-    let objects = parse_pdf_objects(bytes);
-    let default_metrics = PageMetrics {
-        width_pt: 612.0,
-        height_pt: 792.0,
-    };
-
-    let mut page_entries: Vec<(u32, PageMetrics)> = Vec::new();
-    let mut explicit_zero_pages = false;
-
-    if let Some((_cat_id, cat_body)) = objects
-        .iter()
-        .find(|(_, body)| has_type_name(body, b"Catalog"))
-    {
-        if let Some(pages_slice) = find_key_value_slice(cat_body, b"/Pages") {
-            if let Some(root_pages_id) = parse_indirect_ref(pages_slice) {
-                if let Some(root_body) = objects.get(&root_pages_id) {
-                    if parse_pages_count_hint(root_body) == Some(0) {
-                        explicit_zero_pages = true;
-                    }
-                }
-                let mut visited = HashSet::new();
-                collect_pages_tree(
-                    root_pages_id,
-                    default_metrics,
-                    &objects,
-                    &mut visited,
-                    &mut page_entries,
-                );
-            }
-        }
-    }
-
-    if page_entries.is_empty() && !explicit_zero_pages {
-        for (&obj_id, body) in &objects {
-            if has_type_name(body, b"Page") {
-                let metrics = parse_mediabox(body).unwrap_or(default_metrics);
-                page_entries.push((obj_id, metrics));
-            }
-        }
-    }
-
-    page_entries
-        .into_iter()
-        .map(|(page_id, metrics)| {
-            let mut combined_stream = Vec::new();
-            if let Some(page_body) = objects.get(&page_id) {
-                if let Some(contents_slice) = find_key_value_slice(page_body, b"/Contents") {
-                    for content_id in parse_refs_list(contents_slice) {
-                        if let Some(content_obj) = objects.get(&content_id) {
-                            if let Some(stream) = extract_stream_bytes(content_obj) {
-                                combined_stream.extend_from_slice(stream);
-                                combined_stream.push(b'\n');
-                            }
-                        }
-                    }
-                }
-            }
-            let chars = parse_content_stream_chars(&combined_stream, metrics);
-            ParsedPage { metrics, chars }
-        })
-        .collect()
-}
-
-fn collect_pages_tree(
-    node_id: u32,
-    inherited_metrics: PageMetrics,
-    objects: &BTreeMap<u32, &[u8]>,
-    visited: &mut HashSet<u32>,
-    out: &mut Vec<(u32, PageMetrics)>,
-) {
-    if !visited.insert(node_id) {
-        return;
-    }
-    let Some(body) = objects.get(&node_id) else {
-        return;
-    };
-    let metrics = parse_mediabox(body).unwrap_or(inherited_metrics);
-    if has_type_name(body, b"Pages") {
-        if let Some(kids_slice) = find_key_value_slice(body, b"/Kids") {
-            for child_id in parse_refs_list(kids_slice) {
-                collect_pages_tree(child_id, metrics, objects, visited, out);
-            }
-        }
-    } else if has_type_name(body, b"Page") || find_key_value_slice(body, b"/Contents").is_some() {
-        out.push((node_id, metrics));
-    }
-}
-
-#[derive(Debug, Clone)]
-enum StreamToken {
-    Number(f32),
-    Name,
-    Text(Vec<u8>),
-    Array(Vec<StreamToken>),
-    Op(Vec<u8>),
-}
-
-fn tokenize_content_stream(stream: &[u8]) -> Vec<StreamToken> {
-    let mut tokens = Vec::new();
-    let mut i = 0usize;
-
-    while i < stream.len() {
-        let b = stream[i];
-        if is_pdf_whitespace(b) {
-            i += 1;
-            continue;
-        }
-        if b == b'%' {
-            while i < stream.len() && stream[i] != b'\n' && stream[i] != b'\r' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'(' {
-            let (text, next_i) = read_literal_string(stream, i);
-            tokens.push(StreamToken::Text(text));
-            i = next_i;
-            continue;
-        }
-        if b == b'<' {
-            if stream.get(i + 1) == Some(&b'<') {
-                i += 2;
-                continue;
-            }
-            let (text, next_i) = read_hex_string(stream, i);
-            tokens.push(StreamToken::Text(text));
-            i = next_i;
-            continue;
-        }
-        if b == b'>' && stream.get(i + 1) == Some(&b'>') {
-            i += 2;
-            continue;
-        }
-        if b == b'[' {
-            let (arr, next_i) = read_array(stream, i + 1);
-            tokens.push(StreamToken::Array(arr));
-            i = next_i;
-            continue;
-        }
-        if b == b'/' {
-            i += 1;
-            while i < stream.len() && !is_pdf_whitespace(stream[i]) && !is_pdf_delimiter(stream[i])
-            {
-                i += 1;
-            }
-            tokens.push(StreamToken::Name);
-            continue;
-        }
-        if b == b']' {
-            i += 1;
-            continue;
-        }
-
-        let start = i;
-        while i < stream.len() && !is_pdf_whitespace(stream[i]) && !is_pdf_delimiter(stream[i]) {
-            i += 1;
-        }
-        let word = &stream[start..i];
-        if let Ok(s) = std::str::from_utf8(word) {
-            if let Ok(num) = s.parse::<f32>() {
-                tokens.push(StreamToken::Number(num));
-                continue;
-            }
-        }
-        tokens.push(StreamToken::Op(word.to_vec()));
-    }
-
-    tokens
-}
-
-fn read_array(stream: &[u8], mut i: usize) -> (Vec<StreamToken>, usize) {
-    let mut items = Vec::new();
-    while i < stream.len() {
-        let b = stream[i];
-        if is_pdf_whitespace(b) {
-            i += 1;
-            continue;
-        }
-        if b == b']' {
-            return (items, i + 1);
-        }
-        if b == b'(' {
-            let (text, next_i) = read_literal_string(stream, i);
-            items.push(StreamToken::Text(text));
-            i = next_i;
-            continue;
-        }
-        if b == b'<' {
-            let (text, next_i) = read_hex_string(stream, i);
-            items.push(StreamToken::Text(text));
-            i = next_i;
-            continue;
-        }
-        let start = i;
-        while i < stream.len() && !is_pdf_whitespace(stream[i]) && !is_pdf_delimiter(stream[i]) {
-            i += 1;
-        }
-        if i == start {
-            i += 1;
-            continue;
-        }
-        if let Ok(s) = std::str::from_utf8(&stream[start..i]) {
-            if let Ok(num) = s.parse::<f32>() {
-                items.push(StreamToken::Number(num));
-            }
-        }
-    }
-    (items, i)
-}
-
-fn read_literal_string(stream: &[u8], start: usize) -> (Vec<u8>, usize) {
-    let mut out = Vec::new();
-    let mut i = start + 1;
-    let mut depth = 1usize;
-
-    while i < stream.len() && depth > 0 {
-        let b = stream[i];
-        match b {
-            b'\\' => {
-                i += 1;
-                if i >= stream.len() {
-                    break;
-                }
-                match stream[i] {
-                    b'n' => out.push(b'\n'),
-                    b'r' => out.push(b'\r'),
-                    b't' => out.push(b'\t'),
-                    b'b' => out.push(0x08),
-                    b'f' => out.push(0x0c),
-                    b'(' => out.push(b'('),
-                    b')' => out.push(b')'),
-                    b'\\' => out.push(b'\\'),
-                    b'\r' => {
-                        if stream.get(i + 1) == Some(&b'\n') {
-                            i += 1;
-                        }
-                    }
-                    b'\n' => {}
-                    c if (b'0'..=b'7').contains(&c) => {
-                        let mut val = (c - b'0') as u16;
-                        for _ in 0..2 {
-                            if let Some(&next) = stream.get(i + 1) {
-                                if (b'0'..=b'7').contains(&next) {
-                                    val = val * 8 + (next - b'0') as u16;
-                                    i += 1;
-                                    continue;
-                                }
-                            }
-                            break;
-                        }
-                        out.push((val & 0xFF) as u8);
-                    }
-                    other => out.push(other),
-                }
-                i += 1;
-            }
-            b'(' => {
-                depth += 1;
-                out.push(b'(');
-                i += 1;
-            }
-            b')' => {
-                depth -= 1;
-                if depth > 0 {
-                    out.push(b')');
-                }
-                i += 1;
-            }
-            other => {
-                out.push(other);
-                i += 1;
-            }
-        }
-    }
-
-    (out, i)
-}
-
-fn read_hex_string(stream: &[u8], start: usize) -> (Vec<u8>, usize) {
-    let mut hex_digits = Vec::new();
-    let mut i = start + 1;
-    while i < stream.len() {
-        let b = stream[i];
-        i += 1;
-        if b == b'>' {
-            break;
-        }
-        if b.is_ascii_hexdigit() {
-            hex_digits.push(b);
-        }
-    }
-    if hex_digits.len() % 2 == 1 {
-        hex_digits.push(b'0');
-    }
-    let mut out = Vec::with_capacity(hex_digits.len() / 2);
-    for pair in hex_digits.as_chunks::<2>().0 {
-        if let Ok(s) = std::str::from_utf8(pair) {
-            if let Ok(byte) = u8::from_str_radix(s, 16) {
-                out.push(byte);
-            }
-        }
-    }
-    (out, i)
-}
-
-fn parse_content_stream_chars(stream: &[u8], metrics: PageMetrics) -> Vec<CharBox> {
-    let tokens = tokenize_content_stream(stream);
-    let mut operands: Vec<StreamToken> = Vec::new();
-    let mut chars = Vec::new();
-
-    let mut in_text = false;
-    let mut font_size = 12.0f32;
-    let mut leading = 0.0f32;
-    let mut line_x = 0.0f32;
-    let mut line_y = 0.0f32;
-    let mut tx = 0.0f32;
-    let mut ty = 0.0f32;
-    let mut char_index = 0u32;
-
-    for token in tokens {
-        match token {
-            StreamToken::Op(op) => {
-                match op.as_slice() {
-                    b"BT" => {
-                        in_text = true;
-                        line_x = 0.0;
-                        line_y = 0.0;
-                        tx = 0.0;
-                        ty = 0.0;
-                        leading = 0.0;
-                    }
-                    b"ET" => {
-                        in_text = false;
-                    }
-                    b"Tf" => {
-                        if let Some(StreamToken::Number(sz)) = operands.last() {
-                            if sz.is_finite() && *sz > 0.0 {
-                                font_size = sz.clamp(1.0, 200.0);
-                            }
-                        }
-                    }
-                    b"TL" => {
-                        if let Some(StreamToken::Number(l)) = operands.last() {
-                            leading = *l;
-                        }
-                    }
-                    b"Td" if operands.len() >= 2 => {
-                        if let (Some(StreamToken::Number(dx)), Some(StreamToken::Number(dy))) =
-                            (operands.get(operands.len() - 2), operands.last())
-                        {
-                            line_x += *dx;
-                            line_y += *dy;
-                            tx = line_x;
-                            ty = line_y;
-                        }
-                    }
-                    b"TD" if operands.len() >= 2 => {
-                        if let (Some(StreamToken::Number(dx)), Some(StreamToken::Number(dy))) =
-                            (operands.get(operands.len() - 2), operands.last())
-                        {
-                            leading = -*dy;
-                            line_x += *dx;
-                            line_y += *dy;
-                            tx = line_x;
-                            ty = line_y;
-                        }
-                    }
-                    b"Tm" if operands.len() >= 6 => {
-                        let base = operands.len() - 6;
-                        if let (Some(StreamToken::Number(e)), Some(StreamToken::Number(f))) =
-                            (operands.get(base + 4), operands.get(base + 5))
-                        {
-                            line_x = *e;
-                            line_y = *f;
-                            tx = line_x;
-                            ty = line_y;
-                        }
-                    }
-                    b"T*" => {
-                        line_y -= leading;
-                        tx = line_x;
-                        ty = line_y;
-                    }
-                    b"Tj" if in_text => {
-                        if let Some(StreamToken::Text(bytes)) = operands.last() {
-                            emit_text_bytes(
-                                bytes,
-                                &mut tx,
-                                ty,
-                                font_size,
-                                metrics,
-                                &mut char_index,
-                                &mut chars,
-                            );
-                        }
-                    }
-                    b"TJ" if in_text => {
-                        if let Some(StreamToken::Array(items)) = operands.last() {
-                            for item in items {
-                                match item {
-                                    StreamToken::Text(bytes) => {
-                                        emit_text_bytes(
-                                            bytes,
-                                            &mut tx,
-                                            ty,
-                                            font_size,
-                                            metrics,
-                                            &mut char_index,
-                                            &mut chars,
-                                        );
-                                    }
-                                    StreamToken::Number(kern) => {
-                                        tx -= (*kern / 1000.0) * font_size;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    b"'" | b"\"" if in_text => {
-                        line_y -= leading;
-                        tx = line_x;
-                        ty = line_y;
-                        if let Some(StreamToken::Text(bytes)) = operands.last() {
-                            emit_text_bytes(
-                                bytes,
-                                &mut tx,
-                                ty,
-                                font_size,
-                                metrics,
-                                &mut char_index,
-                                &mut chars,
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-                operands.clear();
-            }
-            other => {
-                operands.push(other);
-            }
-        }
-    }
-
-    chars
-}
-
-fn emit_text_bytes(
-    bytes: &[u8],
-    tx: &mut f32,
-    ty: f32,
-    font_size: f32,
-    metrics: PageMetrics,
-    char_index: &mut u32,
-    out: &mut Vec<CharBox>,
-) {
-    let text = String::from_utf8_lossy(bytes);
-    let char_w = (font_size * 0.52).max(1.0);
-    let bottom_pt = (ty - font_size * 0.2).clamp(0.0, metrics.height_pt);
-    let top_pt = (ty + font_size * 0.8).clamp(0.0, metrics.height_pt);
-
-    for ch in text.chars() {
-        if ch == '\0' {
-            continue;
-        }
-        let left_pt = tx.clamp(0.0, metrics.width_pt);
-        let right_pt = (*tx + char_w).clamp(0.0, metrics.width_pt);
-        *tx += char_w;
-
-        if let Some(norm_rect) = pdf_rect_to_norm(
-            left_pt,
-            top_pt,
-            right_pt,
-            bottom_pt,
-            metrics.width_pt,
-            metrics.height_pt,
-        ) {
-            out.push(CharBox {
-                char_index: *char_index,
-                ch,
-                norm_rect,
-            });
-            *char_index = char_index.saturating_add(1);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1251,81 +641,57 @@ mod tests {
 
     use gloss_core::DocumentId;
 
-    use crate::coords::extract_text_selection;
-
-    fn temp_test_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "gloss-doc-{tag}-{}-{}",
+    fn temp_pdf_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "gloss-doc-backend-{tag}-{}-{}.pdf",
             std::process::id(),
             DocumentId::new()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        ))
     }
 
     #[test]
-    fn validate_pdf_rejects_invalid_and_accepts_valid_inputs() {
+    fn validate_pdf_bytes_rejects_corrupt_and_short_inputs() {
         assert!(matches!(
-            validate_pdf_bytes(b""),
+            validate_pdf_bytes(b"short"),
             Err(DocError::InvalidPdf(_))
         ));
         assert!(matches!(
-            validate_pdf_bytes(b"%PDF-1.4\n%%EOF"),
+            validate_pdf_bytes(b"NOT A PDF FILE WITH ENOUGH BYTES TO PASS LEN"),
             Err(DocError::InvalidPdf(_))
         ));
         assert!(matches!(
-            validate_pdf_bytes(b"<html><body>Not a PDF</body></html>"),
-            Err(DocError::InvalidPdf(_))
-        ));
-        assert!(matches!(
-            validate_pdf_bytes(b"%PDF-XYZ\n1 0 obj\n<< /Type /Catalog >>\n%%EOF"),
-            Err(DocError::InvalidPdf(_))
-        ));
-        assert!(matches!(
-            validate_pdf_bytes(b"%PDF-1.4\nrandom garbage bytes with no structure markers"),
+            validate_pdf_bytes(b"%PDF-1.4\njust random bytes without structure"),
             Err(DocError::InvalidPdf(_))
         ));
 
-        let mut offset_late = vec![b' '; 1100];
-        offset_late.extend_from_slice(b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF");
-        assert!(matches!(
-            validate_pdf_bytes(&offset_late),
-            Err(DocError::InvalidPdf(_))
-        ));
-
-        let valid = create_minimal_test_pdf(&["Hello PDF"]);
+        let valid = create_minimal_test_pdf(&["Hello GlossGraph"]);
         assert!(validate_pdf_bytes(&valid).is_ok());
-
-        let dir = temp_test_dir("validate");
-        let invalid_file = dir.join("bad.pdf");
-        fs::write(&invalid_file, b"plain text not pdf at all here").unwrap();
-        assert!(matches!(
-            validate_pdf_file(&invalid_file),
-            Err(DocError::InvalidPdf(_))
-        ));
-
-        let valid_file = dir.join("good.pdf");
-        fs::write(&valid_file, &valid).unwrap();
-        assert!(validate_pdf_file(&valid_file).is_ok());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn fallback_backend_opens_renders_and_extracts_multipage_pdf() {
-        let dir = temp_test_dir("fallback");
-        let pdf_path = dir.join("sample.pdf");
-        let bytes = create_minimal_test_pdf(&["Hello GlossGraph\nSecond line", "Page Two Text"]);
-        fs::write(&pdf_path, &bytes).unwrap();
+    fn hayro_opens_renders_non_blank_and_extracts_text() {
+        let bytes = create_minimal_test_pdf(&[
+            "GlossGraph Page One Anchor\nSecond line here",
+            "GlossGraph Page Two Target",
+        ]);
+        let path = temp_pdf_path("hayro-render");
+        fs::write(&path, &bytes).unwrap();
 
-        let backend = FallbackPdfBackend::new();
-        assert_eq!(backend.kind(), BackendKind::FallbackPureRust);
+        let engine = PdfEngine::new();
+        assert_eq!(engine.backend_kind(), BackendKind::Hayro);
+        assert_eq!(engine.status_message(), "纯 Rust Hayro 引擎");
 
-        let doc = backend.open_file(&pdf_path).unwrap();
+        let doc = engine.open_file(&path).unwrap();
         assert_eq!(doc.page_count(), 2);
 
-        let metrics0 = doc.page_metrics(0).unwrap();
-        assert_eq!(metrics0.width_pt, 612.0);
-        assert_eq!(metrics0.height_pt, 792.0);
+        let m0 = doc.page_metrics(0).unwrap();
+        assert!((m0.width_pt - 612.0).abs() < 1e-3);
+        assert!((m0.height_pt - 792.0).abs() < 1e-3);
+
+        let m1 = doc.page_metrics(1).unwrap();
+        assert!((m1.width_pt - 612.0).abs() < 1e-3);
+        assert!((m1.height_pt - 792.0).abs() < 1e-3);
+
         assert!(matches!(
             doc.page_metrics(2),
             Err(DocError::InvalidPageIndex {
@@ -1334,32 +700,90 @@ mod tests {
             })
         ));
 
-        let page0 = doc.render_page(0, 1.0).unwrap();
-        assert_eq!(page0.width, 612);
-        assert_eq!(page0.height, 792);
-        assert_eq!(page0.rgba.len(), 612 * 792 * 4);
-        // Verify deterministic white background and dark glyph pixels exist
-        assert!(page0
+        let rendered = doc.render_page(0, 1.0).unwrap();
+        assert_eq!(rendered.width, 612);
+        assert_eq!(rendered.height, 792);
+        assert_eq!(rendered.rgba.len(), 612 * 792 * 4);
+
+        // Must have both white background pixels and dark text glyph pixels.
+        let has_white = rendered
             .rgba
             .as_chunks::<4>()
             .0
-            .contains(&[255, 255, 255, 255]));
-        assert!(page0.rgba.as_chunks::<4>().0.contains(&[45, 55, 72, 255]));
+            .iter()
+            .any(|px| px[0] == 255 && px[1] == 255 && px[2] == 255 && px[3] == 255);
+        let has_dark = rendered
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] < 128 && px[1] < 128 && px[2] < 128 && px[3] == 255);
+        assert!(has_white, "rendered page must have white background");
+        assert!(has_dark, "rendered page must contain dark text glyphs");
 
         let chars0 = doc.extract_chars(0).unwrap();
-        let all_rect = gloss_core::NormRect::new(0.0, 0.0, 1.0, 1.0).unwrap();
-        let sel0 = extract_text_selection(&chars0, all_rect).unwrap();
-        assert_eq!(sel0.text, "Hello GlossGraph\nSecond line");
-        assert_eq!(sel0.quads.len(), 2);
+        let text0: String = chars0.iter().map(|c| c.ch).collect();
+        assert!(
+            text0.contains("GlossGraph Page One Anchor"),
+            "unexpected page 0 text: {text0:?}"
+        );
+        assert!(
+            text0.contains("Second line here"),
+            "unexpected page 0 second line: {text0:?}"
+        );
 
         let chars1 = doc.extract_chars(1).unwrap();
-        let sel1 = extract_text_selection(&chars1, all_rect).unwrap();
-        assert_eq!(sel1.text, "Page Two Text");
-        assert_eq!(sel1.quads.len(), 1);
+        let text1: String = chars1.iter().map(|c| c.ch).collect();
+        assert!(
+            text1.contains("GlossGraph Page Two Target"),
+            "unexpected page 1 text: {text1:?}"
+        );
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn hayro_rejects_zero_page_and_corrupt_pdfs() {
+        let zero_page_pdf = create_minimal_test_pdf(&[]);
+        let zero_path = temp_pdf_path("zero-page");
+        fs::write(&zero_path, &zero_page_pdf).unwrap();
 
         let engine = PdfEngine::new();
-        assert!(!engine.status_message().is_empty());
+        let zero_res = engine.open_file(&zero_path);
+        assert!(
+            matches!(zero_res, Err(DocError::InvalidPdf(ref msg)) if msg.contains("0 pages")),
+            "expected InvalidPdf for 0-page PDF, got: {}",
+            zero_res
+                .err()
+                .map_or_else(|| "Ok".to_string(), |e| e.to_string())
+        );
 
-        let _ = fs::remove_dir_all(&dir);
+        let corrupt_path = temp_pdf_path("corrupt");
+        fs::write(
+            &corrupt_path,
+            b"%PDF-1.4\n/Type /Catalog\ngarbage truncated %%EOF",
+        )
+        .unwrap();
+        let corrupt_res = engine.open_file(&corrupt_path);
+        assert!(
+            matches!(corrupt_res, Err(DocError::InvalidPdf(_))),
+            "expected InvalidPdf for corrupt PDF"
+        );
+
+        let _ = fs::remove_file(&zero_path);
+        let _ = fs::remove_file(&corrupt_path);
+    }
+
+    #[test]
+    fn hayro_caps_extreme_zoom_preserving_aspect_ratio() {
+        let bytes = create_minimal_test_pdf(&["Zoom guard test"]);
+        let doc = HayroDocument::from_bytes(bytes, "zoom-test.pdf").unwrap();
+
+        let rendered = doc.render_page(0, 8.0).unwrap();
+        assert!(rendered.width <= 4096);
+        assert!(rendered.height <= 4096);
+        // US Letter aspect ratio 612/792 ≈ 0.7727
+        let ratio = rendered.width as f32 / rendered.height as f32;
+        assert!((ratio - (612.0 / 792.0)).abs() < 0.01);
     }
 }

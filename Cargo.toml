@@ -29,7 +29,7 @@ crossbeam-channel = "0.5.17"
 blake3 = "1.8.9"
 lru = "0.19.2"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
-libloading = "0.9.1"
+hayro = { version = "0.10.0", features = ["embed-fonts", "embed-cmaps"] }
 egui = "0.38.0"
 egui-wgpu = "0.38.0"
 wgpu = "30.0"

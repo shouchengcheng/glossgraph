@@ -1,6 +1,6 @@
 //! Headless-testable application controller orchestrating core state, graph indices, storage, and doc workers.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ use gloss_core::{
 };
 use gloss_doc::{
     load_blob_rgba, CancellationToken, DocError, DocRequest, DocResponse, DocWorkerPool,
+    PageMetrics,
 };
 use gloss_graph::{
     compute_forest_layout, suggest_child_position, ForestIndex, LayoutConfig, LinkIndex,
@@ -159,7 +160,10 @@ pub struct AppController {
     pub blob_dir: PathBuf,
     pub active_doc_id: Option<DocumentId>,
     pub active_page_idx: u32,
+    pub doc_page_metrics: HashMap<DocumentId, Vec<PageMetrics>>,
+    pub fit_to_width: bool,
     pub zoom: f32,
+    pub render_scale: f32,
     pub active_render_cancel: Option<CancellationToken>,
     pub pending_page_texture: Option<PendingTextureUpdate>,
     pub pending_region_textures: Vec<PendingRegionTexture>,
@@ -170,6 +174,7 @@ pub struct AppController {
     pub status_undoable: bool,
     pub open_requested_doc_ids: HashSet<DocumentId>,
     loaded_doc_ids: HashSet<DocumentId>,
+    last_requested_render_key: Option<(DocumentId, u32, u32)>,
     pending_doc_tasks: usize,
     waiting_active_page_render: bool,
     pending_render_retry: bool,
@@ -216,7 +221,10 @@ impl AppController {
             blob_dir,
             active_doc_id: None,
             active_page_idx: 0,
+            doc_page_metrics: HashMap::new(),
+            fit_to_width: true,
             zoom: 1.0,
+            render_scale: 1.0,
             active_render_cancel: None,
             pending_page_texture: None,
             pending_region_textures: Vec::new(),
@@ -227,6 +235,7 @@ impl AppController {
             status_undoable: false,
             open_requested_doc_ids: HashSet::new(),
             loaded_doc_ids: HashSet::new(),
+            last_requested_render_key: None,
             pending_doc_tasks: 0,
             waiting_active_page_render: false,
             pending_render_retry: false,
@@ -271,6 +280,22 @@ impl AppController {
             1.0
         };
         (clamped * 1000.0).round().max(1.0) as u32
+    }
+
+    /// Returns the clamped physical render scale used for background page rasterization.
+    #[must_use]
+    pub fn effective_render_scale(&self) -> f32 {
+        if self.render_scale.is_finite() {
+            self.render_scale.clamp(0.25, 6.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Returns the quantized physical render scale (thousandths) for the active reader page.
+    #[must_use]
+    pub fn render_scale_thousandths(&self) -> u32 {
+        Self::zoom_to_thousandths(self.effective_render_scale())
     }
 
     /// Returns the quantized zoom level (thousandths) for the active reader zoom.
@@ -439,7 +464,45 @@ impl AppController {
                     1.0
                 };
                 if (self.zoom - clamped).abs() > 1.0e-4 {
+                    let prev_zoom = if self.zoom.is_finite() && self.zoom > 1.0e-4 {
+                        self.zoom
+                    } else {
+                        1.0
+                    };
                     self.zoom = clamped;
+                    self.render_scale =
+                        (self.effective_render_scale() * (clamped / prev_zoom)).clamp(0.25, 6.0);
+                    if let Some(doc_id) = self.active_doc_id {
+                        self.request_active_page_render_or_open(doc_id);
+                    }
+                }
+            }
+            UiIntent::SetFitToWidth(enabled) => {
+                if self.fit_to_width != enabled {
+                    self.fit_to_width = enabled;
+                    if !enabled {
+                        self.render_scale = self.zoom.clamp(0.25, 6.0);
+                    }
+                    if let Some(doc_id) = self.active_doc_id {
+                        self.request_active_page_render_or_open(doc_id);
+                    }
+                }
+            }
+            UiIntent::RequestRenderScale { scale } => {
+                let clamped = if scale.is_finite() {
+                    scale.clamp(0.25, 6.0)
+                } else {
+                    1.0
+                };
+                let next_t = Self::zoom_to_thousandths(clamped);
+                let current_t = self.render_scale_thousandths();
+                let needs_render = current_t != next_t
+                    || self.active_doc_id.is_some_and(|doc_id| {
+                        self.last_requested_render_key
+                            != Some((doc_id, self.active_page_idx, next_t))
+                    });
+                self.render_scale = clamped;
+                if needs_render {
                     if let Some(doc_id) = self.active_doc_id {
                         self.request_active_page_render_or_open(doc_id);
                     }
@@ -767,10 +830,18 @@ impl AppController {
                     path,
                     title,
                     page_count,
+                    page_metrics,
                     fingerprint,
                     backend: _,
                 } => {
                     self.pending_doc_tasks = self.pending_doc_tasks.saturating_sub(1);
+                    if page_count == 0 || page_metrics.is_empty() {
+                        if let Some(id) = doc_id {
+                            self.open_requested_doc_ids.remove(&id);
+                        }
+                        self.set_status("无法打开文档：PDF 页数为 0 或内容已损坏", false);
+                        continue;
+                    }
                     let path_str = path.to_string_lossy().into_owned();
                     let existing_id = doc_id
                         .and_then(|id| self.state.snapshot().documents.get(&id).map(|doc| doc.id))
@@ -801,6 +872,7 @@ impl AppController {
 
                         self.open_requested_doc_ids.insert(existing_id);
                         self.loaded_doc_ids.insert(existing_id);
+                        self.doc_page_metrics.insert(existing_id, page_metrics);
                         if self.active_doc_id.is_none() {
                             self.active_doc_id = Some(existing_id);
                             self.active_page_idx = 0;
@@ -833,6 +905,7 @@ impl AppController {
                                 if let Some(new_doc_id) = registered_id {
                                     self.open_requested_doc_ids.insert(new_doc_id);
                                     self.loaded_doc_ids.insert(new_doc_id);
+                                    self.doc_page_metrics.insert(new_doc_id, page_metrics);
                                     self.active_doc_id = Some(new_doc_id);
                                     self.active_page_idx = 0;
                                     self.focused_anchor_id = None;
@@ -857,7 +930,7 @@ impl AppController {
                 } => {
                     if self.active_doc_id == Some(doc_id)
                         && self.active_page_idx == page_idx
-                        && zoom_thousandths == self.zoom_thousandths()
+                        && zoom_thousandths == self.render_scale_thousandths()
                     {
                         self.waiting_active_page_render = false;
                         self.pending_page_texture = Some(PendingTextureUpdate {
@@ -993,6 +1066,10 @@ impl AppController {
                         && error.contains("no characters matched")
                     {
                         self.set_status("所选区域未检测到可选中文本", false);
+                    } else if context.starts_with("open_document(")
+                        && (error.contains("0 pages") || error.contains("invalid PDF"))
+                    {
+                        self.set_status("无法打开文档：PDF 页数为 0 或内容已损坏", false);
                     } else {
                         self.set_status(format!("操作失败（{context}）：{error}"), false);
                     }
@@ -1092,12 +1169,21 @@ impl AppController {
         page_tex: Option<PageTextureView>,
         region_tex: Option<RegionPreview<'a>>,
     ) -> UiViewModel<'a> {
+        let active_page_size_pt = self.active_doc_id.and_then(|doc_id| {
+            self.doc_page_metrics
+                .get(&doc_id)
+                .and_then(|metrics| metrics.get(self.active_page_idx as usize))
+                .map(|m| [m.width_pt, m.height_pt])
+        });
+
         UiViewModel {
             snapshot: self.state.snapshot(),
             forest: &self.forest,
             link_index: &self.link_index,
             active_doc_id: self.active_doc_id,
             active_page_idx: self.active_page_idx,
+            active_page_size_pt,
+            fit_to_width: self.fit_to_width,
             zoom: self.zoom,
             active_page_texture: page_tex,
             region_preview: region_tex,
@@ -1155,14 +1241,18 @@ impl AppController {
         }
         let cancel = CancellationToken::new();
         self.active_render_cancel = Some(cancel.clone());
+        let scale = self.effective_render_scale();
+        let scale_thousandths = Self::zoom_to_thousandths(scale);
 
         match self.docs.try_submit(DocRequest::RenderPage {
             doc_id,
             page_idx: self.active_page_idx,
-            zoom: self.zoom,
+            zoom: scale,
             cancel,
         }) {
             Ok(()) => {
+                self.last_requested_render_key =
+                    Some((doc_id, self.active_page_idx, scale_thousandths));
                 self.waiting_active_page_render = true;
                 self.pending_render_retry = false;
             }
@@ -1397,6 +1487,125 @@ mod tests {
             Some("检测到循环挂载，已拒绝重挂")
         );
         assert!(!ctrl.status_undoable);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_zero_page_and_corrupt_pdf_without_registering_document() {
+        let dir = std::env::temp_dir().join(format!(
+            "gloss-ctrl-invalid-pdf-{}-{}",
+            std::process::id(),
+            DocumentId::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data_dir = dir.join("data");
+
+        let corrupt_pdf = dir.join("corrupt.pdf");
+        std::fs::write(&corrupt_pdf, b"not a valid pdf document").unwrap();
+
+        // Syntactically structured PDF whose /Pages tree has /Count 0 and /Kids [].
+        let zero_page_pdf = dir.join("zero_pages.pdf");
+        let zero_page_bytes = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n\
+xref\n0 3\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n\
+trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n109\n%%EOF\n";
+        std::fs::write(&zero_page_pdf, zero_page_bytes).unwrap();
+
+        let mut ctrl = AppController::open_with_debounce(&data_dir, 20).unwrap();
+
+        // 1. Corrupt PDF is strictly rejected with Chinese status and 0 registered docs.
+        ctrl.open_pdf_path(&corrupt_pdf);
+        wait_for(&mut ctrl, "corrupt PDF rejection status", |c| {
+            !c.has_pending_background_work()
+                && c.status_message
+                    .as_deref()
+                    .is_some_and(|s| s != "正在打开 PDF 文档…")
+        });
+        assert!(ctrl.state.snapshot().documents.is_empty());
+        assert!(ctrl.active_doc_id.is_none());
+        assert!(!ctrl.status_undoable);
+        assert_eq!(
+            ctrl.status_message.as_deref(),
+            Some("无法打开文档：PDF 页数为 0 或内容已损坏")
+        );
+
+        // 2. Zero-page PDF is strictly rejected with Chinese status and 0 registered docs.
+        ctrl.status_message = None;
+        ctrl.open_pdf_path(&zero_page_pdf);
+        wait_for(&mut ctrl, "zero-page PDF rejection status", |c| {
+            !c.has_pending_background_work()
+                && c.status_message
+                    .as_deref()
+                    .is_some_and(|s| s != "正在打开 PDF 文档…")
+        });
+        assert!(ctrl.state.snapshot().documents.is_empty());
+        assert!(ctrl.active_doc_id.is_none());
+        assert!(!ctrl.status_undoable);
+        assert_eq!(
+            ctrl.status_message.as_deref(),
+            Some("无法打开文档：PDF 页数为 0 或内容已损坏")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_render_scale_and_view_model_expose_page_metrics_and_fit_to_width() {
+        let dir = std::env::temp_dir().join(format!(
+            "gloss-ctrl-hidpi-{}-{}",
+            std::process::id(),
+            DocumentId::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data_dir = dir.join("data");
+        let pdf_path = dir.join("letter.pdf");
+        std::fs::write(&pdf_path, create_minimal_test_pdf(&["HiDPI Letter Page"])).unwrap();
+
+        let mut ctrl = AppController::open_with_debounce(&data_dir, 20).unwrap();
+        assert!(ctrl.fit_to_width);
+        assert!(ctrl.view_model(None, None).fit_to_width);
+
+        ctrl.open_pdf_path(&pdf_path);
+        wait_for(&mut ctrl, "initial letter.pdf open and 1x render", |c| {
+            c.state.snapshot().documents.len() == 1 && c.pending_page_texture.is_some()
+        });
+
+        let vm = ctrl.view_model(None, None);
+        assert!(vm.fit_to_width);
+        assert_eq!(vm.active_page_size_pt, Some([612.0, 792.0]));
+
+        let base_tex = ctrl.pending_page_texture.take().unwrap();
+        assert_eq!(base_tex.zoom_thousandths, 1000);
+        assert!(base_tex.width > 0 && base_tex.height > 0);
+
+        ctrl.handle_intent(UiIntent::RequestRenderScale { scale: 2.0 });
+        wait_for(&mut ctrl, "2x HiDPI render", |c| {
+            c.pending_page_texture
+                .as_ref()
+                .is_some_and(|t| t.zoom_thousandths == 2000)
+        });
+
+        let hidpi_tex = ctrl.pending_page_texture.take().unwrap();
+        assert_eq!(hidpi_tex.zoom_thousandths, 2000);
+        assert!(
+            hidpi_tex.width.abs_diff(base_tex.width * 2) <= 2,
+            "expected ~2x width: base={} hidpi={}",
+            base_tex.width,
+            hidpi_tex.width
+        );
+        assert!(
+            hidpi_tex.height.abs_diff(base_tex.height * 2) <= 2,
+            "expected ~2x height: base={} hidpi={}",
+            base_tex.height,
+            hidpi_tex.height
+        );
+
+        ctrl.handle_intent(UiIntent::SetFitToWidth(false));
+        assert!(!ctrl.view_model(None, None).fit_to_width);
+        ctrl.handle_intent(UiIntent::SetFitToWidth(true));
+        assert!(ctrl.view_model(None, None).fit_to_width);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

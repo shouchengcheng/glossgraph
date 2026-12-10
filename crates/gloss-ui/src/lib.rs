@@ -18,10 +18,11 @@ pub use text_shaper::{TextMetrics, TextShaper};
 pub use theme::{apply_theme, install_cjk_fallback_fonts};
 pub use toast::{ToastKind, ToastMessage, ToastState, DEFAULT_TOAST_DURATION_SECS};
 pub use view_model::{
-    anchor_pulse_intensity, norm_rect_to_screen, screen_rect_to_norm, screen_to_world,
-    truncate_preview, world_to_screen, ActiveNodeDrag, AnchorPulse, PageTextureView,
-    PendingReaderSelection, ReaderToolMode, RegionPreview, UiIntent, UiLocalState, UiViewModel,
-    ANCHOR_PULSE_DURATION_SECS,
+    anchor_pulse_intensity, compute_reader_page_layout, norm_rect_to_screen, screen_rect_to_norm,
+    screen_to_world, truncate_preview, world_to_screen, ActiveNodeDrag, AnchorPulse,
+    PageTextureView, PendingReaderSelection, ReaderPageLayout, ReaderToolMode, RegionPreview,
+    UiIntent, UiLocalState, UiViewModel, ANCHOR_PULSE_DURATION_SECS, DEFAULT_PAGE_SIZE_PT,
+    MIN_READER_PAGE_WIDTH_PT, READER_HORIZONTAL_MARGIN_PT,
 };
 
 /// Projects `vm` onto the root `egui::Context` and collects user intents for this frame.
@@ -251,6 +252,8 @@ mod tests {
             link_index: &empty_links,
             active_doc_id: None,
             active_page_idx: 0,
+            active_page_size_pt: None,
+            fit_to_width: true,
             zoom: 1.0,
             active_page_texture: None,
             region_preview: None,
@@ -376,6 +379,8 @@ mod tests {
             link_index: &links,
             active_doc_id: Some(doc_id),
             active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 842.0]),
+            fit_to_width: true,
             zoom: 1.0,
             active_page_texture: Some(PageTextureView {
                 texture_id: egui::TextureId::User(1),

@@ -14,6 +14,76 @@ pub const DEFAULT_PAN_OFFSET: egui::Vec2 = egui::vec2(48.0, 48.0);
 /// Duration of the anchor jump highlight pulse animation in seconds.
 pub const ANCHOR_PULSE_DURATION_SECS: f64 = 1.2;
 
+/// Horizontal breathing margin on each side of the PDF page in logical points (`theme::SPACE_XL`).
+pub const READER_HORIZONTAL_MARGIN_PT: f32 = 24.0;
+
+/// Minimum logical width of a rendered PDF page in points.
+pub const MIN_READER_PAGE_WIDTH_PT: f32 = 160.0;
+
+/// A4 fallback page size in PDF points `[width_pt, height_pt]` used before document metrics arrive.
+pub const DEFAULT_PAGE_SIZE_PT: [f32; 2] = [595.0, 842.0];
+
+/// Computed logical layout size and physical rasterization scale for the active PDF page.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReaderPageLayout {
+    pub logical_size: egui::Vec2,
+    pub render_scale: f32,
+}
+
+/// Computes the logical PDF page size and physical HiDPI rasterization scale.
+#[must_use]
+pub fn compute_reader_page_layout(
+    pane_width: f32,
+    page_size_pt: [f32; 2],
+    fit_to_width: bool,
+    zoom: f32,
+    pixels_per_point: f32,
+) -> ReaderPageLayout {
+    let [page_width_pt, page_height_pt] = if page_size_pt[0].is_finite()
+        && page_size_pt[0] > 1.0
+        && page_size_pt[1].is_finite()
+        && page_size_pt[1] > 1.0
+    {
+        page_size_pt
+    } else {
+        DEFAULT_PAGE_SIZE_PT
+    };
+
+    let safe_zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+
+    let safe_ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+
+    let safe_pane_width = if pane_width.is_finite() {
+        pane_width
+    } else {
+        MIN_READER_PAGE_WIDTH_PT + 2.0 * READER_HORIZONTAL_MARGIN_PT
+    };
+
+    let available_w =
+        (safe_pane_width - 2.0 * READER_HORIZONTAL_MARGIN_PT).max(MIN_READER_PAGE_WIDTH_PT);
+    let logical_w = if fit_to_width {
+        available_w * safe_zoom
+    } else {
+        page_width_pt * safe_zoom
+    };
+    let aspect = page_height_pt / page_width_pt;
+    let logical_h = (logical_w * aspect).max(1.0);
+    let render_scale = ((logical_w / page_width_pt) * safe_ppp).clamp(0.25, 6.0);
+
+    ReaderPageLayout {
+        logical_size: egui::vec2(logical_w, logical_h),
+        render_scale,
+    }
+}
+
 /// Active pointer tool mode in the PDF reader pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ReaderToolMode {
@@ -97,6 +167,8 @@ pub struct UiViewModel<'a> {
     pub link_index: &'a LinkIndex,
     pub active_doc_id: Option<DocumentId>,
     pub active_page_idx: u32,
+    pub active_page_size_pt: Option<[f32; 2]>,
+    pub fit_to_width: bool,
     pub zoom: f32,
     pub active_page_texture: Option<PageTextureView>,
     pub region_preview: Option<RegionPreview<'a>>,
@@ -120,6 +192,10 @@ pub enum UiIntent {
     SelectDocument(DocumentId),
     SetPage(u32),
     SetZoom(f32),
+    SetFitToWidth(bool),
+    RequestRenderScale {
+        scale: f32,
+    },
     ExtractTextExcerpt {
         doc_id: DocumentId,
         page_idx: u32,
@@ -233,6 +309,9 @@ pub struct UiLocalState {
     pub new_standalone_title: String,
     pub link_target_card_id: Option<CardId>,
     pub link_label_draft: String,
+    pub last_requested_render_scale: Option<f32>,
+    pub last_reader_pane_width: Option<f32>,
+    pub last_reader_resize_time_secs: Option<f64>,
 }
 
 impl Default for UiLocalState {
@@ -264,6 +343,9 @@ impl Default for UiLocalState {
             new_standalone_title: String::new(),
             link_target_card_id: None,
             link_label_draft: String::new(),
+            last_requested_render_scale: None,
+            last_reader_pane_width: None,
+            last_reader_resize_time_secs: None,
         }
     }
 }
@@ -683,5 +765,131 @@ mod tests {
         assert_eq!(truncate_preview("中文测试文本截断", 4), "中文测…");
         assert_eq!(truncate_preview("abc", 0), "");
         assert_eq!(truncate_preview("abc", 1), "…");
+    }
+
+    #[test]
+    fn fit_to_width_layout_respects_24pt_margins_aspect_ratio_and_hidpi_scale() {
+        let layout = compute_reader_page_layout(648.0, [612.0, 792.0], true, 1.0, 2.0);
+        assert!((layout.logical_size.x - 600.0).abs() < 1e-4);
+        let expected_h = 600.0 * (792.0 / 612.0);
+        assert!((layout.logical_size.y - expected_h).abs() < 1e-3);
+        let expected_scale = (600.0 / 612.0) * 2.0;
+        assert!((layout.render_scale - expected_scale).abs() < 1e-4);
+
+        // Manual absolute scale mode ignores pane width
+        let manual = compute_reader_page_layout(648.0, [612.0, 792.0], false, 1.5, 2.0);
+        assert!((manual.logical_size.x - 918.0).abs() < 1e-4);
+        assert!((manual.logical_size.y - 1188.0).abs() < 1e-3);
+        assert!((manual.render_scale - 3.0).abs() < 1e-4);
+
+        // Narrow pane clamps to MIN_READER_PAGE_WIDTH_PT and invalid metrics fall back to A4
+        let fallback = compute_reader_page_layout(100.0, [f32::NAN, 0.0], true, f32::NAN, -1.0);
+        assert!((fallback.logical_size.x - MIN_READER_PAGE_WIDTH_PT).abs() < 1e-4);
+        let expected_a4_h =
+            MIN_READER_PAGE_WIDTH_PT * (DEFAULT_PAGE_SIZE_PT[1] / DEFAULT_PAGE_SIZE_PT[0]);
+        assert!((fallback.logical_size.y - expected_a4_h).abs() < 1e-3);
+    }
+
+    #[test]
+    fn divider_resize_updates_layout_and_requests_new_render_scale() {
+        use gloss_core::{DocumentFingerprint, DomainEvent};
+        use gloss_graph::LinkIndex;
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let mut state = WorkspaceState::new();
+        let doc_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "适宽测试文档".to_owned(),
+                file_path: "/tmp/fit.pdf".to_owned(),
+                page_count: 3,
+                fingerprint: DocumentFingerprint {
+                    file_size: 256,
+                    head_tail_blake3: "fit_hash".to_owned(),
+                },
+                now_ms: 1,
+            })
+            .unwrap();
+        let doc_id = match &doc_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+
+        let forest = ForestIndex::new();
+        let links = LinkIndex::new();
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            active_page_idx: 0,
+            active_page_size_pt: Some([612.0, 792.0]),
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            region_preview: None,
+            focused_anchor_id: None,
+            selected_card_id: None,
+            selected_node_id: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let mut local = UiLocalState::new();
+        let run_pane = |width: f32, time_secs: f64, local: &mut UiLocalState| -> Vec<UiIntent> {
+            let mut intents = Vec::new();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(width, 800.0),
+                )),
+                time: Some(time_secs),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                crate::reader_pane::render_reader_pane(ui, &vm, local, &mut intents);
+            });
+            out.drop_without_applying_deltas();
+            intents
+        };
+
+        // Initial render at pane width 548.0 -> logical width 500.0 -> immediate RequestRenderScale
+        let first_intents = run_pane(548.0, 1.0, &mut local);
+        let first_scale = first_intents
+            .iter()
+            .find_map(|intent| match intent {
+                UiIntent::RequestRenderScale { scale } => Some(*scale),
+                _ => None,
+            })
+            .expect("initial render must request crisp render scale");
+        let expected_first = compute_reader_page_layout(548.0, [612.0, 792.0], true, 1.0, 1.0);
+        assert!((first_scale - expected_first.render_scale).abs() < 1e-4);
+
+        // Resize divider to 748.0: during active drag (<80ms), debounce suppresses immediate spam
+        let during_drag_intents = run_pane(748.0, 1.02, &mut local);
+        assert!(
+            !during_drag_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::RequestRenderScale { .. })),
+            "active divider drag should debounce render requests"
+        );
+
+        // After quiet window (>80ms), emits RequestRenderScale with higher scale for 748.0 width
+        let settled_intents = run_pane(748.0, 1.15, &mut local);
+        let second_scale = settled_intents
+            .iter()
+            .find_map(|intent| match intent {
+                UiIntent::RequestRenderScale { scale } => Some(*scale),
+                _ => None,
+            })
+            .expect("settled divider resize must emit updated RequestRenderScale");
+        let expected_second = compute_reader_page_layout(748.0, [612.0, 792.0], true, 1.0, 1.0);
+        assert!((second_scale - expected_second.render_scale).abs() < 1e-4);
+        assert!(second_scale > first_scale);
     }
 }

@@ -157,7 +157,6 @@ impl GlossDesktopApp {
         if let Some(pending) = self.controller.pending_page_texture.take() {
             if self.controller.active_doc_id == Some(pending.doc_id)
                 && self.controller.active_page_idx == pending.page_idx
-                && self.controller.zoom_thousandths() == pending.zoom_thousandths
             {
                 let image = egui::ColorImage::from_rgba_unmultiplied(
                     [pending.width as usize, pending.height as usize],
@@ -198,14 +197,12 @@ impl eframe::App for GlossDesktopApp {
         self.controller.request_region_preview_if_needed();
         self.upload_pending_textures(&ctx);
 
-        let active_zoom_t = self.controller.zoom_thousandths();
         let page_tex_view =
             self.active_page_tex
                 .as_ref()
-                .and_then(|(doc_id, page_idx, zoom_t, handle)| {
+                .and_then(|(doc_id, page_idx, _zoom_t, handle)| {
                     if self.controller.active_doc_id == Some(*doc_id)
                         && self.controller.active_page_idx == *page_idx
-                        && *zoom_t == active_zoom_t
                     {
                         let size = handle.resolution();
                         Some(PageTextureView::new(
@@ -319,6 +316,29 @@ mod tests {
         out.drop_without_applying_deltas();
         assert!(app.controller().pending_page_texture.is_none());
         assert!(app.controller().pending_region_textures.is_empty());
+        assert!(
+            app.active_page_tex.is_some(),
+            "active page texture must be uploaded"
+        );
+
+        // Changing render_scale (e.g. during divider drag) must NOT drop or blank out active_page_tex.
+        app.controller_mut()
+            .handle_intent(UiIntent::RequestRenderScale { scale: 1.75 });
+        let resize_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.15),
+                ..Default::default()
+            },
+            |ui| {
+                app.ui(ui, &mut frame);
+            },
+        );
+        resize_out.drop_without_applying_deltas();
+        assert!(
+            app.active_page_tex.is_some(),
+            "existing texture must remain visible while higher-DPI render is in flight"
+        );
 
         // Create two standalone cards and verify Cmd/Ctrl+Z triggers exactly ONE Undo (no double-undo).
         app.controller_mut()
