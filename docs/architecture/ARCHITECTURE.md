@@ -1,0 +1,106 @@
+# GlossGraph 整体架构设计文档（Option B：纯 Rust 原生方案）
+
+> **文档路径**：`docs/architecture/ARCHITECTURE.md`  
+> **架构路线**：纯 Rust 原生桌面应用（Native GUI + `wgpu` + `cosmic-text` + PDFium + SQLite WAL）  
+> **目标平台**：Windows / Linux / macOS（专注 PC 键鼠精读场景）
+
+---
+
+## 1. 架构目标与核心原则
+
+GlossGraph 的本质是一个**双视图空间索引与有向属性图（Directed Property Graph）的实时同步引擎**。选择纯 Rust 原生方案旨在实现：
+- **极低内存驻留**：空闲内存控制在 $30\text{–}60\text{ MB}$，无 WebView 多进程开销。
+- **零 IPC 渲染管线**：PDF 渲染帧与脑图画布均由 Rust 直接通过 `wgpu` 上传至 GPU 显存，交互延迟 $< 1\text{ ms}$，大文档翻页与千级节点脑图缩放稳定维持 60 FPS（$\le 16.6\text{ ms/frame}$）。
+- **单一事实来源（SSOT）**：所有文档锚点、知识卡片、脑图节点与双链关系均由 `gloss-core` 统一管理，确保持久化与视图状态强一致。
+
+---
+
+## 2. 仓库与 Workspace 目录结构
+
+```text
+glossgraph/
+├── AGENTS.md                        # 开发边界、架构红线与强制变更回溯规范
+├── Cargo.toml                       # Workspace 根配置
+├── docs/
+│   ├── architecture/                # 【架构文档专属目录】
+│   │   ├── ARCHITECTURE.md          # 本文档：整体架构设计
+│   │   └── adr/                     # 架构决策记录 (Architecture Decision Records)
+│   └── changes/                     # 【功能变更回溯目录】
+│       ├── TEMPLATE.md              # 标准功能变更文档模板
+│       └── YYYYMMDD-NNN-*.md        # 按时间线归档的每次功能变更记录
+├── crates/
+│   ├── gloss-core/                  # 核心领域模型、Command/Event、Undo/Redo 栈（零 UI/IO 依赖）
+│   ├── gloss-storage/               # SQLite WAL 持久化、FTS5 全文检索、Schema 迁移
+│   ├── gloss-doc/                   # PDFium FFI 封装、坐标归一化、LRU 瓦片缓存、区域截图
+│   ├── gloss-graph/                 # 脑图森林布局算法、双链邻接表索引、DAG 防环校验
+│   └── gloss-ui/                    # 原生 GUI (egui/iced) + wgpu 自定义渲染管线 + cosmic-text 排版
+└── apps/
+    └── gloss-app/                   # 桌面端可执行入口、窗口事件循环、多线程 Runtime 装配
+```
+
+---
+
+## 3. 核心领域模型与数学抽象（`gloss-core`）
+
+为彻底解耦“原文阅读”、“知识卡片”与“脑图排版”，核心实体采用 `UUIDv7` 标识，构成三层关系拓扑：
+
+```text
+Document (1) ──< (N) Anchor (N) >── (1) Card (1) ──< (N) MindMapNode
+                                          │
+                                          └── (M:N) BidirectionalLink (有向边集合)
+```
+
+### 3.1 归一化文档坐标系（`Anchor`）
+- 每页文档抽象为离散页帧 $P_i$，页内坐标全部归一化至 $[0, 1] \times [0, 1]$，彻底消除跨设备 DPI 与缩放比例漂移。
+- **文本摘录锚点**：`(doc_id, page_idx, char_start, char_end, quad_points: Vec<NormQuad>)`。
+- **区域摘录锚点**：`(doc_id, page_idx, norm_rect: NormRect, image_blob_hash)`。
+
+### 3.2 知识卡片与双链（`Card` & `Edge`）
+- **Card**：承载摘录原文（只读快照）、用户 Markdown 批注、标签及来源锚点引用。
+- **BidirectionalLink**：在内存中维护双向邻接表（`outgoing: HashMap<CardId, Vec<Edge>>` 与 `incoming: HashMap<CardId, Vec<Edge>>`），实现 $O(1)$ 复杂度的正链与反链查询。
+
+### 3.3 脑图森林（`MindMapNode`）
+- 脑图本质为**森林（Forest）**数据结构（多棵有根树），节点仅持有 `CardId` 引用、`parent_id`、局部坐标 $(x, y)$ 及折叠状态。
+- 删除脑图节点默认仅移除拓扑引用，不销毁底层 `Card` 与原文 `Anchor`。
+
+---
+
+## 4. 渲染与并发管线（`gloss-doc` & `gloss-ui`）
+
+### 4.1 线程模型与零拷贝数据流
+```text
+[UI 主线程 (winit + wgpu + egui/iced)]
+   │  1. 发送 RenderRequest(doc_id, page, zoom, cancel_token) -> 有界队列 (cap=16)
+   ▼
+[Document Worker 线程池 (gloss-doc / PDFium)]
+   │  2. 渲染 RGBA 瓦片至内存缓冲区，封装为 Arc<[u8]>
+   │  3. 写入受控 LRU 缓存 (硬上限 256 MB)
+   ▼
+[UI 主线程纹理上传队列]
+   │  4. 直接通过 wgpu::Queue::write_texture 上传至显存（零序列化）
+   │  5. 同一 RenderPass 内合成：文档页面纹理 + 高亮/选区矢量层 + 无限画布脑图
+```
+
+### 4.2 文本排版与 CJK/IME 处理
+- 借助 `cosmic-text` 处理跨平台 CJK 字体回退、复杂断行与富文本渲染。
+- 在 `gloss-ui` 中集中封装平台 IME（输入法候选框位置同步）与剪贴板交互，确保 Windows/Linux/macOS 下的中文批注输入体验一致。
+
+---
+
+## 5. 持久化与文件自愈设计（`gloss-storage`）
+
+- **存储引擎**：单文件 SQLite 数据库，强制开启 `PRAGMA journal_mode = WAL;` 与 `PRAGMA synchronous = NORMAL;`，保障读写并发不阻塞。
+- **全文检索**：使用 SQLite `FTS5` 虚拟表对卡片内容、批注与摘录文本建立倒排索引，支持毫秒级跨书检索。
+- **防抖落盘**：脑图拖拽等高频写操作先更新内存状态，通过后台异步通道聚合，经 $300\text{ ms}$ 防抖窗口后以单次事务批量刷盘。
+- **文件指纹自愈**：导入文档时计算文件大小与头尾各 $64\text{ KB}$ 的 `BLAKE3` 哈希作为文件指纹。当本地 PDF 被移动或重命名导致路径失效时，支持重新指定目录并通过指纹自动恢复所有历史摘录锚点。
+
+---
+
+## 6. 失效模式与防御边界（FMEA）
+
+| 潜在故障点 | 触发条件 | 防御机制 |
+| :--- | :--- | :--- |
+| **渲染队列堆积 / OOM** | 用户高频滚轮快速翻阅千页扫描版 PDF | 有界通道（cap=16）+ 视口外任务 `CancellationToken` 自动丢弃 + $256\text{ MB}$ LRU 硬淘汰 |
+| **脑图非法环路** | 拖拽节点挂载至自身子树下 | `gloss-graph` 在提交事务前执行 O(depth) 祖先链检测，发现环路直接拒绝并回滚 |
+| **SQLite 写锁争用** | 高频拖拽节点同时触发自动保存 | 单一写者协程（Single-Writer Actor）串行化写事务 + 300ms 批量防抖 |
+| **PDFium FFI 异常** | 打开损坏或畸形 PDF 文件 | 严格隔离在 `gloss-doc` 边界层，前置文件魔数与结构校验，捕获错误并返回 `DocError` 降级提示 |
