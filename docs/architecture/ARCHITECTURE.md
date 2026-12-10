@@ -56,11 +56,11 @@ Document (1) ──< (N) Anchor (N) >── (1) Card (1) ──< (N) MindMapNode
 - **区域摘录锚点**：`(doc_id, page_idx, norm_rect: NormRect, image_blob_hash)`。
 
 ### 3.2 知识卡片与双链（`Card` & `Edge`）
-- **Card**：承载摘录原文（只读快照）、用户 Markdown 批注、标签及来源锚点引用。
-- **BidirectionalLink**：在内存中维护双向邻接表（`outgoing: HashMap<CardId, Vec<Edge>>` 与 `incoming: HashMap<CardId, Vec<Edge>>`），实现 $O(1)$ 复杂度的正链与反链查询。
+- **Card**：承载显式标题（`title`，支持就地编辑）、5 组语义色板（`color`，与原文摘录高亮色双向同步）、摘录原文（只读快照）、用户 Markdown 批注、标签及 **`1 Card : N Anchors`** 锚点集合（主 `anchor_id` + 合并后的 `extra_anchor_ids`，持久化于 Schema v2 `card_anchors` 表）。
+- **BidirectionalLink**：在内存中维护双向邻接表（`outgoing: HashMap<CardId, Vec<Edge>>` 与 `incoming: HashMap<CardId, Vec<Edge>>`），实现 $O(1)$ 复杂度的正链与反链查询，并在脑图画布以跨分支虚线贝塞尔曲线可视化与拖拽建链。
 
 ### 3.3 脑图森林（`MindMapNode`）
-- 脑图本质为**森林（Forest）**数据结构（多棵有根树），节点仅持有 `CardId` 引用、`parent_id`、局部坐标 $(x, y)$ 及折叠状态。
+- 脑图本质为**森林（Forest）**数据结构（多棵有根树），节点仅持有 `CardId` 引用、`parent_id`、局部坐标 $(x, y)$ 及持久化折叠状态 `collapsed`；支持框选批处理（移动/改色/成组/批量移出）、卡片合并（原子撤销）、分支专注（Hoist）与跨分支折叠路径自动展开。
 - 删除脑图节点默认仅移除拓扑引用，不销毁底层 `Card` 与原文 `Anchor`。
 
 ---

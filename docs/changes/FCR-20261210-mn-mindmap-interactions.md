@@ -1,7 +1,7 @@
 # [FCR-20261210-mn-mindmap-interactions] MarginNote 核心脑图交互全量补全
 
 - **日期**：2026-12-10
-- **状态**：Draft
+- **状态**：Completed
 - **关联模块**：`gloss-core` / `gloss-storage` / `gloss-graph` / `gloss-ui` / `gloss-app`（`gloss-doc` 严格只读不改）
 
 ---
@@ -108,16 +108,21 @@
 ---
 
 ## 4. 验证记录（Verification）
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] `cargo test --workspace`
-- [ ] Phase 3 双重门禁审计（工程边界 + Apple HIG/60FPS 人体工程学）
-- **核心测试用例规划（待 Phase 2/3 执行填报）**：
-  1. `gloss-core`：卡片合并（`1 Card : N Anchors` + 链接重定向去重 + 原子 Undo/Redo）、成组、批量移动/改色（同步 `AnchorUpdated`）/删除、就地改标题、节点脱离、路径展开全部原子 Undo/Redo 单测。
-  2. `gloss-storage`：Schema `v1 -> v2` 幂等迁移、`title`/`color`/`card_anchors` 及 `collapsed` 持久化往返、`AnchorUpdated` 同步落盘集成测试。
-  3. `gloss-graph`：`descendant_count`、`ancestor_chain`、Hoist 作用域可见节点/边裁剪、`↑ ↓ ← →` 焦点漫游单测。
-  4. `gloss-ui`：Marquee 框选命中、`Shift` 合并目标检测、`Alt` 拖拽建链、双链虚线点击命中、就地编辑 `Enter`/`Esc`、数字键 `1`–`5`、`Space` 短按折叠 vs 拖拽平移、Hoist 面包屑与相机 `Ctrl+0` 适应全图/`Ctrl+1` 100% 无头测试。
-  5. `gloss-app`：端到端闭环集成测试覆盖卡片合并+撤销、成组+撤销、脑图改色同步 PDF 锚点、点击 PDF 锚点自动展开折叠祖先路径并聚焦、重启 SQLite Schema v2 完整恢复。
+- [x] `cargo fmt --all -- --check`（本地 & Windows CI 通过）
+- [x] `cargo clippy --workspace --all-targets -- -D warnings`（本地 & Windows CI 零警告通过）
+- [x] `cargo test --workspace`（本地 & Windows CI 全部通过：**96 passed, 0 failed, 0 ignored**）
+- [x] Phase 3 双重门禁审计（全库零 `unsafe`、`crates/gloss-ui` 零硬编码色/圆角、`crates/gloss-doc` 0 改动）
+- **各 Crate 测试结果**：
+  1. `gloss-core`（19 passed）：覆盖 `1 Card : N Anchors` 合并、链接重定向去重、`SetCardTitle`、`SetCardsColor` 同步 `AnchorUpdated`、成组、批量移/删、节点脱离、路径展开与全部原子 Undo/Redo。
+  2. `gloss-storage`（13 passed：3 unit + 10 integration）：覆盖 Schema `v1 -> v2` 磁盘幂等升级、`title`/`color`/`card_anchors`/`collapsed` 与 `AnchorUpdated` 持久化往返。
+  3. `gloss-doc`（16 passed：13 unit + 3 integration，0 改动零回归）。
+  4. `gloss-graph`（16 passed）：覆盖 `descendant_count`、`ancestor_chain`、Hoist 作用域裁剪与 `↑ ↓ ← →` 焦点漫游。
+  5. `gloss-ui`（23 passed）：覆盖 Marquee 框选命中、Fit-to-View 相机计算、三次贝塞尔虚线点击命中、全套快捷键（`1`–`5`、`Ctrl+G`、`Ctrl+Shift+F`、`Ctrl+L`、`Ctrl+Shift+D`、`F2`、`↑↓←→`、`Ctrl+0`/`Ctrl+1`、`Space` 短按折叠 vs 拖拽平移、分层 `Esc` 与输入聚焦让渡）。
+  6. `gloss-app`（9 passed：6 unit + 3 E2E integration）：覆盖端到端合并/成组/改色同步/折叠后点击 PDF 锚点自动展开祖先路径并聚焦/脱离/Schema v2 SQLite 重启恢复完整闭环。
+- **Windows 自动构建与 Releases 验证**：
+  - **Workflow Run**：https://github.com/shouchengcheng/glossgraph/actions/runs/48508344716 （`windows-latest` / `x86_64-pc-windows-msvc`，耗时 `3m9s`，全步骤通过）
+  - **Published Release**：https://github.com/shouchengcheng/glossgraph/releases/tag/latest （Tag: `latest`，基于提交 `6b76de3`）
+  - **产物**：`glossgraph-windows-x86_64.zip`（`10,516,148` bytes，纯 Rust 零 DLL）、`gloss-app-windows-x86_64.exe`（`24,413,696` bytes）、`SHA256SUMS.txt`（`193` bytes）。
 
 ## 5. 回溯与回滚指引（Rollback）
 本变更包含 SQLite Schema `v1 -> v2` 向前兼容迁移（新增可空列 `cards.title`/`cards.color` 与附加表 `card_anchors`）。如需回滚：
