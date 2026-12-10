@@ -124,6 +124,7 @@ fn render_selection_popover(
     ctx: &egui::Context,
     pane_rect: egui::Rect,
     sel: PendingReaderSelection,
+    selected_card_id: Option<gloss_core::CardId>,
     local: &mut UiLocalState,
     intents: &mut Vec<UiIntent>,
 ) {
@@ -218,6 +219,21 @@ fn render_selection_popover(
                         });
                         local.region_caption_draft.clear();
                         local.pending_reader_selection = None;
+                    }
+                    if let Some(target_card_id) = selected_card_id {
+                        if ui
+                            .button("设为标题")
+                            .on_hover_text("将选区文本设为当前选中节点标题")
+                            .clicked()
+                        {
+                            intents.push(UiIntent::ExtractTextAsNodeTitle {
+                                doc_id: sel.doc_id,
+                                page_idx: sel.page_idx,
+                                selection_rect: sel.norm_rect,
+                                target_card_id,
+                            });
+                            local.pending_reader_selection = None;
+                        }
                     }
                 });
 
@@ -655,7 +671,7 @@ pub fn render_reader_pane(
         });
 
     if let Some(sel) = local.pending_reader_selection {
-        render_selection_popover(&ctx, pane_rect, sel, local, intents);
+        render_selection_popover(&ctx, pane_rect, sel, vm.selected_card_id, local, intents);
     }
 
     render_reader_micro_pill(&ctx, pane_rect, vm, doc.page_count, intents);

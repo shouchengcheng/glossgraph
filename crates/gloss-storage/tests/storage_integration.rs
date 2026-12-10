@@ -5,8 +5,9 @@ use std::thread;
 use std::time::Duration;
 
 use gloss_core::{
-    AnnotationColor, AnnotationStyle, Card, CardId, CardLink, Command, DocumentFingerprint,
-    DocumentId, DomainEvent, LinkId, MindMapInsertSpec, NormQuad, NormRect, WorkspaceState,
+    AnchorId, AnchorPayload, AnnotationColor, AnnotationStyle, Card, CardId, CardLink, Command,
+    DocumentFingerprint, DocumentId, DomainEvent, LinkId, MindMapInsertSpec, MindMapNodeId,
+    NormQuad, NormRect, WorkspaceState,
 };
 use gloss_storage::{
     StorageEngine, StorageError, StorageWriterHandle, CURRENT_SCHEMA_VERSION, DEFAULT_DEBOUNCE_MS,
@@ -59,12 +60,12 @@ fn temp_file_db_configures_wal_foreign_keys_and_creates_parent_dirs() {
     assert_eq!(engine.journal_mode().unwrap(), "wal");
     assert!(engine.foreign_keys_enabled().unwrap());
     assert_eq!(engine.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 1);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 2);
 
     let mem = StorageEngine::open_in_memory().unwrap();
     assert_eq!(mem.journal_mode().unwrap(), "memory");
     assert!(mem.foreign_keys_enabled().unwrap());
-    assert_eq!(mem.schema_version().unwrap(), 1);
+    assert_eq!(mem.schema_version().unwrap(), 2);
 }
 
 #[test]
@@ -107,7 +108,7 @@ fn reopening_existing_db_preserves_data_and_idempotent_migrations() {
     let reopened = StorageEngine::open(&db_path).unwrap();
     assert_eq!(reopened.journal_mode().unwrap(), "wal");
     assert!(reopened.foreign_keys_enabled().unwrap());
-    assert_eq!(reopened.schema_version().unwrap(), 1);
+    assert_eq!(reopened.schema_version().unwrap(), 2);
 
     let loaded = reopened.load_snapshot().unwrap();
     assert_eq!(&loaded, state.snapshot());
@@ -759,6 +760,9 @@ fn apply_events_sync_rolls_back_atomically_on_constraint_error() {
     let card = Card {
         id: CardId::new(),
         anchor_id: None,
+        extra_anchor_ids: vec![],
+        title: None,
+        color: None,
         excerpt_text: "Valid card".to_string(),
         note_markdown: String::new(),
         tags: vec![],
@@ -784,4 +788,502 @@ fn apply_events_sync_rolls_back_atomically_on_constraint_error() {
     let snapshot = engine.load_snapshot().unwrap();
     assert!(snapshot.cards.is_empty());
     assert!(snapshot.card_links.is_empty());
+}
+
+#[test]
+fn upgrades_v1_sqlite_file_on_disk_to_v2_preserving_all_rows() {
+    let dir = TempDbDir::new("v1_to_v2_upgrade");
+    let db_path = dir.path("legacy_v1.db");
+
+    let doc_id = DocumentId::new();
+    let anchor_id = AnchorId::new();
+    let card1_id = CardId::new();
+    let card2_id = CardId::new();
+    let node1_id = MindMapNodeId::new();
+    let link_id = LinkId::new();
+
+    let payload = AnchorPayload::Text {
+        char_start: 10,
+        char_end: 42,
+        quad_points: vec![quad_from_rect(0.1, 0.2, 0.3, 0.04)],
+        style: AnnotationStyle::Highlight {
+            color: AnnotationColor::Yellow,
+        },
+    };
+    let payload_json = serde_json::to_string(&payload).unwrap();
+
+    // Create a genuine schema v1 database on disk without cards.title, cards.color, or card_anchors.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE documents (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                file_path TEXT NOT NULL UNIQUE,
+                page_count INTEGER NOT NULL,
+                file_size INTEGER NOT NULL,
+                head_tail_blake3 TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE anchors (
+                id TEXT PRIMARY KEY,
+                doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                page_idx INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE cards (
+                id TEXT PRIMARY KEY,
+                anchor_id TEXT REFERENCES anchors(id) ON DELETE SET NULL,
+                excerpt_text TEXT NOT NULL,
+                note_markdown TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE mindmap_nodes (
+                id TEXT PRIMARY KEY,
+                card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                parent_id TEXT REFERENCES mindmap_nodes(id) ON DELETE RESTRICT,
+                x REAL NOT NULL,
+                y REAL NOT NULL,
+                collapsed INTEGER NOT NULL,
+                order_index INTEGER NOT NULL
+            );
+            CREATE TABLE card_links (
+                id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                target_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                label TEXT,
+                created_at_ms INTEGER NOT NULL,
+                UNIQUE(source_id, target_id),
+                CHECK(source_id != target_id)
+            );
+            INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 1000);
+            ",
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO documents (id, title, file_path, page_count, file_size, head_tail_blake3, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                doc_id.to_string(),
+                "Legacy PDF",
+                "/legacy/doc.pdf",
+                25_i64,
+                12_345_i64,
+                "legacy_blake3",
+                1_000_i64,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO anchors (id, doc_id, page_idx, kind, payload_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                anchor_id.to_string(),
+                doc_id.to_string(),
+                3_i64,
+                "text",
+                payload_json,
+                1_100_i64,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cards (id, anchor_id, excerpt_text, note_markdown, tags_json, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                card1_id.to_string(),
+                anchor_id.to_string(),
+                "Legacy excerpt",
+                "Legacy note",
+                r#"["v1"]"#,
+                1_200_i64,
+                1_250_i64,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cards (id, anchor_id, excerpt_text, note_markdown, tags_json, created_at_ms, updated_at_ms)
+             VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                card2_id.to_string(),
+                "Standalone v1 card",
+                "",
+                "[]",
+                1_300_i64,
+                1_300_i64,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mindmap_nodes (id, card_id, parent_id, x, y, collapsed, order_index)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                node1_id.to_string(),
+                card1_id.to_string(),
+                42.5_f64,
+                -18.25_f64,
+                1_i64,
+                0_i64,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO card_links (id, source_id, target_id, label, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                link_id.to_string(),
+                card1_id.to_string(),
+                card2_id.to_string(),
+                "legacy_ref",
+                1_400_i64,
+            ],
+        )
+        .unwrap();
+    }
+
+    // Open with StorageEngine: should seamlessly migrate v1 -> v2 in place.
+    let engine = StorageEngine::open(&db_path).unwrap();
+    assert_eq!(engine.schema_version().unwrap(), 2);
+    assert_eq!(engine.journal_mode().unwrap(), "wal");
+    assert!(engine.foreign_keys_enabled().unwrap());
+
+    let snap = engine.load_snapshot().unwrap();
+    assert_eq!(snap.documents.len(), 1);
+    assert_eq!(snap.anchors.len(), 1);
+    assert_eq!(snap.cards.len(), 2);
+    assert_eq!(snap.mindmap_nodes.len(), 1);
+    assert_eq!(snap.card_links.len(), 1);
+
+    let c1 = &snap.cards[&card1_id];
+    assert_eq!(c1.anchor_id, Some(anchor_id));
+    assert_eq!(c1.title, None);
+    assert_eq!(c1.color, None);
+    assert!(c1.extra_anchor_ids.is_empty());
+    assert_eq!(c1.excerpt_text, "Legacy excerpt");
+    assert_eq!(c1.tags, vec!["v1".to_string()]);
+
+    let c2 = &snap.cards[&card2_id];
+    assert_eq!(c2.anchor_id, None);
+    assert_eq!(c2.title, None);
+    assert_eq!(c2.color, None);
+    assert!(c2.extra_anchor_ids.is_empty());
+
+    let n1 = &snap.mindmap_nodes[&node1_id];
+    assert!(n1.collapsed);
+    assert_eq!(n1.x, 42.5);
+    assert_eq!(n1.y, -18.25);
+
+    drop(engine);
+
+    // Reopening the upgraded v2 DB is idempotent.
+    let reopened = StorageEngine::open(&db_path).unwrap();
+    assert_eq!(reopened.schema_version().unwrap(), 2);
+    assert_eq!(reopened.load_snapshot().unwrap(), snap);
+}
+
+#[test]
+fn round_trip_v2_mindmap_interactions_and_atomic_undo_matches_snapshot() {
+    let dir = TempDbDir::new("v2_interactions");
+    let db_path = dir.path("v2_workspace.db");
+
+    let engine = StorageEngine::open(&db_path).unwrap();
+    let writer = StorageWriterHandle::spawn(engine, DEFAULT_DEBOUNCE_MS);
+    let mut state = WorkspaceState::new();
+
+    // Register a document and create three text excerpts on the mind map.
+    let ev = state
+        .apply(Command::RegisterDocument {
+            doc_id: None,
+            title: "MarginNote Study".to_string(),
+            file_path: "/docs/study.pdf".to_string(),
+            page_count: 30,
+            fingerprint: sample_fingerprint("study"),
+            now_ms: 1_000,
+        })
+        .unwrap();
+    let doc_id = match &ev[0] {
+        DomainEvent::DocumentRegistered(d) => d.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    writer.enqueue_events(ev).unwrap();
+
+    let ev = state
+        .apply(Command::CreateTextExcerpt {
+            doc_id,
+            page_idx: 1,
+            char_start: 0,
+            char_end: 20,
+            quad_points: vec![quad_from_rect(0.1, 0.1, 0.3, 0.04)],
+            style: AnnotationStyle::Highlight {
+                color: AnnotationColor::Yellow,
+            },
+            excerpt_text: "First excerpt".to_string(),
+            note_markdown: "Note 1".to_string(),
+            mindmap: Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 0.0,
+                y: 0.0,
+            }),
+            now_ms: 2_000,
+        })
+        .unwrap();
+    let anchor1 = match &ev[0] {
+        DomainEvent::AnchorCreated(a) => a.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    let card1 = match &ev[1] {
+        DomainEvent::CardCreated(c) => c.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    let node1 = match &ev[2] {
+        DomainEvent::MindMapNodeCreated(n) => n.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    writer.enqueue_events(ev).unwrap();
+
+    let ev = state
+        .apply(Command::CreateTextExcerpt {
+            doc_id,
+            page_idx: 2,
+            char_start: 20,
+            char_end: 45,
+            quad_points: vec![quad_from_rect(0.2, 0.3, 0.4, 0.04)],
+            style: AnnotationStyle::Underline {
+                color: AnnotationColor::Blue,
+            },
+            excerpt_text: "Second excerpt".to_string(),
+            note_markdown: "Note 2".to_string(),
+            mindmap: Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 200.0,
+                y: 0.0,
+            }),
+            now_ms: 2_100,
+        })
+        .unwrap();
+    let anchor2 = match &ev[0] {
+        DomainEvent::AnchorCreated(a) => a.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    let card2 = match &ev[1] {
+        DomainEvent::CardCreated(c) => c.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    let node2 = match &ev[2] {
+        DomainEvent::MindMapNodeCreated(n) => n.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    writer.enqueue_events(ev).unwrap();
+
+    let ev = state
+        .apply(Command::CreateTextExcerpt {
+            doc_id,
+            page_idx: 3,
+            char_start: 50,
+            char_end: 80,
+            quad_points: vec![quad_from_rect(0.15, 0.5, 0.35, 0.04)],
+            style: AnnotationStyle::Highlight {
+                color: AnnotationColor::Green,
+            },
+            excerpt_text: "Third excerpt".to_string(),
+            note_markdown: "Note 3".to_string(),
+            mindmap: Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 400.0,
+                y: 0.0,
+            }),
+            now_ms: 2_200,
+        })
+        .unwrap();
+    let anchor3 = match &ev[0] {
+        DomainEvent::AnchorCreated(a) => a.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    let card3 = match &ev[1] {
+        DomainEvent::CardCreated(c) => c.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    let node3 = match &ev[2] {
+        DomainEvent::MindMapNodeCreated(n) => n.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    writer.enqueue_events(ev).unwrap();
+
+    // 1. SetCardTitle
+    let ev = state
+        .apply(Command::SetCardTitle {
+            card_id: card1,
+            title: Some("Core Concept".to_string()),
+            now_ms: 3_000,
+        })
+        .unwrap();
+    writer.enqueue_events(ev).unwrap();
+
+    // 2. SetCardsColor (must persist both Card.color AND AnchorUpdated highlight/underline color)
+    let ev = state
+        .apply(Command::SetCardsColor {
+            card_ids: vec![card1, card2],
+            color: AnnotationColor::Purple,
+            now_ms: 3_100,
+        })
+        .unwrap();
+    assert!(ev
+        .iter()
+        .any(|e| matches!(e, DomainEvent::AnchorUpdated(_))));
+    writer.enqueue_events(ev).unwrap();
+
+    // 3. MergeCards (source = node2 into target = node1 => 1 Card : 2 Anchors in card_anchors)
+    let ev = state
+        .apply(Command::MergeCards {
+            source_node_id: node2,
+            target_node_id: node1,
+            now_ms: 3_200,
+        })
+        .unwrap();
+    writer.enqueue_events(ev).unwrap();
+    writer.flush().unwrap();
+
+    // Verify intermediate persisted state on disk before Undo:
+    {
+        let reader = StorageEngine::open(&db_path).unwrap();
+        let snap = reader.load_snapshot().unwrap();
+        assert_eq!(&snap, state.snapshot());
+        let merged = &snap.cards[&card1];
+        assert_eq!(merged.title.as_deref(), Some("Core Concept"));
+        assert_eq!(merged.color, Some(AnnotationColor::Purple));
+        assert_eq!(merged.anchor_id, Some(anchor1));
+        assert_eq!(merged.extra_anchor_ids, vec![anchor2]);
+        assert!(!snap.cards.contains_key(&card2));
+        match &snap.anchors[&anchor1].payload {
+            AnchorPayload::Text { style, .. } => {
+                assert_eq!(style.color(), AnnotationColor::Purple);
+            }
+            other => panic!("expected text anchor, got {other:?}"),
+        }
+        match &snap.anchors[&anchor2].payload {
+            AnchorPayload::Text { style, .. } => {
+                assert_eq!(style.color(), AnnotationColor::Purple);
+            }
+            other => panic!("expected text anchor, got {other:?}"),
+        }
+    }
+
+    // Also merge node3 into node1 to verify deterministic multi-row card_anchors ordering!
+    let ev = state
+        .apply(Command::MergeCards {
+            source_node_id: node3,
+            target_node_id: node1,
+            now_ms: 3_250,
+        })
+        .unwrap();
+    writer.enqueue_events(ev).unwrap();
+    writer.flush().unwrap();
+
+    {
+        let reader = StorageEngine::open(&db_path).unwrap();
+        let snap = reader.load_snapshot().unwrap();
+        assert_eq!(&snap, state.snapshot());
+        assert_eq!(snap.cards[&card1].extra_anchor_ids, vec![anchor2, anchor3]);
+    }
+
+    // Undo second merge so node3 is back on the mind map for grouping & batch removal.
+    let ev = state.apply(Command::Undo).unwrap();
+    writer.enqueue_events(ev).unwrap();
+
+    // 4. GroupMindMapNodes (group node1 + node3 under a new parent)
+    let ev = state
+        .apply(Command::GroupMindMapNodes {
+            node_ids: vec![node1, node3],
+            group_title: "Chapter 1 Group".to_string(),
+            now_ms: 3_300,
+        })
+        .unwrap();
+    let group_node_id = ev
+        .iter()
+        .find_map(|e| match e {
+            DomainEvent::MindMapNodeCreated(n) => Some(n.id),
+            _ => None,
+        })
+        .expect("GroupMindMapNodes must create a parent MindMapNode");
+    writer.enqueue_events(ev).unwrap();
+
+    // 5. ToggleMindMapNodeCollapse on the new group parent (collapsed = true)
+    let ev = state
+        .apply(Command::ToggleMindMapNodeCollapse {
+            node_id: group_node_id,
+        })
+        .unwrap();
+    writer.enqueue_events(ev).unwrap();
+    writer.flush().unwrap();
+
+    {
+        let reader = StorageEngine::open(&db_path).unwrap();
+        let snap = reader.load_snapshot().unwrap();
+        assert_eq!(&snap, state.snapshot());
+        assert!(snap.mindmap_nodes[&group_node_id].collapsed);
+        assert_eq!(snap.mindmap_nodes[&node1].parent_id, Some(group_node_id));
+        assert_eq!(snap.mindmap_nodes[&node3].parent_id, Some(group_node_id));
+    }
+
+    // 6. BatchRemoveMindMapNodes (cascade remove group_node_id subtree)
+    let ev = state
+        .apply(Command::BatchRemoveMindMapNodes {
+            node_ids: vec![group_node_id],
+            cascade: true,
+        })
+        .unwrap();
+    writer.enqueue_events(ev).unwrap();
+    writer.flush().unwrap();
+
+    {
+        let reader = StorageEngine::open(&db_path).unwrap();
+        let snap = reader.load_snapshot().unwrap();
+        assert_eq!(&snap, state.snapshot());
+        assert!(snap.mindmap_nodes.is_empty());
+        // Cards and anchors must remain intact after removing mind map nodes.
+        assert!(snap.cards.contains_key(&card1));
+        assert!(snap.cards.contains_key(&card3));
+    }
+
+    // 7. Atomic Undo chain: undo BatchRemove, ToggleCollapse, Group, Merge, SetCardsColor, SetCardTitle!
+    for _ in 0..6 {
+        let ev = state.apply(Command::Undo).unwrap();
+        writer.enqueue_events(ev).unwrap();
+    }
+    writer.flush().unwrap();
+    writer.shutdown().unwrap();
+
+    let reopened = StorageEngine::open(&db_path).unwrap();
+    let loaded = reopened.load_snapshot().unwrap();
+    assert_eq!(&loaded, state.snapshot());
+
+    // After undoing all 6 operations, card1/card2/card3 and their original colors are restored!
+    assert_eq!(loaded.cards[&card1].title, None);
+    assert_eq!(loaded.cards[&card1].color, Some(AnnotationColor::Yellow));
+    assert_eq!(loaded.cards[&card2].color, Some(AnnotationColor::Blue));
+    assert!(loaded.cards[&card1].extra_anchor_ids.is_empty());
+    assert!(loaded.cards.contains_key(&card2));
+    assert!(loaded.cards.contains_key(&card3));
+    match &loaded.anchors[&anchor1].payload {
+        AnchorPayload::Text { style, .. } => assert_eq!(style.color(), AnnotationColor::Yellow),
+        other => panic!("expected text anchor, got {other:?}"),
+    }
+    match &loaded.anchors[&anchor2].payload {
+        AnchorPayload::Text { style, .. } => assert_eq!(style.color(), AnnotationColor::Blue),
+        other => panic!("expected text anchor, got {other:?}"),
+    }
 }

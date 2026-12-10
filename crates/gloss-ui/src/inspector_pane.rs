@@ -98,9 +98,30 @@ pub fn render_inspector_pane(
         .id_salt("inspector_card_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // Read-only source excerpt snapshot
+            // Explicit title (if set) + read-only source excerpt snapshot
             theme::card_group_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                if let Some(title) = card
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
+                    ui.label(
+                        egui::RichText::new("节点标题")
+                            .size(theme::FONT_CAPTION)
+                            .color(theme::TEXT_TERTIARY),
+                    );
+                    ui.label(
+                        egui::RichText::new(title)
+                            .size(theme::FONT_SUBHEAD)
+                            .color(theme::TEXT_PRIMARY)
+                            .strong(),
+                    );
+                    ui.add_space(theme::SPACE_XS);
+                    ui.separator();
+                    ui.add_space(theme::SPACE_XS);
+                }
                 ui.label(
                     egui::RichText::new("原文摘录（只读）")
                         .size(theme::FONT_CAPTION)
@@ -196,6 +217,32 @@ pub fn render_inspector_pane(
                         .size(theme::FONT_CAPTION)
                         .color(theme::TEXT_TERTIARY),
                 );
+            }
+
+            // Merged multi-anchor quick jump list (1 Card : N Anchors)
+            let all_anchors = card.all_anchor_ids();
+            if all_anchors.len() > 1 {
+                ui.add_space(theme::SPACE_XS);
+                theme::card_group_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(format!("已合并 {} 处原文锚点", all_anchors.len()))
+                            .size(theme::FONT_CAPTION)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.add_space(theme::SPACE_XS);
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, aid) in all_anchors.iter().enumerate() {
+                            let page_label = vm.snapshot.anchors.get(aid).map_or_else(
+                                || format!("锚点 {}", idx + 1),
+                                |a| format!("锚点 {} · 第 {} 页", idx + 1, a.page_idx + 1),
+                            );
+                            if ui.small_button(page_label).clicked() {
+                                intents.push(UiIntent::SelectAnchor(*aid));
+                            }
+                        }
+                    });
+                });
             }
 
             ui.add_space(theme::SPACE_XS);

@@ -18,10 +18,12 @@ pub use text_shaper::{TextMetrics, TextShaper};
 pub use theme::{apply_theme, install_cjk_fallback_fonts};
 pub use toast::{ToastKind, ToastMessage, ToastState, DEFAULT_TOAST_DURATION_SECS};
 pub use view_model::{
-    anchor_pulse_intensity, compute_reader_page_layout, norm_rect_to_screen, screen_rect_to_norm,
-    screen_to_world, truncate_preview, world_to_screen, ActiveNodeDrag, AnchorPulse,
-    PageTextureView, PendingReaderSelection, ReaderPageLayout, ReaderToolMode, RegionPreview,
-    UiIntent, UiLocalState, UiViewModel, ANCHOR_PULSE_DURATION_SECS, DEFAULT_PAGE_SIZE_PT,
+    anchor_pulse_intensity, compute_fit_to_view_camera, compute_reader_page_layout,
+    eval_cubic_bezier, hit_test_marquee_nodes, node_focus_pulse_intensity, norm_rect_to_screen,
+    point_to_cubic_bezier_dist_sq, screen_rect_to_norm, screen_to_world, truncate_preview,
+    world_to_screen, ActiveBatchDrag, ActiveNodeDrag, AnchorPulse, PageTextureView,
+    PendingReaderSelection, ReaderPageLayout, ReaderToolMode, RegionPreview, UiIntent,
+    UiLocalState, UiViewModel, ANCHOR_PULSE_DURATION_SECS, DEFAULT_PAGE_SIZE_PT,
     MIN_READER_PAGE_WIDTH_PT, READER_HORIZONTAL_MARGIN_PT,
 };
 
@@ -55,6 +57,32 @@ pub fn render_workspace_ui(
     local.sync_selected_card(vm.snapshot, vm.selected_card_id);
     local.sync_focus_pulse(vm.focused_anchor_id, now_secs);
     local.sync_status_toast(vm.status_message, vm.status_undoable, now_secs);
+    local
+        .selected_node_ids
+        .retain(|id| vm.snapshot.mindmap_nodes.contains_key(id));
+    if local
+        .hoist_root_node_id
+        .is_some_and(|id| !vm.snapshot.mindmap_nodes.contains_key(&id))
+    {
+        local.hoist_root_node_id = None;
+    }
+    if local
+        .inline_edit_node_id
+        .is_some_and(|id| !vm.snapshot.mindmap_nodes.contains_key(&id))
+    {
+        local.inline_edit_node_id = None;
+    }
+    if let Some(sel_id) = vm
+        .selected_node_id
+        .filter(|id| vm.snapshot.mindmap_nodes.contains_key(id))
+    {
+        if local.selected_node_ids.is_empty()
+            || (local.selected_node_ids.len() == 1 && !local.selected_node_ids.contains(&sel_id))
+        {
+            local.selected_node_ids.clear();
+            local.selected_node_ids.insert(sel_id);
+        }
+    }
 
     shortcuts::process_global_shortcuts(&ctx, vm, local, &mut intents);
 
@@ -260,6 +288,7 @@ mod tests {
             focused_anchor_id: None,
             selected_card_id: None,
             selected_node_id: None,
+            focus_mindmap_node_request: None,
             can_undo: false,
             can_redo: false,
             backend_status: "纯Rust回退",
@@ -394,6 +423,7 @@ mod tests {
             focused_anchor_id: Some(anchor_id),
             selected_card_id: Some(card_b),
             selected_node_id: Some(node_a),
+            focus_mindmap_node_request: None,
             can_undo: state.can_undo(),
             can_redo: state.can_redo(),
             backend_status: "PDFium 已激活",

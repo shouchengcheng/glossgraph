@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::command::{Command, CoreError, DomainEvent, MindMapInsertSpec};
 use crate::id::{AnchorId, CardId, DocumentId, LinkId, MindMapNodeId};
 use crate::model::{
-    Anchor, AnchorPayload, Card, CardLink, Document, DocumentFingerprint, MindMapNode, NormQuad,
-    NormRect,
+    Anchor, AnchorPayload, AnnotationColor, Card, CardLink, Document, DocumentFingerprint,
+    MindMapNode, NormQuad, NormRect,
 };
 
 /// Serializable snapshot of all persisted workspace entities.
@@ -48,6 +48,17 @@ struct NodePositionDelta {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+struct MergeCardsUndo {
+    target_card_before: Card,
+    target_card_after: Card,
+    source_card: Card,
+    source_node: MindMapNode,
+    updated_nodes: Vec<(MindMapNode, MindMapNode)>,
+    removed_links: Vec<CardLink>,
+    created_links: Vec<CardLink>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 enum UndoEntry {
     CreateEntities {
         anchor: Option<Anchor>,
@@ -58,19 +69,34 @@ enum UndoEntry {
         before: Card,
         after: Card,
     },
+    BatchUpdateCardsAndAnchors {
+        cards: Vec<(Card, Card)>,
+        anchors: Vec<(Anchor, Anchor)>,
+    },
     CreateMindMapNode(MindMapNode),
     MoveNodes(Vec<NodePositionDelta>),
     UpdateMindMapNode {
         before: MindMapNode,
         after: MindMapNode,
     },
+    BatchUpdateMindMapNodes(Vec<(MindMapNode, MindMapNode)>),
     RemoveMindMapNodeReparent {
         removed: MindMapNode,
+        reparented_children: Vec<(MindMapNode, MindMapNode)>,
+    },
+    BatchRemoveMindMapNodesReparent {
+        top_down_removed: Vec<MindMapNode>,
         reparented_children: Vec<(MindMapNode, MindMapNode)>,
     },
     RemoveMindMapSubtree {
         top_down_nodes: Vec<MindMapNode>,
     },
+    GroupMindMapNodes {
+        group_card: Card,
+        group_node: MindMapNode,
+        reparented_children: Vec<(MindMapNode, MindMapNode)>,
+    },
+    MergeCards(Box<MergeCardsUndo>),
     CreateCardLink(CardLink),
     RemoveCardLink(CardLink),
 }
@@ -96,6 +122,18 @@ impl UndoEntry {
                 snapshot.cards.insert(before.id, before.clone());
                 vec![DomainEvent::CardUpdated(before.clone())]
             }
+            Self::BatchUpdateCardsAndAnchors { cards, anchors } => {
+                let mut events = Vec::with_capacity(cards.len() + anchors.len());
+                for (before, _) in cards {
+                    snapshot.cards.insert(before.id, before.clone());
+                    events.push(DomainEvent::CardUpdated(before.clone()));
+                }
+                for (before, _) in anchors {
+                    snapshot.anchors.insert(before.id, before.clone());
+                    events.push(DomainEvent::AnchorUpdated(before.clone()));
+                }
+                events
+            }
             Self::CreateMindMapNode(node) => {
                 snapshot.mindmap_nodes.remove(&node.id);
                 vec![DomainEvent::MindMapNodeRemoved(node.id)]
@@ -120,6 +158,14 @@ impl UndoEntry {
                 snapshot.mindmap_nodes.insert(before.id, before.clone());
                 vec![DomainEvent::MindMapNodeUpdated(before.clone())]
             }
+            Self::BatchUpdateMindMapNodes(nodes) => {
+                let mut events = Vec::with_capacity(nodes.len());
+                for (before, _) in nodes.iter().rev() {
+                    snapshot.mindmap_nodes.insert(before.id, before.clone());
+                    events.push(DomainEvent::MindMapNodeUpdated(before.clone()));
+                }
+                events
+            }
             Self::RemoveMindMapNodeReparent {
                 removed,
                 reparented_children,
@@ -134,12 +180,89 @@ impl UndoEntry {
                 }
                 events
             }
+            Self::BatchRemoveMindMapNodesReparent {
+                top_down_removed,
+                reparented_children,
+            } => {
+                let mut events =
+                    Vec::with_capacity(top_down_removed.len() + reparented_children.len());
+                // Re-insert removed nodes top-down before restoring surviving children's parent_id.
+                for node in top_down_removed {
+                    snapshot.mindmap_nodes.insert(node.id, node.clone());
+                    events.push(DomainEvent::MindMapNodeCreated(node.clone()));
+                }
+                for (before, _) in reparented_children {
+                    snapshot.mindmap_nodes.insert(before.id, before.clone());
+                    events.push(DomainEvent::MindMapNodeUpdated(before.clone()));
+                }
+                events
+            }
             Self::RemoveMindMapSubtree { top_down_nodes } => {
                 let mut events = Vec::with_capacity(top_down_nodes.len());
                 // Recreate parents before children to satisfy FK order.
                 for node in top_down_nodes {
                     snapshot.mindmap_nodes.insert(node.id, node.clone());
                     events.push(DomainEvent::MindMapNodeCreated(node.clone()));
+                }
+                events
+            }
+            Self::GroupMindMapNodes {
+                group_card,
+                group_node,
+                reparented_children,
+            } => {
+                let mut events = Vec::with_capacity(reparented_children.len() + 2);
+                // Restore children's old parent_id BEFORE removing the group node and card.
+                for (before, _) in reparented_children {
+                    snapshot.mindmap_nodes.insert(before.id, before.clone());
+                    events.push(DomainEvent::MindMapNodeUpdated(before.clone()));
+                }
+                snapshot.mindmap_nodes.remove(&group_node.id);
+                events.push(DomainEvent::MindMapNodeRemoved(group_node.id));
+                snapshot.cards.remove(&group_card.id);
+                events.push(DomainEvent::CardRemoved(group_card.id));
+                events
+            }
+            Self::MergeCards(merge) => {
+                let MergeCardsUndo {
+                    target_card_before,
+                    source_card,
+                    source_node,
+                    updated_nodes,
+                    removed_links,
+                    created_links,
+                    ..
+                } = merge.as_ref();
+                let mut events = Vec::with_capacity(
+                    3 + updated_nodes.len() + created_links.len() + removed_links.len(),
+                );
+                // 1. Recreate source card before anything references it.
+                snapshot.cards.insert(source_card.id, source_card.clone());
+                events.push(DomainEvent::CardCreated(source_card.clone()));
+                // 2. Restore target card to its pre-merge state.
+                snapshot
+                    .cards
+                    .insert(target_card_before.id, target_card_before.clone());
+                events.push(DomainEvent::CardUpdated(target_card_before.clone()));
+                // 3. Recreate source node before restoring reparented children.
+                snapshot
+                    .mindmap_nodes
+                    .insert(source_node.id, source_node.clone());
+                events.push(DomainEvent::MindMapNodeCreated(source_node.clone()));
+                // 4. Restore updated nodes (children and any other nodes referencing source_card).
+                for (before, _) in updated_nodes {
+                    snapshot.mindmap_nodes.insert(before.id, before.clone());
+                    events.push(DomainEvent::MindMapNodeUpdated(before.clone()));
+                }
+                // 5. Remove redirected links before recreating original links.
+                for link in created_links {
+                    snapshot.card_links.remove(&link.id);
+                    events.push(DomainEvent::CardLinkRemoved(link.id));
+                }
+                // 6. Recreate original links involving source_card.
+                for link in removed_links {
+                    snapshot.card_links.insert(link.id, link.clone());
+                    events.push(DomainEvent::CardLinkCreated(link.clone()));
                 }
                 events
             }
@@ -174,6 +297,18 @@ impl UndoEntry {
                 snapshot.cards.insert(after.id, after.clone());
                 vec![DomainEvent::CardUpdated(after.clone())]
             }
+            Self::BatchUpdateCardsAndAnchors { cards, anchors } => {
+                let mut events = Vec::with_capacity(anchors.len() + cards.len());
+                for (_, after) in anchors {
+                    snapshot.anchors.insert(after.id, after.clone());
+                    events.push(DomainEvent::AnchorUpdated(after.clone()));
+                }
+                for (_, after) in cards {
+                    snapshot.cards.insert(after.id, after.clone());
+                    events.push(DomainEvent::CardUpdated(after.clone()));
+                }
+                events
+            }
             Self::CreateMindMapNode(node) => {
                 snapshot.mindmap_nodes.insert(node.id, node.clone());
                 vec![DomainEvent::MindMapNodeCreated(node.clone())]
@@ -198,6 +333,14 @@ impl UndoEntry {
                 snapshot.mindmap_nodes.insert(after.id, after.clone());
                 vec![DomainEvent::MindMapNodeUpdated(after.clone())]
             }
+            Self::BatchUpdateMindMapNodes(nodes) => {
+                let mut events = Vec::with_capacity(nodes.len());
+                for (_, after) in nodes {
+                    snapshot.mindmap_nodes.insert(after.id, after.clone());
+                    events.push(DomainEvent::MindMapNodeUpdated(after.clone()));
+                }
+                events
+            }
             Self::RemoveMindMapNodeReparent {
                 removed,
                 reparented_children,
@@ -212,6 +355,24 @@ impl UndoEntry {
                 events.push(DomainEvent::MindMapNodeRemoved(removed.id));
                 events
             }
+            Self::BatchRemoveMindMapNodesReparent {
+                top_down_removed,
+                reparented_children,
+            } => {
+                let mut events =
+                    Vec::with_capacity(reparented_children.len() + top_down_removed.len());
+                // Reparent surviving children before deleting any removed nodes.
+                for (_, after) in reparented_children {
+                    snapshot.mindmap_nodes.insert(after.id, after.clone());
+                    events.push(DomainEvent::MindMapNodeUpdated(after.clone()));
+                }
+                // Remove selected nodes bottom-up to satisfy ON DELETE RESTRICT.
+                for node in top_down_removed.iter().rev() {
+                    snapshot.mindmap_nodes.remove(&node.id);
+                    events.push(DomainEvent::MindMapNodeRemoved(node.id));
+                }
+                events
+            }
             Self::RemoveMindMapSubtree { top_down_nodes } => {
                 let mut events = Vec::with_capacity(top_down_nodes.len());
                 // Remove children before parents to satisfy FK order.
@@ -219,6 +380,65 @@ impl UndoEntry {
                     snapshot.mindmap_nodes.remove(&node.id);
                     events.push(DomainEvent::MindMapNodeRemoved(node.id));
                 }
+                events
+            }
+            Self::GroupMindMapNodes {
+                group_card,
+                group_node,
+                reparented_children,
+            } => {
+                let mut events = Vec::with_capacity(2 + reparented_children.len());
+                // Create card, then node, then reparent children to satisfy FK order.
+                snapshot.cards.insert(group_card.id, group_card.clone());
+                events.push(DomainEvent::CardCreated(group_card.clone()));
+                snapshot
+                    .mindmap_nodes
+                    .insert(group_node.id, group_node.clone());
+                events.push(DomainEvent::MindMapNodeCreated(group_node.clone()));
+                for (_, after) in reparented_children {
+                    snapshot.mindmap_nodes.insert(after.id, after.clone());
+                    events.push(DomainEvent::MindMapNodeUpdated(after.clone()));
+                }
+                events
+            }
+            Self::MergeCards(merge) => {
+                let MergeCardsUndo {
+                    target_card_after,
+                    source_card,
+                    source_node,
+                    updated_nodes,
+                    removed_links,
+                    created_links,
+                    ..
+                } = merge.as_ref();
+                let mut events = Vec::with_capacity(
+                    3 + removed_links.len() + created_links.len() + updated_nodes.len(),
+                );
+                // 1. Update merged target card (now owns all anchors/content).
+                snapshot
+                    .cards
+                    .insert(target_card_after.id, target_card_after.clone());
+                events.push(DomainEvent::CardUpdated(target_card_after.clone()));
+                // 2. Remove old links referencing source_card before deleting source_card.
+                for link in removed_links {
+                    snapshot.card_links.remove(&link.id);
+                    events.push(DomainEvent::CardLinkRemoved(link.id));
+                }
+                // 3. Create redirected deduplicated links pointing to/from target_card.
+                for link in created_links {
+                    snapshot.card_links.insert(link.id, link.clone());
+                    events.push(DomainEvent::CardLinkCreated(link.clone()));
+                }
+                // 4. Reparent children & redirect any other nodes away from source_node/source_card.
+                for (_, after) in updated_nodes {
+                    snapshot.mindmap_nodes.insert(after.id, after.clone());
+                    events.push(DomainEvent::MindMapNodeUpdated(after.clone()));
+                }
+                // 5. Remove source node, then source card (zero dangling FK references).
+                snapshot.mindmap_nodes.remove(&source_node.id);
+                events.push(DomainEvent::MindMapNodeRemoved(source_node.id));
+                snapshot.cards.remove(&source_card.id);
+                events.push(DomainEvent::CardRemoved(source_card.id));
                 events
             }
             Self::CreateCardLink(link) => {
@@ -387,13 +607,13 @@ impl WorkspaceState {
             .collect()
     }
 
-    /// Returns the card bound to `anchor_id`, if any.
+    /// Returns the card bound to `anchor_id` (primary or extra), if any.
     #[must_use]
     pub fn card_for_anchor(&self, anchor_id: AnchorId) -> Option<&Card> {
         self.snapshot
             .cards
             .values()
-            .find(|card| card.anchor_id == Some(anchor_id))
+            .find(|card| card.has_anchor(anchor_id))
     }
 
     /// Finds a registered document matching `fp` for file relocation healing.
@@ -491,6 +711,16 @@ impl WorkspaceState {
                 tags,
                 now_ms,
             } => self.handle_update_card_tags(card_id, tags, now_ms),
+            Command::SetCardTitle {
+                card_id,
+                title,
+                now_ms,
+            } => self.handle_set_card_title(card_id, title, now_ms),
+            Command::SetCardsColor {
+                card_ids,
+                color,
+                now_ms,
+            } => self.handle_set_cards_color(card_ids, color, now_ms),
             Command::AddCardToMindMap {
                 card_id,
                 parent_id,
@@ -501,6 +731,7 @@ impl WorkspaceState {
             Command::MoveMindMapNode { node_id, x, y } => {
                 self.handle_move_mindmap_node(node_id, x, y)
             }
+            Command::BatchMoveMindMapNodes { moves } => self.handle_batch_move_mindmap_nodes(moves),
             Command::CommitMindMapNodeMove {
                 node_id,
                 from_x,
@@ -508,6 +739,9 @@ impl WorkspaceState {
                 to_x,
                 to_y,
             } => self.handle_commit_mindmap_node_move(node_id, from_x, from_y, to_x, to_y),
+            Command::CommitBatchMindMapNodeMove { deltas } => {
+                self.handle_commit_batch_mindmap_node_move(deltas)
+            }
             Command::ApplyMindMapLayout { positions } => {
                 self.handle_apply_mindmap_layout(positions)
             }
@@ -523,6 +757,21 @@ impl WorkspaceState {
                 node_id,
                 reparent_children,
             } => self.handle_remove_mindmap_node(node_id, reparent_children),
+            Command::BatchRemoveMindMapNodes { node_ids, cascade } => {
+                self.handle_batch_remove_mindmap_nodes(node_ids, cascade)
+            }
+            Command::GroupMindMapNodes {
+                node_ids,
+                group_title,
+                now_ms,
+            } => self.handle_group_mindmap_nodes(node_ids, group_title, now_ms),
+            Command::MergeCards {
+                source_node_id,
+                target_node_id,
+                now_ms,
+            } => self.handle_merge_cards(source_node_id, target_node_id, now_ms),
+            Command::DetachMindMapNode { node_id } => self.handle_detach_mindmap_node(node_id),
+            Command::ExpandMindMapPath { node_id } => self.handle_expand_mindmap_path(node_id),
             Command::CreateCardLink {
                 source_id,
                 target_id,
@@ -684,6 +933,9 @@ impl WorkspaceState {
         let card = Card {
             id: CardId::new(),
             anchor_id: Some(anchor.id),
+            extra_anchor_ids: Vec::new(),
+            title: None,
+            color: Some(style.color()),
             excerpt_text,
             note_markdown,
             tags: Vec::new(),
@@ -746,6 +998,9 @@ impl WorkspaceState {
         let card = Card {
             id: CardId::new(),
             anchor_id: Some(anchor.id),
+            extra_anchor_ids: Vec::new(),
+            title: None,
+            color: None,
             excerpt_text: caption,
             note_markdown,
             tags: Vec::new(),
@@ -777,6 +1032,9 @@ impl WorkspaceState {
         let card = Card {
             id: CardId::new(),
             anchor_id: None,
+            extra_anchor_ids: Vec::new(),
+            title: None,
+            color: None,
             excerpt_text: title_or_excerpt,
             note_markdown,
             tags,
@@ -839,6 +1097,106 @@ impl WorkspaceState {
         Ok(events)
     }
 
+    fn handle_set_card_title(
+        &mut self,
+        card_id: CardId,
+        title: Option<String>,
+        now_ms: i64,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        let before = self
+            .snapshot
+            .cards
+            .get(&card_id)
+            .cloned()
+            .ok_or(CoreError::CardNotFound(card_id))?;
+        let normalized_title = title.and_then(|t| {
+            let trimmed = t.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        let mut after = before.clone();
+        after.title = normalized_title;
+        after.updated_at_ms = now_ms;
+
+        let entry = UndoEntry::UpdateCard { before, after };
+        let events = entry.apply_forward(&mut self.snapshot);
+        self.history.push(entry);
+        Ok(events)
+    }
+
+    fn handle_set_cards_color(
+        &mut self,
+        card_ids: Vec<CardId>,
+        color: AnnotationColor,
+        now_ms: i64,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        if card_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut dedup_ids = Vec::with_capacity(card_ids.len());
+        let mut seen_cards = BTreeSet::new();
+        for id in card_ids {
+            if !self.snapshot.cards.contains_key(&id) {
+                return Err(CoreError::CardNotFound(id));
+            }
+            if seen_cards.insert(id) {
+                dedup_ids.push(id);
+            }
+        }
+
+        let mut card_changes = Vec::with_capacity(dedup_ids.len());
+        let mut anchor_changes = Vec::new();
+        let mut seen_anchors = BTreeSet::new();
+
+        for card_id in dedup_ids {
+            let before = self
+                .snapshot
+                .cards
+                .get(&card_id)
+                .cloned()
+                .ok_or(CoreError::CardNotFound(card_id))?;
+            let mut after = before.clone();
+            after.color = Some(color);
+            after.updated_at_ms = now_ms;
+
+            for anchor_id in before.all_anchor_ids() {
+                if !seen_anchors.insert(anchor_id) {
+                    continue;
+                }
+                if let Some(before_anchor) = self.snapshot.anchors.get(&anchor_id) {
+                    if let AnchorPayload::Text {
+                        char_start,
+                        char_end,
+                        quad_points,
+                        style,
+                    } = &before_anchor.payload
+                    {
+                        let mut after_anchor = before_anchor.clone();
+                        after_anchor.payload = AnchorPayload::Text {
+                            char_start: *char_start,
+                            char_end: *char_end,
+                            quad_points: quad_points.clone(),
+                            style: style.with_color(color),
+                        };
+                        anchor_changes.push((before_anchor.clone(), after_anchor));
+                    }
+                }
+            }
+            card_changes.push((before, after));
+        }
+
+        let entry = UndoEntry::BatchUpdateCardsAndAnchors {
+            cards: card_changes,
+            anchors: anchor_changes,
+        };
+        let events = entry.apply_forward(&mut self.snapshot);
+        self.history.push(entry);
+        Ok(events)
+    }
+
     fn handle_add_card_to_mindmap(
         &mut self,
         card_id: CardId,
@@ -892,6 +1250,34 @@ impl WorkspaceState {
         }])
     }
 
+    fn handle_batch_move_mindmap_nodes(
+        &mut self,
+        moves: Vec<(MindMapNodeId, f32, f32)>,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        if moves.is_empty() {
+            return Ok(Vec::new());
+        }
+        for &(node_id, _, _) in &moves {
+            if !self.snapshot.mindmap_nodes.contains_key(&node_id) {
+                return Err(CoreError::NodeNotFound(node_id));
+            }
+        }
+        let mut events = Vec::with_capacity(moves.len());
+        for (node_id, x, y) in moves {
+            if let Some(node) = self.snapshot.mindmap_nodes.get_mut(&node_id) {
+                node.x = x;
+                node.y = y;
+                events.push(DomainEvent::MindMapNodeMoved {
+                    node_id,
+                    x,
+                    y,
+                    debounced: true,
+                });
+            }
+        }
+        Ok(events)
+    }
+
     fn handle_commit_mindmap_node_move(
         &mut self,
         node_id: MindMapNodeId,
@@ -921,6 +1307,43 @@ impl WorkspaceState {
             y: to_y,
             debounced: true,
         }])
+    }
+
+    fn handle_commit_batch_mindmap_node_move(
+        &mut self,
+        deltas: Vec<(MindMapNodeId, f32, f32, f32, f32)>,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        if deltas.is_empty() {
+            return Ok(Vec::new());
+        }
+        for &(node_id, _, _, _, _) in &deltas {
+            if !self.snapshot.mindmap_nodes.contains_key(&node_id) {
+                return Err(CoreError::NodeNotFound(node_id));
+            }
+        }
+        let mut node_deltas = Vec::with_capacity(deltas.len());
+        let mut events = Vec::with_capacity(deltas.len());
+        for (node_id, from_x, from_y, to_x, to_y) in deltas {
+            if let Some(node) = self.snapshot.mindmap_nodes.get_mut(&node_id) {
+                node.x = to_x;
+                node.y = to_y;
+                node_deltas.push(NodePositionDelta {
+                    node_id,
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                });
+                events.push(DomainEvent::MindMapNodeMoved {
+                    node_id,
+                    x: to_x,
+                    y: to_y,
+                    debounced: true,
+                });
+            }
+        }
+        self.history.push(UndoEntry::MoveNodes(node_deltas));
+        Ok(events)
     }
 
     fn handle_apply_mindmap_layout(
@@ -1063,6 +1486,453 @@ impl WorkspaceState {
         Ok(events)
     }
 
+    fn handle_batch_remove_mindmap_nodes(
+        &mut self,
+        node_ids: Vec<MindMapNodeId>,
+        cascade: bool,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        if node_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut selected_set = BTreeSet::new();
+        for id in node_ids {
+            if !self.snapshot.mindmap_nodes.contains_key(&id) {
+                return Err(CoreError::NodeNotFound(id));
+            }
+            selected_set.insert(id);
+        }
+
+        let entry = if cascade {
+            let mut removed_set = BTreeSet::new();
+            for &id in &selected_set {
+                for node in self.collect_subtree_top_down(id) {
+                    removed_set.insert(node.id);
+                }
+            }
+            let top_down_nodes = self.order_subset_top_down(&removed_set);
+            UndoEntry::RemoveMindMapSubtree { top_down_nodes }
+        } else {
+            let top_down_removed = self.order_subset_top_down(&selected_set);
+            let mut surviving_children: Vec<MindMapNode> = self
+                .snapshot
+                .mindmap_nodes
+                .values()
+                .filter(|node| {
+                    !selected_set.contains(&node.id)
+                        && node
+                            .parent_id
+                            .is_some_and(|pid| selected_set.contains(&pid))
+                })
+                .cloned()
+                .collect();
+            surviving_children.sort_by_key(|node| (node.order_index, node.id));
+
+            let reparented_children = surviving_children
+                .into_iter()
+                .map(|before| {
+                    let mut cursor = before.parent_id;
+                    let mut steps = 0usize;
+                    let max_steps = self.snapshot.mindmap_nodes.len();
+                    let nearest_surviving = loop {
+                        match cursor {
+                            None => break None,
+                            Some(pid) if !selected_set.contains(&pid) => break Some(pid),
+                            Some(pid) => {
+                                if steps > max_steps {
+                                    break None;
+                                }
+                                steps += 1;
+                                cursor = self
+                                    .snapshot
+                                    .mindmap_nodes
+                                    .get(&pid)
+                                    .and_then(|n| n.parent_id);
+                            }
+                        }
+                    };
+                    let mut after = before.clone();
+                    after.parent_id = nearest_surviving;
+                    (before, after)
+                })
+                .collect();
+
+            UndoEntry::BatchRemoveMindMapNodesReparent {
+                top_down_removed,
+                reparented_children,
+            }
+        };
+
+        let events = entry.apply_forward(&mut self.snapshot);
+        self.history.push(entry);
+        Ok(events)
+    }
+
+    /// Orders a subset of mind map nodes top-down (parents strictly before children).
+    fn order_subset_top_down(&self, subset: &BTreeSet<MindMapNodeId>) -> Vec<MindMapNode> {
+        let mut roots: Vec<&MindMapNode> = subset
+            .iter()
+            .filter_map(|id| self.snapshot.mindmap_nodes.get(id))
+            .filter(|node| node.parent_id.is_none_or(|pid| !subset.contains(&pid)))
+            .collect();
+        roots.sort_by_key(|node| (node.order_index, node.id));
+
+        let mut result = Vec::with_capacity(subset.len());
+        let mut visited = BTreeSet::new();
+        for root in roots {
+            let mut stack = vec![root.id];
+            while let Some(curr_id) = stack.pop() {
+                if !visited.insert(curr_id) {
+                    continue;
+                }
+                if let Some(node) = self.snapshot.mindmap_nodes.get(&curr_id) {
+                    result.push(node.clone());
+                    let mut children: Vec<&MindMapNode> = subset
+                        .iter()
+                        .filter_map(|id| self.snapshot.mindmap_nodes.get(id))
+                        .filter(|child| child.parent_id == Some(curr_id))
+                        .collect();
+                    children.sort_by_key(|child| (child.order_index, child.id));
+                    for child in children.into_iter().rev() {
+                        stack.push(child.id);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn handle_group_mindmap_nodes(
+        &mut self,
+        node_ids: Vec<MindMapNodeId>,
+        group_title: String,
+        now_ms: i64,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        if node_ids.is_empty() {
+            return Err(CoreError::EmptyBatch);
+        }
+        let mut selected_set = BTreeSet::new();
+        for id in node_ids {
+            if !self.snapshot.mindmap_nodes.contains_key(&id) {
+                return Err(CoreError::NodeNotFound(id));
+            }
+            selected_set.insert(id);
+        }
+
+        let mut top_level: Vec<MindMapNode> = selected_set
+            .iter()
+            .filter_map(|id| self.snapshot.mindmap_nodes.get(id).cloned())
+            .filter(|node| {
+                node.parent_id
+                    .is_none_or(|pid| !selected_set.contains(&pid))
+            })
+            .collect();
+        if top_level.is_empty() {
+            return Err(CoreError::EmptyBatch);
+        }
+        top_level.sort_by_key(|node| (node.order_index, node.id));
+
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for node in &top_level {
+            min_x = min_x.min(node.x);
+            min_y = min_y.min(node.y);
+            max_y = max_y.max(node.y);
+        }
+
+        let first_parent = top_level[0].parent_id;
+        let shared_parent = if top_level.iter().all(|n| n.parent_id == first_parent) {
+            first_parent
+        } else {
+            None
+        };
+
+        let trimmed_title = group_title.trim();
+        let title_opt = if trimmed_title.is_empty() {
+            None
+        } else {
+            Some(trimmed_title.to_string())
+        };
+        let group_card = Card {
+            id: CardId::new(),
+            anchor_id: None,
+            extra_anchor_ids: Vec::new(),
+            title: title_opt,
+            color: None,
+            excerpt_text: group_title,
+            note_markdown: String::new(),
+            tags: Vec::new(),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        let group_node = MindMapNode {
+            id: MindMapNodeId::new(),
+            card_id: group_card.id,
+            parent_id: shared_parent,
+            x: min_x - 280.0,
+            y: (min_y + max_y) * 0.5,
+            collapsed: false,
+            order_index: self.next_order_index(shared_parent),
+        };
+
+        let reparented_children = top_level
+            .into_iter()
+            .enumerate()
+            .map(|(idx, before)| {
+                let mut after = before.clone();
+                after.parent_id = Some(group_node.id);
+                after.order_index = i32::try_from(idx).unwrap_or(i32::MAX);
+                (before, after)
+            })
+            .collect();
+
+        let entry = UndoEntry::GroupMindMapNodes {
+            group_card,
+            group_node,
+            reparented_children,
+        };
+        let events = entry.apply_forward(&mut self.snapshot);
+        self.history.push(entry);
+        Ok(events)
+    }
+
+    fn handle_merge_cards(
+        &mut self,
+        source_node_id: MindMapNodeId,
+        target_node_id: MindMapNodeId,
+        now_ms: i64,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        if source_node_id == target_node_id {
+            return Err(CoreError::CannotMergeSameNode(source_node_id));
+        }
+        let source_node = self
+            .snapshot
+            .mindmap_nodes
+            .get(&source_node_id)
+            .cloned()
+            .ok_or(CoreError::NodeNotFound(source_node_id))?;
+        let target_node = self
+            .snapshot
+            .mindmap_nodes
+            .get(&target_node_id)
+            .cloned()
+            .ok_or(CoreError::NodeNotFound(target_node_id))?;
+        if source_node.card_id == target_node.card_id {
+            return Err(CoreError::CannotMergeSameNode(source_node_id));
+        }
+
+        let source_card = self
+            .snapshot
+            .cards
+            .get(&source_node.card_id)
+            .cloned()
+            .ok_or(CoreError::CardNotFound(source_node.card_id))?;
+        let target_card_before = self
+            .snapshot
+            .cards
+            .get(&target_node.card_id)
+            .cloned()
+            .ok_or(CoreError::CardNotFound(target_node.card_id))?;
+
+        let mut target_card_after = target_card_before.clone();
+        if !source_card.excerpt_text.is_empty() {
+            if target_card_after.excerpt_text.is_empty() {
+                target_card_after.excerpt_text = source_card.excerpt_text.clone();
+            } else {
+                target_card_after.excerpt_text.push_str("\n\n");
+                target_card_after
+                    .excerpt_text
+                    .push_str(&source_card.excerpt_text);
+            }
+        }
+        if !source_card.note_markdown.is_empty() {
+            if target_card_after.note_markdown.is_empty() {
+                target_card_after.note_markdown = source_card.note_markdown.clone();
+            } else {
+                target_card_after.note_markdown.push_str("\n\n");
+                target_card_after
+                    .note_markdown
+                    .push_str(&source_card.note_markdown);
+            }
+        }
+        for tag in &source_card.tags {
+            if !target_card_after.tags.contains(tag) {
+                target_card_after.tags.push(tag.clone());
+            }
+        }
+        if target_card_after
+            .title
+            .as_deref()
+            .is_none_or(|t| t.trim().is_empty())
+        {
+            target_card_after.title = source_card.title.clone();
+        }
+        if target_card_after.color.is_none() {
+            target_card_after.color = source_card.color;
+        }
+        for anchor_id in source_card.all_anchor_ids() {
+            if target_card_after.anchor_id.is_none() {
+                target_card_after.anchor_id = Some(anchor_id);
+            } else if !target_card_after.has_anchor(anchor_id) {
+                target_card_after.extra_anchor_ids.push(anchor_id);
+            }
+        }
+        target_card_after.updated_at_ms = now_ms;
+
+        // Redirect CardLinks touching source_card to target_card, dropping self-links & duplicates.
+        let mut existing_pairs: BTreeSet<(CardId, CardId)> = self
+            .snapshot
+            .card_links
+            .values()
+            .filter(|l| l.source_id != source_card.id && l.target_id != source_card.id)
+            .map(|l| (l.source_id, l.target_id))
+            .collect();
+        let mut removed_links = Vec::new();
+        let mut created_links = Vec::new();
+        for link in self.snapshot.card_links.values() {
+            if link.source_id == source_card.id || link.target_id == source_card.id {
+                removed_links.push(link.clone());
+                let new_src = if link.source_id == source_card.id {
+                    target_card_before.id
+                } else {
+                    link.source_id
+                };
+                let new_dst = if link.target_id == source_card.id {
+                    target_card_before.id
+                } else {
+                    link.target_id
+                };
+                if new_src != new_dst && existing_pairs.insert((new_src, new_dst)) {
+                    created_links.push(CardLink {
+                        id: LinkId::new(),
+                        source_id: new_src,
+                        target_id: new_dst,
+                        label: link.label.clone(),
+                        created_at_ms: link.created_at_ms,
+                    });
+                }
+            }
+        }
+
+        // Collect node updates in a map so each node is updated at most once cleanly.
+        let mut node_updates: BTreeMap<MindMapNodeId, (MindMapNode, MindMapNode)> = BTreeMap::new();
+
+        // If target_node is a descendant of source_node, lift target_node to source_node.parent_id first
+        // so reparenting source_node's children to target_node stays acyclic and FK-safe.
+        if self.would_create_cycle(source_node_id, Some(target_node_id)) {
+            let mut lifted = target_node.clone();
+            lifted.parent_id = source_node.parent_id;
+            lifted.order_index = source_node.order_index;
+            node_updates.insert(target_node_id, (target_node.clone(), lifted));
+        }
+
+        let mut source_children: Vec<MindMapNode> = self
+            .snapshot
+            .mindmap_nodes
+            .values()
+            .filter(|n| n.parent_id == Some(source_node_id) && n.id != target_node_id)
+            .cloned()
+            .collect();
+        source_children.sort_by_key(|n| (n.order_index, n.id));
+        let mut next_order = self.next_order_index(Some(target_node_id));
+        for child in source_children {
+            let entry = node_updates
+                .entry(child.id)
+                .or_insert_with(|| (child.clone(), child.clone()));
+            entry.1.parent_id = Some(target_node_id);
+            entry.1.order_index = next_order;
+            next_order = next_order.saturating_add(1);
+        }
+
+        // Redirect any other mind map nodes that also referenced source_card to target_card.
+        for node in self.snapshot.mindmap_nodes.values() {
+            if node.id != source_node_id && node.card_id == source_card.id {
+                let entry = node_updates
+                    .entry(node.id)
+                    .or_insert_with(|| (node.clone(), node.clone()));
+                entry.1.card_id = target_card_before.id;
+            }
+        }
+
+        let updated_nodes: Vec<(MindMapNode, MindMapNode)> = node_updates.into_values().collect();
+
+        let entry = UndoEntry::MergeCards(Box::new(MergeCardsUndo {
+            target_card_before,
+            target_card_after,
+            source_card,
+            source_node,
+            updated_nodes,
+            removed_links,
+            created_links,
+        }));
+        let events = entry.apply_forward(&mut self.snapshot);
+        self.history.push(entry);
+        Ok(events)
+    }
+
+    fn handle_detach_mindmap_node(
+        &mut self,
+        node_id: MindMapNodeId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        let before = self
+            .snapshot
+            .mindmap_nodes
+            .get(&node_id)
+            .cloned()
+            .ok_or(CoreError::NodeNotFound(node_id))?;
+        if before.parent_id.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut after = before.clone();
+        after.parent_id = None;
+        after.order_index = self.next_order_index(None);
+
+        let entry = UndoEntry::UpdateMindMapNode { before, after };
+        let events = entry.apply_forward(&mut self.snapshot);
+        self.history.push(entry);
+        Ok(events)
+    }
+
+    fn handle_expand_mindmap_path(
+        &mut self,
+        node_id: MindMapNodeId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        let start = self
+            .snapshot
+            .mindmap_nodes
+            .get(&node_id)
+            .ok_or(CoreError::NodeNotFound(node_id))?;
+        let mut cursor = start.parent_id;
+        let mut steps = 0usize;
+        let max_steps = self.snapshot.mindmap_nodes.len();
+        let mut collapsed_ancestors = Vec::new();
+        while let Some(anc_id) = cursor {
+            if steps > max_steps {
+                break;
+            }
+            steps += 1;
+            if let Some(anc) = self.snapshot.mindmap_nodes.get(&anc_id) {
+                if anc.collapsed {
+                    let mut after = anc.clone();
+                    after.collapsed = false;
+                    collapsed_ancestors.push((anc.clone(), after));
+                }
+                cursor = anc.parent_id;
+            } else {
+                break;
+            }
+        }
+        if collapsed_ancestors.is_empty() {
+            return Ok(Vec::new());
+        }
+        collapsed_ancestors.reverse();
+
+        let entry = UndoEntry::BatchUpdateMindMapNodes(collapsed_ancestors);
+        let events = entry.apply_forward(&mut self.snapshot);
+        self.history.push(entry);
+        Ok(events)
+    }
+
     fn collect_subtree_top_down(&self, root_id: MindMapNodeId) -> Vec<MindMapNode> {
         let mut result = Vec::new();
         let mut visited = BTreeSet::new();
@@ -1156,6 +2026,7 @@ impl WorkspaceState {
             .ok_or(CoreError::CardNotFound(card_id))?;
         let anchor_id = card
             .anchor_id
+            .or_else(|| card.extra_anchor_ids.first().copied())
             .ok_or(CoreError::CardHasNoSourceAnchor(card_id))?;
         let anchor = self
             .snapshot
@@ -2363,5 +3234,830 @@ mod tests {
                 .unwrap_err(),
             CoreError::CardNotFound(missing_card)
         );
+    }
+
+    #[test]
+    fn set_card_title_and_undo_redo() {
+        let mut state = WorkspaceState::new();
+        let doc_id = register_sample_doc(&mut state);
+        let (_, card_id, _) = create_sample_text_excerpt(&mut state, doc_id, None);
+
+        assert_eq!(state.snapshot().cards[&card_id].title, None);
+        assert_eq!(
+            state.snapshot().cards[&card_id].display_title(),
+            "Consistency models"
+        );
+        assert_eq!(
+            state.snapshot().cards[&card_id].color,
+            Some(AnnotationColor::Yellow)
+        );
+
+        let ev = state
+            .apply(Command::SetCardTitle {
+                card_id,
+                title: Some("  Core Thesis  ".to_string()),
+                now_ms: 5_000,
+            })
+            .unwrap();
+        assert!(matches!(
+            &ev[0],
+            DomainEvent::CardUpdated(c) if c.id == card_id && c.title.as_deref() == Some("Core Thesis")
+        ));
+        assert_eq!(
+            state.snapshot().cards[&card_id].display_title(),
+            "Core Thesis"
+        );
+        assert_eq!(
+            state.snapshot().cards[&card_id].excerpt_text,
+            "Consistency models"
+        );
+
+        // Blank title resets to None and falls back to excerpt_text.
+        state
+            .apply(Command::SetCardTitle {
+                card_id,
+                title: Some("   ".to_string()),
+                now_ms: 5_100,
+            })
+            .unwrap();
+        assert_eq!(state.snapshot().cards[&card_id].title, None);
+        assert_eq!(
+            state.snapshot().cards[&card_id].display_title(),
+            "Consistency models"
+        );
+
+        state.apply(Command::Undo).unwrap();
+        assert_eq!(
+            state.snapshot().cards[&card_id].display_title(),
+            "Core Thesis"
+        );
+        state.apply(Command::Undo).unwrap();
+        assert_eq!(state.snapshot().cards[&card_id].title, None);
+        state.apply(Command::Redo).unwrap();
+        assert_eq!(
+            state.snapshot().cards[&card_id].display_title(),
+            "Core Thesis"
+        );
+
+        // Missing card returns error cleanly.
+        let missing = CardId::new();
+        assert_eq!(
+            state
+                .apply(Command::SetCardTitle {
+                    card_id: missing,
+                    title: Some("Nope".to_string()),
+                    now_ms: 5_200,
+                })
+                .unwrap_err(),
+            CoreError::CardNotFound(missing)
+        );
+    }
+
+    #[test]
+    fn set_cards_color_syncs_all_bound_text_anchors_and_undo_restores_both() {
+        let mut state = WorkspaceState::new();
+        let doc_id = register_sample_doc(&mut state);
+        let (a1, c1, n1) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 0.0,
+                y: 0.0,
+            }),
+        );
+        let (a2, c2, n2) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 200.0,
+                y: 0.0,
+            }),
+        );
+        let (n1, n2) = (n1.unwrap(), n2.unwrap());
+
+        // Merge c2 into c1 so c1 has 1:2 anchors (a1 + extra a2).
+        state
+            .apply(Command::MergeCards {
+                source_node_id: n2,
+                target_node_id: n1,
+                now_ms: 3_000,
+            })
+            .unwrap();
+        assert!(!state.snapshot().cards.contains_key(&c2));
+        assert_eq!(state.snapshot().cards[&c1].all_anchor_ids(), vec![a1, a2]);
+
+        // Also add a standalone card to verify batch color update with mixed card types.
+        let standalone_ev = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "Standalone".to_string(),
+                note_markdown: String::new(),
+                tags: vec![],
+                mindmap: None,
+                now_ms: 3_100,
+            })
+            .unwrap();
+        let c_standalone = match &standalone_ev[0] {
+            DomainEvent::CardCreated(c) => c.id,
+            _ => unreachable!(),
+        };
+
+        // Atomic validation on missing card ID.
+        let snap_before = state.snapshot().clone();
+        let missing = CardId::new();
+        assert_eq!(
+            state
+                .apply(Command::SetCardsColor {
+                    card_ids: vec![c1, missing],
+                    color: AnnotationColor::Purple,
+                    now_ms: 4_000,
+                })
+                .unwrap_err(),
+            CoreError::CardNotFound(missing)
+        );
+        assert_eq!(state.snapshot(), &snap_before);
+
+        // Apply batch color change to c1 (2 text anchors) and c_standalone (0 anchors).
+        let events = state
+            .apply(Command::SetCardsColor {
+                card_ids: vec![c1, c_standalone, c1],
+                color: AnnotationColor::Blue,
+                now_ms: 4_100,
+            })
+            .unwrap();
+
+        let updated_anchor_ids: Vec<AnchorId> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                DomainEvent::AnchorUpdated(a) => Some(a.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(updated_anchor_ids, vec![a1, a2]);
+        assert_eq!(
+            state.snapshot().cards[&c1].color,
+            Some(AnnotationColor::Blue)
+        );
+        assert_eq!(
+            state.snapshot().cards[&c_standalone].color,
+            Some(AnnotationColor::Blue)
+        );
+        for aid in [a1, a2] {
+            match &state.snapshot().anchors[&aid].payload {
+                AnchorPayload::Text { style, .. } => {
+                    assert_eq!(style.color(), AnnotationColor::Blue);
+                }
+                _ => panic!("expected Text anchor"),
+            }
+        }
+
+        // Single Undo restores BOTH cards and BOTH PDF text anchors.
+        let undo_ev = state.apply(Command::Undo).unwrap();
+        assert!(undo_ev
+            .iter()
+            .any(|ev| matches!(ev, DomainEvent::AnchorUpdated(a) if a.id == a1)));
+        assert!(undo_ev
+            .iter()
+            .any(|ev| matches!(ev, DomainEvent::AnchorUpdated(a) if a.id == a2)));
+        assert_eq!(
+            state.snapshot().cards[&c1].color,
+            Some(AnnotationColor::Yellow)
+        );
+        assert_eq!(state.snapshot().cards[&c_standalone].color, None);
+        for aid in [a1, a2] {
+            match &state.snapshot().anchors[&aid].payload {
+                AnchorPayload::Text { style, .. } => {
+                    assert_eq!(style.color(), AnnotationColor::Yellow);
+                }
+                _ => panic!("expected Text anchor"),
+            }
+        }
+
+        // Redo reapplies color to both cards and anchors.
+        state.apply(Command::Redo).unwrap();
+        assert_eq!(
+            state.snapshot().cards[&c1].color,
+            Some(AnnotationColor::Blue)
+        );
+        for aid in [a1, a2] {
+            match &state.snapshot().anchors[&aid].payload {
+                AnchorPayload::Text { style, .. } => {
+                    assert_eq!(style.color(), AnnotationColor::Blue);
+                }
+                _ => panic!("expected Text anchor"),
+            }
+        }
+    }
+
+    #[test]
+    fn batch_move_commit_and_batch_remove_cascade_and_reparent_preserve_cards_and_undo() {
+        let mut state = WorkspaceState::new();
+        let doc_id = register_sample_doc(&mut state);
+        // Tree: root -> mid -> child -> grandchild
+        let (_, c_root, n_root) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 0.0,
+                y: 0.0,
+            }),
+        );
+        let n_root = n_root.unwrap();
+        let (_, c_mid, n_mid) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: Some(n_root),
+                x: 100.0,
+                y: 10.0,
+            }),
+        );
+        let n_mid = n_mid.unwrap();
+        let (_, c_child, n_child) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: Some(n_mid),
+                x: 200.0,
+                y: 20.0,
+            }),
+        );
+        let n_child = n_child.unwrap();
+        let (_, c_gc, n_gc) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: Some(n_child),
+                x: 300.0,
+                y: 30.0,
+            }),
+        );
+        let n_gc = n_gc.unwrap();
+
+        // Populate redo stack and verify BatchMoveMindMapNodes does not push undo or clear redo.
+        state
+            .apply(Command::ToggleMindMapNodeCollapse { node_id: n_root })
+            .unwrap();
+        state.apply(Command::Undo).unwrap();
+        assert!(state.can_redo());
+
+        let live_ev = state
+            .apply(Command::BatchMoveMindMapNodes {
+                moves: vec![(n_mid, 110.0, 25.0), (n_child, 210.0, 35.0)],
+            })
+            .unwrap();
+        assert_eq!(
+            live_ev,
+            vec![
+                DomainEvent::MindMapNodeMoved {
+                    node_id: n_mid,
+                    x: 110.0,
+                    y: 25.0,
+                    debounced: true,
+                },
+                DomainEvent::MindMapNodeMoved {
+                    node_id: n_child,
+                    x: 210.0,
+                    y: 35.0,
+                    debounced: true,
+                },
+            ]
+        );
+        assert!(state.can_redo());
+
+        // CommitBatchMindMapNodeMove pushes ONE undo entry and clears redo.
+        let commit_ev = state
+            .apply(Command::CommitBatchMindMapNodeMove {
+                deltas: vec![
+                    (n_mid, 100.0, 10.0, 150.0, 60.0),
+                    (n_child, 200.0, 20.0, 250.0, 70.0),
+                ],
+            })
+            .unwrap();
+        assert_eq!(commit_ev.len(), 2);
+        assert!(!state.can_redo());
+        assert_eq!(state.snapshot().mindmap_nodes[&n_mid].x, 150.0);
+        assert_eq!(state.snapshot().mindmap_nodes[&n_child].y, 70.0);
+
+        state.apply(Command::Undo).unwrap();
+        assert_eq!(state.snapshot().mindmap_nodes[&n_mid].x, 100.0);
+        assert_eq!(state.snapshot().mindmap_nodes[&n_child].y, 20.0);
+        state.apply(Command::Redo).unwrap();
+        assert_eq!(state.snapshot().mindmap_nodes[&n_mid].x, 150.0);
+        assert_eq!(state.snapshot().mindmap_nodes[&n_child].y, 70.0);
+
+        // BatchRemoveMindMapNodes (cascade = false) removing both n_mid and n_child:
+        // n_gc must reparent to n_root BEFORE n_child is removed, and n_child removed BEFORE n_mid!
+        let snap_pre_remove = state.snapshot().clone();
+        let reparent_ev = state
+            .apply(Command::BatchRemoveMindMapNodes {
+                node_ids: vec![n_mid, n_child, n_mid],
+                cascade: false,
+            })
+            .unwrap();
+        assert_eq!(reparent_ev.len(), 3);
+        assert!(matches!(
+            &reparent_ev[0],
+            DomainEvent::MindMapNodeUpdated(n) if n.id == n_gc && n.parent_id == Some(n_root)
+        ));
+        assert_eq!(reparent_ev[1], DomainEvent::MindMapNodeRemoved(n_child));
+        assert_eq!(reparent_ev[2], DomainEvent::MindMapNodeRemoved(n_mid));
+        // All 4 cards & 4 anchors preserved!
+        assert_eq!(state.snapshot().cards.len(), 4);
+        assert_eq!(state.snapshot().anchors.len(), 4);
+        assert!(state.snapshot().cards.contains_key(&c_root));
+        assert!(state.snapshot().cards.contains_key(&c_mid));
+        assert!(state.snapshot().cards.contains_key(&c_child));
+        assert!(state.snapshot().cards.contains_key(&c_gc));
+
+        // Undo reparent batch remove: creates n_mid, then n_child, then updates n_gc.
+        let undo_rep = state.apply(Command::Undo).unwrap();
+        assert!(matches!(
+            &undo_rep[0],
+            DomainEvent::MindMapNodeCreated(n) if n.id == n_mid
+        ));
+        assert!(matches!(
+            &undo_rep[1],
+            DomainEvent::MindMapNodeCreated(n) if n.id == n_child
+        ));
+        assert!(matches!(
+            &undo_rep[2],
+            DomainEvent::MindMapNodeUpdated(n) if n.id == n_gc && n.parent_id == Some(n_child)
+        ));
+        assert_eq!(state.snapshot(), &snap_pre_remove);
+
+        // BatchRemoveMindMapNodes (cascade = true) on [n_child, n_mid]:
+        // Removes n_gc, n_child, n_mid bottom-up in one atomic step, preserving all cards.
+        let cascade_ev = state
+            .apply(Command::BatchRemoveMindMapNodes {
+                node_ids: vec![n_child, n_mid],
+                cascade: true,
+            })
+            .unwrap();
+        assert_eq!(
+            cascade_ev,
+            vec![
+                DomainEvent::MindMapNodeRemoved(n_gc),
+                DomainEvent::MindMapNodeRemoved(n_child),
+                DomainEvent::MindMapNodeRemoved(n_mid),
+            ]
+        );
+        assert_eq!(state.snapshot().mindmap_nodes.len(), 1);
+        assert_eq!(state.snapshot().cards.len(), 4);
+        assert_eq!(state.snapshot().anchors.len(), 4);
+
+        // Undo restores top-down (n_mid -> n_child -> n_gc).
+        let undo_cas = state.apply(Command::Undo).unwrap();
+        let created_ids: Vec<MindMapNodeId> = undo_cas
+            .iter()
+            .map(|ev| match ev {
+                DomainEvent::MindMapNodeCreated(n) => n.id,
+                other => panic!("expected MindMapNodeCreated, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(created_ids, vec![n_mid, n_child, n_gc]);
+        assert_eq!(state.snapshot(), &snap_pre_remove);
+    }
+
+    #[test]
+    fn group_mindmap_nodes_creates_parent_and_undoes_in_fk_safe_order() {
+        let mut state = WorkspaceState::new();
+        let doc_id = register_sample_doc(&mut state);
+        let (_, _, n_root) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 0.0,
+                y: 0.0,
+            }),
+        );
+        let n_root = n_root.unwrap();
+        let (_, _, n_a) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: Some(n_root),
+                x: 300.0,
+                y: 100.0,
+            }),
+        );
+        let n_a = n_a.unwrap();
+        let (_, _, n_b) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: Some(n_root),
+                x: 340.0,
+                y: 220.0,
+            }),
+        );
+        let n_b = n_b.unwrap();
+        let (_, _, n_a_child) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: Some(n_a),
+                x: 560.0,
+                y: 100.0,
+            }),
+        );
+        let n_a_child = n_a_child.unwrap();
+
+        // Empty batch returns EmptyBatch error.
+        assert_eq!(
+            state
+                .apply(Command::GroupMindMapNodes {
+                    node_ids: vec![],
+                    group_title: "Empty".to_string(),
+                    now_ms: 4_000,
+                })
+                .unwrap_err(),
+            CoreError::EmptyBatch
+        );
+
+        let snap_before = state.snapshot().clone();
+        // Selecting n_a, n_b, and n_a_child: only top-level [n_a, n_b] are reparented under group node!
+        let events = state
+            .apply(Command::GroupMindMapNodes {
+                node_ids: vec![n_a, n_b, n_a_child],
+                group_title: "Replication Group".to_string(),
+                now_ms: 5_000,
+            })
+            .unwrap();
+        assert_eq!(events.len(), 4);
+        let group_card_id = match &events[0] {
+            DomainEvent::CardCreated(c) => {
+                assert_eq!(c.title.as_deref(), Some("Replication Group"));
+                c.id
+            }
+            other => panic!("expected CardCreated first, got {other:?}"),
+        };
+        let group_node_id = match &events[1] {
+            DomainEvent::MindMapNodeCreated(n) => {
+                assert_eq!(n.card_id, group_card_id);
+                assert_eq!(n.parent_id, Some(n_root));
+                assert!((n.x - (300.0 - 280.0)).abs() < 1e-4);
+                assert!((n.y - 160.0).abs() < 1e-4);
+                n.id
+            }
+            other => panic!("expected MindMapNodeCreated second, got {other:?}"),
+        };
+        assert!(matches!(
+            &events[2],
+            DomainEvent::MindMapNodeUpdated(n) if n.parent_id == Some(group_node_id)
+        ));
+        assert!(matches!(
+            &events[3],
+            DomainEvent::MindMapNodeUpdated(n) if n.parent_id == Some(group_node_id)
+        ));
+        // n_a_child remains attached to n_a.
+        assert_eq!(
+            state.snapshot().mindmap_nodes[&n_a_child].parent_id,
+            Some(n_a)
+        );
+
+        // Undo must restore n_a & n_b parents BEFORE removing group_node & group_card!
+        let undo_ev = state.apply(Command::Undo).unwrap();
+        assert_eq!(undo_ev.len(), 4);
+        assert!(matches!(
+            &undo_ev[0],
+            DomainEvent::MindMapNodeUpdated(n) if n.parent_id == Some(n_root)
+        ));
+        assert!(matches!(
+            &undo_ev[1],
+            DomainEvent::MindMapNodeUpdated(n) if n.parent_id == Some(n_root)
+        ));
+        assert_eq!(undo_ev[2], DomainEvent::MindMapNodeRemoved(group_node_id));
+        assert_eq!(undo_ev[3], DomainEvent::CardRemoved(group_card_id));
+        assert_eq!(state.snapshot(), &snap_before);
+
+        // Redo restores the group cleanly.
+        state.apply(Command::Redo).unwrap();
+        assert!(state.snapshot().mindmap_nodes.contains_key(&group_node_id));
+        assert_eq!(
+            state.snapshot().mindmap_nodes[&n_a].parent_id,
+            Some(group_node_id)
+        );
+        assert_eq!(
+            state.snapshot().mindmap_nodes[&n_b].parent_id,
+            Some(group_node_id)
+        );
+    }
+
+    #[test]
+    fn merge_cards_unifies_anchors_1_to_n_redirects_links_handles_descendant_target_and_undoes_atomically(
+    ) {
+        let mut state = WorkspaceState::new();
+        let doc_id = register_sample_doc(&mut state);
+
+        // Build tree: root -> source -> mid -> target, plus source -> sibling_child, and external card.
+        let (_, _, n_root) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 0.0,
+                y: 0.0,
+            }),
+        );
+        let n_root = n_root.unwrap();
+
+        let (a_src, c_src, n_src) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: Some(n_root),
+                x: 100.0,
+                y: 0.0,
+            }),
+        );
+        let n_src = n_src.unwrap();
+
+        let (_, _, n_mid) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: Some(n_src),
+                x: 200.0,
+                y: 0.0,
+            }),
+        );
+        let n_mid = n_mid.unwrap();
+
+        let (a_tgt, c_tgt, n_tgt) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: Some(n_mid),
+                x: 300.0,
+                y: 0.0,
+            }),
+        );
+        let n_tgt = n_tgt.unwrap();
+
+        let (_, c_ext, _) = create_sample_text_excerpt(&mut state, doc_id, None);
+
+        // Populate distinct notes, tags, and title on source & target.
+        state
+            .apply(Command::UpdateCardNote {
+                card_id: c_src,
+                note_markdown: "Source note".to_string(),
+                now_ms: 2_100,
+            })
+            .unwrap();
+        state
+            .apply(Command::UpdateCardTags {
+                card_id: c_src,
+                tags: vec!["shared".to_string(), "src_only".to_string()],
+                now_ms: 2_110,
+            })
+            .unwrap();
+        state
+            .apply(Command::SetCardTitle {
+                card_id: c_src,
+                title: Some("Inherited Title".to_string()),
+                now_ms: 2_120,
+            })
+            .unwrap();
+        state
+            .apply(Command::UpdateCardNote {
+                card_id: c_tgt,
+                note_markdown: "Target note".to_string(),
+                now_ms: 2_130,
+            })
+            .unwrap();
+        state
+            .apply(Command::UpdateCardTags {
+                card_id: c_tgt,
+                tags: vec!["shared".to_string(), "tgt_only".to_string()],
+                now_ms: 2_140,
+            })
+            .unwrap();
+
+        // Links:
+        // 1. c_src -> c_tgt (becomes self-link -> must be dropped!)
+        // 2. c_src -> c_ext (redirects to c_tgt -> c_ext)
+        // 3. c_ext -> c_src (redirects to c_ext -> c_tgt, but c_ext -> c_tgt ALREADY exists -> duplicate dropped!)
+        state
+            .apply(Command::CreateCardLink {
+                source_id: c_src,
+                target_id: c_tgt,
+                label: Some("self".to_string()),
+                now_ms: 2_200,
+            })
+            .unwrap();
+        state
+            .apply(Command::CreateCardLink {
+                source_id: c_src,
+                target_id: c_ext,
+                label: Some("out".to_string()),
+                now_ms: 2_210,
+            })
+            .unwrap();
+        state
+            .apply(Command::CreateCardLink {
+                source_id: c_ext,
+                target_id: c_src,
+                label: Some("in_dup".to_string()),
+                now_ms: 2_220,
+            })
+            .unwrap();
+        state
+            .apply(Command::CreateCardLink {
+                source_id: c_ext,
+                target_id: c_tgt,
+                label: Some("in_existing".to_string()),
+                now_ms: 2_230,
+            })
+            .unwrap();
+
+        // Self-merge is rejected.
+        assert_eq!(
+            state
+                .apply(Command::MergeCards {
+                    source_node_id: n_src,
+                    target_node_id: n_src,
+                    now_ms: 2_900,
+                })
+                .unwrap_err(),
+            CoreError::CannotMergeSameNode(n_src)
+        );
+
+        let snap_before_merge = state.snapshot().clone();
+
+        // Merge n_src into descendant n_tgt!
+        let merge_events = state
+            .apply(Command::MergeCards {
+                source_node_id: n_src,
+                target_node_id: n_tgt,
+                now_ms: 3_000,
+            })
+            .unwrap();
+
+        // Verify FK-safe event ordering: CardRemoved(c_src) is strictly AFTER MindMapNodeRemoved(n_src)
+        // and all CardLinkRemoved events.
+        let pos_node_removed = merge_events
+            .iter()
+            .position(|e| e == &DomainEvent::MindMapNodeRemoved(n_src))
+            .unwrap();
+        let pos_card_removed = merge_events
+            .iter()
+            .position(|e| e == &DomainEvent::CardRemoved(c_src))
+            .unwrap();
+        assert!(pos_node_removed < pos_card_removed);
+
+        // Verify 1 Card : N Anchors & content merge.
+        assert!(!state.snapshot().cards.contains_key(&c_src));
+        assert!(!state.snapshot().mindmap_nodes.contains_key(&n_src));
+        let merged = &state.snapshot().cards[&c_tgt];
+        assert_eq!(merged.all_anchor_ids(), vec![a_tgt, a_src]);
+        assert!(merged.has_anchor(a_tgt));
+        assert!(merged.has_anchor(a_src));
+        assert_eq!(state.card_for_anchor(a_src).unwrap().id, c_tgt);
+        assert_eq!(state.card_for_anchor(a_tgt).unwrap().id, c_tgt);
+        assert_eq!(merged.title.as_deref(), Some("Inherited Title"));
+        assert_eq!(merged.note_markdown, "Target note\n\nSource note");
+        assert_eq!(
+            merged.tags,
+            vec![
+                "shared".to_string(),
+                "tgt_only".to_string(),
+                "src_only".to_string()
+            ]
+        );
+
+        // Verify tree stayed acyclic: n_tgt lifted to n_root, n_mid reparented under n_tgt!
+        assert_eq!(
+            state.snapshot().mindmap_nodes[&n_tgt].parent_id,
+            Some(n_root)
+        );
+        assert_eq!(
+            state.snapshot().mindmap_nodes[&n_mid].parent_id,
+            Some(n_tgt)
+        );
+        assert!(!state.would_create_cycle(n_mid, Some(n_tgt)));
+
+        // Verify links: only (c_ext -> c_tgt) and (c_tgt -> c_ext) remain (no self-link, no dup!).
+        let link_pairs: BTreeSet<(CardId, CardId)> = state
+            .snapshot()
+            .card_links
+            .values()
+            .map(|l| (l.source_id, l.target_id))
+            .collect();
+        assert_eq!(link_pairs.len(), 2);
+        assert!(link_pairs.contains(&(c_ext, c_tgt)));
+        assert!(link_pairs.contains(&(c_tgt, c_ext)));
+
+        // Single atomic Undo restores EVERYTHING identically!
+        let undo_events = state.apply(Command::Undo).unwrap();
+        let pos_src_card_created = undo_events
+            .iter()
+            .position(|e| matches!(e, DomainEvent::CardCreated(c) if c.id == c_src))
+            .unwrap();
+        let pos_src_node_created = undo_events
+            .iter()
+            .position(|e| matches!(e, DomainEvent::MindMapNodeCreated(n) if n.id == n_src))
+            .unwrap();
+        assert!(pos_src_card_created < pos_src_node_created);
+        assert_eq!(state.snapshot(), &snap_before_merge);
+
+        // Redo reapplies merge cleanly.
+        state.apply(Command::Redo).unwrap();
+        assert!(!state.snapshot().cards.contains_key(&c_src));
+        assert_eq!(state.card_for_anchor(a_src).unwrap().id, c_tgt);
+    }
+
+    #[test]
+    fn detach_mindmap_node_and_expand_mindmap_path() {
+        let mut state = WorkspaceState::new();
+        let doc_id = register_sample_doc(&mut state);
+        let (_, _, n_root) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 0.0,
+                y: 0.0,
+            }),
+        );
+        let n_root = n_root.unwrap();
+        let (_, _, n_mid) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: Some(n_root),
+                x: 100.0,
+                y: 0.0,
+            }),
+        );
+        let n_mid = n_mid.unwrap();
+        let (_, _, n_leaf) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: Some(n_mid),
+                x: 200.0,
+                y: 0.0,
+            }),
+        );
+        let n_leaf = n_leaf.unwrap();
+
+        // Detaching an already-root node is a clean no-op.
+        assert!(state
+            .apply(Command::DetachMindMapNode { node_id: n_root })
+            .unwrap()
+            .is_empty());
+
+        // Collapse both n_root and n_mid, then ExpandMindMapPath on n_leaf.
+        state
+            .apply(Command::ToggleMindMapNodeCollapse { node_id: n_root })
+            .unwrap();
+        state
+            .apply(Command::ToggleMindMapNodeCollapse { node_id: n_mid })
+            .unwrap();
+        assert!(state.snapshot().mindmap_nodes[&n_root].collapsed);
+        assert!(state.snapshot().mindmap_nodes[&n_mid].collapsed);
+
+        let expand_ev = state
+            .apply(Command::ExpandMindMapPath { node_id: n_leaf })
+            .unwrap();
+        assert_eq!(expand_ev.len(), 2);
+        assert!(!state.snapshot().mindmap_nodes[&n_root].collapsed);
+        assert!(!state.snapshot().mindmap_nodes[&n_mid].collapsed);
+
+        // Expanding again when no ancestor is collapsed is a clean no-op.
+        assert!(state
+            .apply(Command::ExpandMindMapPath { node_id: n_leaf })
+            .unwrap()
+            .is_empty());
+
+        // Undo re-collapses both ancestors atomically.
+        state.apply(Command::Undo).unwrap();
+        assert!(state.snapshot().mindmap_nodes[&n_root].collapsed);
+        assert!(state.snapshot().mindmap_nodes[&n_mid].collapsed);
+        state.apply(Command::Redo).unwrap();
+        assert!(!state.snapshot().mindmap_nodes[&n_root].collapsed);
+        assert!(!state.snapshot().mindmap_nodes[&n_mid].collapsed);
+
+        // Detach n_leaf -> becomes root; Undo restores parent_id = Some(n_mid).
+        let detach_ev = state
+            .apply(Command::DetachMindMapNode { node_id: n_leaf })
+            .unwrap();
+        assert!(matches!(
+            &detach_ev[0],
+            DomainEvent::MindMapNodeUpdated(n) if n.id == n_leaf && n.parent_id.is_none()
+        ));
+        assert_eq!(state.snapshot().mindmap_nodes[&n_leaf].parent_id, None);
+
+        state.apply(Command::Undo).unwrap();
+        assert_eq!(
+            state.snapshot().mindmap_nodes[&n_leaf].parent_id,
+            Some(n_mid)
+        );
+        state.apply(Command::Redo).unwrap();
+        assert_eq!(state.snapshot().mindmap_nodes[&n_leaf].parent_id, None);
     }
 }

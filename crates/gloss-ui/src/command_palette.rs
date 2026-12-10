@@ -465,6 +465,7 @@ mod tests {
             focused_anchor_id: None,
             selected_card_id: Some(card_a),
             selected_node_id: None,
+            focus_mindmap_node_request: None,
             can_undo: false,
             can_redo: false,
             backend_status: "纯Rust回退",

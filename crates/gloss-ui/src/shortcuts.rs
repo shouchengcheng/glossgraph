@@ -1,12 +1,16 @@
 //! Centralized single-hand PC keyboard shortcut parser with IME/text-input focus guard.
 
-use gloss_core::AnnotationStyle;
+use std::collections::BTreeSet;
 
-use crate::view_model::{UiIntent, UiLocalState, UiViewModel};
+use gloss_core::{AnnotationColor, AnnotationStyle, CardId, MindMapNodeId};
+use gloss_graph::NavDirection;
+
+use crate::mindmap_pane::{NODE_HEIGHT, NODE_WIDTH};
+use crate::view_model::{world_to_screen, UiIntent, UiLocalState, UiViewModel};
 
 /// Processes global workspace keyboard shortcuts and emits pure [`UiIntent`]s or local view updates.
 ///
-/// When any text input has keyboard focus (`ctx.egui_wants_keyboard_input()`), only `Esc`
+/// When any text input or inline node title editor has keyboard focus, only `Esc`
 /// (layered cancel) and `Cmd/Ctrl + K` (toggle command palette) are intercepted; all other
 /// shortcuts yield cleanly to Chinese IME / Markdown input.
 pub fn process_global_shortcuts(
@@ -15,7 +19,7 @@ pub fn process_global_shortcuts(
     local: &mut UiLocalState,
     intents: &mut Vec<UiIntent>,
 ) {
-    let wants_text_input = ctx.egui_wants_keyboard_input();
+    let wants_text_input = ctx.egui_wants_keyboard_input() || local.inline_edit_node_id.is_some();
 
     let (escape, cmd_k) = ctx.input(|i| {
         let mut esc = false;
@@ -41,12 +45,20 @@ pub fn process_global_shortcuts(
     });
 
     if escape {
-        if local.command_palette_open {
+        if local.inline_edit_node_id.is_some() {
+            local.inline_edit_node_id = None;
+            local.inline_edit_just_opened = false;
+        } else if local.command_palette_open {
             local.command_palette_open = false;
         } else if local.pending_reader_selection.is_some() {
             local.pending_reader_selection = None;
         } else if local.reparent_source_node_id.is_some() {
             local.reparent_source_node_id = None;
+        } else if local.hoist_root_node_id.is_some() {
+            local.hoist_root_node_id = None;
+            local.pending_fit_to_view = true;
+        } else if local.selected_node_ids.len() >= 2 {
+            local.selected_node_ids.clear();
         } else if local.inspector_open {
             local.inspector_open = false;
         }
@@ -71,7 +83,8 @@ pub fn process_global_shortcuts(
         for event in &i.events {
             let egui::Event::Key {
                 key,
-                pressed: true,
+                pressed,
+                repeat,
                 modifiers,
                 ..
             } = event
@@ -83,13 +96,41 @@ pub fn process_global_shortcuts(
             let cmd_shift = m.command && m.shift && !m.alt;
             let no_mods = !m.command && !m.alt && !m.ctrl && !m.shift;
 
+            if *key == egui::Key::Space {
+                if *pressed && !*repeat && no_mods {
+                    snap.space_pressed = true;
+                } else if !*pressed {
+                    snap.space_released = true;
+                }
+                continue;
+            }
+
+            if !*pressed {
+                continue;
+            }
+
             match *key {
                 egui::Key::I if cmd_only => snap.cmd_i = true,
                 egui::Key::O if cmd_only => snap.cmd_o = true,
+                egui::Key::G if cmd_only => snap.cmd_g = true,
+                egui::Key::L if cmd_only => snap.cmd_l = true,
+                egui::Key::F if cmd_shift => snap.cmd_shift_f = true,
+                egui::Key::D if cmd_shift => snap.cmd_shift_d = true,
                 egui::Key::Z if cmd_shift => snap.cmd_redo = true,
                 egui::Key::Y if cmd_only => snap.cmd_redo = true,
                 egui::Key::Z if cmd_only => snap.cmd_undo = true,
-                egui::Key::Num0 if cmd_only => snap.cmd_reset_zoom = true,
+                egui::Key::Num0 if cmd_only => snap.cmd_fit_view = true,
+                egui::Key::Num1 if cmd_only => snap.cmd_zoom_100 = true,
+                egui::Key::Num1 if no_mods => snap.color_key = Some(AnnotationColor::Yellow),
+                egui::Key::Num2 if no_mods => snap.color_key = Some(AnnotationColor::Green),
+                egui::Key::Num3 if no_mods => snap.color_key = Some(AnnotationColor::Blue),
+                egui::Key::Num4 if no_mods => snap.color_key = Some(AnnotationColor::Pink),
+                egui::Key::Num5 if no_mods => snap.color_key = Some(AnnotationColor::Purple),
+                egui::Key::F2 if no_mods => snap.key_f2 = true,
+                egui::Key::ArrowUp if no_mods => snap.nav_dir = Some(NavDirection::Up),
+                egui::Key::ArrowDown if no_mods => snap.nav_dir = Some(NavDirection::Down),
+                egui::Key::ArrowLeft if no_mods => snap.nav_dir = Some(NavDirection::Left),
+                egui::Key::ArrowRight if no_mods => snap.nav_dir = Some(NavDirection::Right),
                 egui::Key::OpenBracket | egui::Key::PageUp if no_mods => snap.prev_page = true,
                 egui::Key::CloseBracket | egui::Key::PageDown if no_mods => snap.next_page = true,
                 egui::Key::H if no_mods => snap.key_h = true,
@@ -122,12 +163,22 @@ pub fn process_global_shortcuts(
         intents.push(UiIntent::Undo);
     }
 
-    if snapshot.cmd_reset_zoom {
+    if snapshot.cmd_fit_view {
         if vm.active_doc_id.is_some() {
             intents.push(UiIntent::SetFitToWidth(true));
             intents.push(UiIntent::SetZoom(1.0));
         }
-        local.reset_view();
+        local.pending_fit_to_view = true;
+        local.camera_focus_target = None;
+    }
+
+    if snapshot.cmd_zoom_100 {
+        local.canvas_zoom = 1.0;
+        local.camera_focus_target = None;
+    }
+
+    if snapshot.cmd_l {
+        local.show_mindmap_links = !local.show_mindmap_links;
     }
 
     if snapshot.prev_page && vm.active_doc_id.is_some() && vm.active_page_idx > 0 {
@@ -188,6 +239,139 @@ pub fn process_global_shortcuts(
         .selected_node_id
         .filter(|id| vm.snapshot.mindmap_nodes.contains_key(id));
 
+    let valid_multi_nodes: Vec<MindMapNodeId> = local
+        .selected_node_ids
+        .iter()
+        .copied()
+        .filter(|id| vm.snapshot.mindmap_nodes.contains_key(id))
+        .collect();
+
+    // Space short-press tap toggles collapse; Space + Drag pans without toggling
+    if snapshot.space_pressed {
+        local.space_pressed_for_tap = true;
+        local.space_dragged = false;
+    }
+    if snapshot.space_released {
+        if local.space_pressed_for_tap && !local.space_dragged {
+            if let Some(node_id) = valid_selected_node {
+                intents.push(UiIntent::ToggleMindMapNodeCollapse { node_id });
+            }
+        }
+        local.space_pressed_for_tap = false;
+        local.space_dragged = false;
+    }
+
+    if snapshot.cmd_g {
+        let group_nodes = if !valid_multi_nodes.is_empty() {
+            valid_multi_nodes.clone()
+        } else if let Some(node_id) = valid_selected_node {
+            vec![node_id]
+        } else {
+            Vec::new()
+        };
+        if !group_nodes.is_empty() {
+            intents.push(UiIntent::GroupMindMapNodes {
+                node_ids: group_nodes,
+                group_title: "新分组".to_owned(),
+            });
+        }
+    }
+
+    if snapshot.cmd_shift_f {
+        if let Some(node_id) = valid_selected_node {
+            if local.hoist_root_node_id == Some(node_id) {
+                local.hoist_root_node_id = None;
+            } else {
+                local.hoist_root_node_id = Some(node_id);
+            }
+            local.pending_fit_to_view = true;
+        } else if local.hoist_root_node_id.is_some() {
+            local.hoist_root_node_id = None;
+            local.pending_fit_to_view = true;
+        }
+    }
+
+    if snapshot.cmd_shift_d {
+        if let Some(node_id) = valid_selected_node {
+            intents.push(UiIntent::DetachMindMapNode { node_id });
+        }
+    }
+
+    if let Some(color) = snapshot.color_key {
+        let mut unique_cards = BTreeSet::new();
+        if !valid_multi_nodes.is_empty() {
+            for &nid in &valid_multi_nodes {
+                if let Some(node) = vm.snapshot.mindmap_nodes.get(&nid) {
+                    unique_cards.insert(node.card_id);
+                }
+            }
+        } else if let Some(nid) = valid_selected_node {
+            if let Some(node) = vm.snapshot.mindmap_nodes.get(&nid) {
+                unique_cards.insert(node.card_id);
+            }
+        } else if let Some(cid) = vm
+            .selected_card_id
+            .filter(|id| vm.snapshot.cards.contains_key(id))
+        {
+            unique_cards.insert(cid);
+        }
+        if !unique_cards.is_empty() {
+            let card_ids: Vec<CardId> = unique_cards.into_iter().collect();
+            intents.push(UiIntent::SetCardsColor { card_ids, color });
+        }
+    }
+
+    if snapshot.key_f2 {
+        if let Some(node_id) = valid_selected_node {
+            let draft = vm
+                .snapshot
+                .mindmap_nodes
+                .get(&node_id)
+                .and_then(|n| vm.snapshot.cards.get(&n.card_id))
+                .map(|c| c.display_title().to_owned())
+                .unwrap_or_default();
+            local.inline_edit_node_id = Some(node_id);
+            local.inline_edit_draft = draft;
+            local.inline_edit_just_opened = true;
+            return;
+        }
+    }
+
+    if let Some(dir) = snapshot.nav_dir {
+        if let Some(curr) = valid_selected_node {
+            if let Some(next_id) =
+                vm.forest
+                    .navigate_direction(vm.snapshot, curr, dir, local.hoist_root_node_id)
+            {
+                intents.push(UiIntent::SelectMindMapNode(next_id));
+                local.selected_node_ids.clear();
+                local.selected_node_ids.insert(next_id);
+                if let (Some(canvas_rect), Some(node)) = (
+                    local.last_canvas_rect,
+                    vm.snapshot.mindmap_nodes.get(&next_id),
+                ) {
+                    let zoom = if local.canvas_zoom.is_finite() && local.canvas_zoom > 1.0e-4 {
+                        local.canvas_zoom
+                    } else {
+                        1.0
+                    };
+                    let min_screen =
+                        world_to_screen(canvas_rect.min, local.pan_offset, zoom, node.x, node.y);
+                    let node_rect = egui::Rect::from_min_size(
+                        min_screen,
+                        egui::vec2(NODE_WIDTH * zoom, NODE_HEIGHT * zoom),
+                    );
+                    if !canvas_rect.contains_rect(node_rect) {
+                        local.camera_focus_target = Some(egui::vec2(
+                            canvas_rect.width() * 0.5 - (node.x + NODE_WIDTH * 0.5) * zoom,
+                            canvas_rect.height() * 0.5 - (node.y + NODE_HEIGHT * 0.5) * zoom,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     if snapshot.key_tab {
         if let Some(parent_id) = valid_selected_node {
             intents.push(UiIntent::CreateStandaloneCard {
@@ -212,7 +396,12 @@ pub fn process_global_shortcuts(
     }
 
     if snapshot.key_delete {
-        if let Some(node_id) = valid_selected_node {
+        if valid_multi_nodes.len() >= 2 {
+            intents.push(UiIntent::BatchRemoveMindMapNodes {
+                node_ids: valid_multi_nodes,
+                cascade: snapshot.shift_held,
+            });
+        } else if let Some(node_id) = valid_selected_node {
             intents.push(UiIntent::RemoveMindMapNode {
                 node_id,
                 reparent_children: !snapshot.shift_held,
@@ -244,9 +433,19 @@ pub fn process_global_shortcuts(
 struct ShortcutSnapshot {
     cmd_i: bool,
     cmd_o: bool,
+    cmd_g: bool,
+    cmd_l: bool,
+    cmd_shift_f: bool,
+    cmd_shift_d: bool,
     cmd_redo: bool,
     cmd_undo: bool,
-    cmd_reset_zoom: bool,
+    cmd_fit_view: bool,
+    cmd_zoom_100: bool,
+    color_key: Option<AnnotationColor>,
+    key_f2: bool,
+    nav_dir: Option<NavDirection>,
+    space_pressed: bool,
+    space_released: bool,
     prev_page: bool,
     next_page: bool,
     key_h: bool,
@@ -378,6 +577,7 @@ mod tests {
             focused_anchor_id: None,
             selected_card_id: Some(card_id),
             selected_node_id: Some(node_id),
+            focus_mindmap_node_request: None,
             can_undo: true,
             can_redo: true,
             backend_status: "纯Rust回退",
@@ -583,5 +783,341 @@ mod tests {
             node_id,
             reparent_children: false,
         }));
+    }
+
+    fn key_release_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn marginnote_mindmap_shortcuts_cover_color_group_hoist_links_detach_f2_nav_camera_space_and_esc_layers(
+    ) {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let mut state = WorkspaceState::new();
+        let ev_root = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "根主题".to_owned(),
+                note_markdown: String::new(),
+                tags: Vec::new(),
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: None,
+                    x: 0.0,
+                    y: 0.0,
+                }),
+                now_ms: 1,
+            })
+            .unwrap();
+        let root_card = match &ev_root[0] {
+            DomainEvent::CardCreated(c) => c.id,
+            _ => unreachable!(),
+        };
+        let root_node = match &ev_root[1] {
+            DomainEvent::MindMapNodeCreated(n) => n.id,
+            _ => unreachable!(),
+        };
+
+        let ev_child_a = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "分支甲".to_owned(),
+                note_markdown: String::new(),
+                tags: Vec::new(),
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: Some(root_node),
+                    x: 280.0,
+                    y: 0.0,
+                }),
+                now_ms: 2,
+            })
+            .unwrap();
+        let child_a_card = match &ev_child_a[0] {
+            DomainEvent::CardCreated(c) => c.id,
+            _ => unreachable!(),
+        };
+        let child_a_node = match &ev_child_a[1] {
+            DomainEvent::MindMapNodeCreated(n) => n.id,
+            _ => unreachable!(),
+        };
+
+        let ev_child_b = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "分支乙".to_owned(),
+                note_markdown: String::new(),
+                tags: Vec::new(),
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: Some(root_node),
+                    x: 280.0,
+                    y: 120.0,
+                }),
+                now_ms: 3,
+            })
+            .unwrap();
+        let child_b_node = match &ev_child_b[1] {
+            DomainEvent::MindMapNodeCreated(n) => n.id,
+            _ => unreachable!(),
+        };
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: None,
+            active_page_idx: 0,
+            active_page_size_pt: None,
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            region_preview: None,
+            focused_anchor_id: None,
+            selected_card_id: Some(root_card),
+            selected_node_id: Some(root_node),
+            focus_mindmap_node_request: None,
+            can_undo: true,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let mut local = UiLocalState::new();
+        assert!(local.show_mindmap_links);
+
+        // 1-5 semantic color shortcuts (multi-selection)
+        local.selected_node_ids.insert(root_node);
+        local.selected_node_ids.insert(child_a_node);
+        let color_intents = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Num3, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(color_intents.iter().any(|i| matches!(
+            i,
+            UiIntent::SetCardsColor { card_ids, color: AnnotationColor::Blue }
+                if card_ids.len() == 2 && card_ids.contains(&root_card) && card_ids.contains(&child_a_card)
+        )));
+
+        // Ctrl+G groups selected nodes
+        let group_intents = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::G, egui::Modifiers::COMMAND)],
+            false,
+        );
+        assert!(group_intents.iter().any(|i| matches!(
+            i,
+            UiIntent::GroupMindMapNodes { node_ids, group_title }
+                if node_ids.len() == 2 && group_title == "新分组"
+        )));
+
+        // Multi-selection Delete & Shift+Delete emit BatchRemoveMindMapNodes
+        let batch_del = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Delete, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(batch_del.iter().any(|i| matches!(
+            i,
+            UiIntent::BatchRemoveMindMapNodes { node_ids, cascade: false } if node_ids.len() == 2
+        )));
+        let batch_del_cascade = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Backspace, egui::Modifiers::SHIFT)],
+            false,
+        );
+        assert!(batch_del_cascade.iter().any(|i| matches!(
+            i,
+            UiIntent::BatchRemoveMindMapNodes { node_ids, cascade: true } if node_ids.len() == 2
+        )));
+
+        // Ctrl+L toggles dashed links; Ctrl+Shift+F toggles hoist; Ctrl+Shift+D detaches
+        let toggle_intents = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![
+                key_event(egui::Key::L, egui::Modifiers::COMMAND),
+                key_event(
+                    egui::Key::F,
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                ),
+                key_event(
+                    egui::Key::D,
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                ),
+            ],
+            false,
+        );
+        assert!(!local.show_mindmap_links);
+        assert_eq!(local.hoist_root_node_id, Some(root_node));
+        assert!(local.pending_fit_to_view);
+        assert!(toggle_intents.contains(&UiIntent::DetachMindMapNode { node_id: root_node }));
+
+        // Ctrl+0 triggers fit-to-view; Ctrl+1 resets canvas zoom to 100%
+        local.pending_fit_to_view = false;
+        local.canvas_zoom = 1.75;
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Num0, egui::Modifiers::COMMAND)],
+            false,
+        );
+        assert!(local.pending_fit_to_view);
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Num1, egui::Modifiers::COMMAND)],
+            false,
+        );
+        assert!((local.canvas_zoom - 1.0).abs() < 1e-6);
+
+        // Space short tap toggles collapse, whereas Space + drag suppresses collapse
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Space, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(local.space_pressed_for_tap);
+        let tap_intents = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_release_event(egui::Key::Space, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(tap_intents.contains(&UiIntent::ToggleMindMapNodeCollapse { node_id: root_node }));
+
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Space, egui::Modifiers::NONE)],
+            false,
+        );
+        local.space_dragged = true;
+        let drag_release_intents = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_release_event(egui::Key::Space, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(drag_release_intents.is_empty());
+
+        // ArrowRight navigates from root to first child; ArrowDown navigates from child_a to child_b
+        let nav_right = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::ArrowRight, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(nav_right.contains(&UiIntent::SelectMindMapNode(child_a_node)));
+
+        let vm_child_a = UiViewModel {
+            selected_node_id: Some(child_a_node),
+            ..vm
+        };
+        let nav_down = run_shortcut_frame(
+            &ctx,
+            &vm_child_a,
+            &mut local,
+            vec![key_event(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(nav_down.contains(&UiIntent::SelectMindMapNode(child_b_node)));
+
+        // F2 opens inline edit, and while inline_edit_node_id is Some, single-key shortcuts yield
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::F2, egui::Modifiers::NONE)],
+            false,
+        );
+        assert_eq!(local.inline_edit_node_id, Some(root_node));
+        assert_eq!(local.inline_edit_draft, "根主题");
+        assert!(local.inline_edit_just_opened);
+
+        let guarded = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![
+                key_event(egui::Key::Num1, egui::Modifiers::NONE),
+                key_event(egui::Key::Delete, egui::Modifiers::NONE),
+                key_event(egui::Key::ArrowRight, egui::Modifiers::NONE),
+            ],
+            false,
+        );
+        assert!(
+            guarded.is_empty(),
+            "inline edit mode must guard mindmap shortcuts: {guarded:?}"
+        );
+
+        // Layered Esc priority: inline_edit -> hoist -> multi-selection -> inspector
+        local.hoist_root_node_id = Some(root_node);
+        local.selected_node_ids.clear();
+        local.selected_node_ids.insert(root_node);
+        local.selected_node_ids.insert(child_a_node);
+        local.inspector_open = true;
+
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(local.inline_edit_node_id.is_none());
+        assert_eq!(local.hoist_root_node_id, Some(root_node));
+
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(local.hoist_root_node_id.is_none());
+        assert_eq!(local.selected_node_ids.len(), 2);
+
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(local.selected_node_ids.is_empty());
+        assert!(local.inspector_open);
+
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(!local.inspector_open);
     }
 }

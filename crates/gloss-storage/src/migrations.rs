@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, TransactionBehavior};
 use crate::error::StorageError;
 
 /// Current SQLite schema version supported by this build of `gloss-storage`.
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1_SQL: &str = "
 CREATE TABLE IF NOT EXISTS documents (
@@ -67,6 +67,20 @@ CREATE INDEX IF NOT EXISTS idx_links_source ON card_links(source_id);
 CREATE INDEX IF NOT EXISTS idx_links_target ON card_links(target_id);
 ";
 
+const SCHEMA_V2_SQL: &str = "
+ALTER TABLE cards ADD COLUMN title TEXT;
+ALTER TABLE cards ADD COLUMN color TEXT;
+
+CREATE TABLE IF NOT EXISTS card_anchors (
+    card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+    anchor_id TEXT NOT NULL REFERENCES anchors(id) ON DELETE CASCADE,
+    sort_order INTEGER NOT NULL,
+    PRIMARY KEY (card_id, anchor_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_card_anchors_anchor ON card_anchors(anchor_id);
+";
+
 /// Configures SQLite connection PRAGMAs (`busy_timeout`, `WAL`, `NORMAL`, `foreign_keys`).
 pub fn configure_connection(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(
@@ -120,6 +134,15 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         )?;
     }
 
+    if current_version < 2 {
+        tx.execute_batch(SCHEMA_V2_SQL)?;
+        let now_ms = current_timestamp_ms();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+            params![2_i64, now_ms],
+        )?;
+    }
+
     tx.commit()?;
     Ok(())
 }
@@ -153,13 +176,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn in_memory_migrations_create_schema_v1_without_fts5() {
+    fn in_memory_migrations_create_schema_v2_without_fts5() {
         let mut conn = Connection::open_in_memory().unwrap();
         configure_connection(&conn).unwrap();
         run_migrations(&mut conn).unwrap();
 
         let version = read_existing_schema_version(&conn).unwrap();
         assert_eq!(version, Some(CURRENT_SCHEMA_VERSION));
+        assert_eq!(CURRENT_SCHEMA_VERSION, 2);
 
         let mut stmt = conn
             .prepare(
@@ -180,10 +204,12 @@ mod tests {
             "documents",
             "anchors",
             "cards",
+            "card_anchors",
             "mindmap_nodes",
             "card_links",
             "idx_anchors_doc_page",
             "idx_cards_anchor",
+            "idx_card_anchors_anchor",
             "idx_nodes_card",
             "idx_nodes_parent",
             "idx_links_source",
@@ -216,7 +242,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
 
         conn.execute(
             "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (99, 12345)",
@@ -235,5 +261,33 @@ mod tests {
             .unwrap();
         let err_neg = run_migrations(&mut conn_neg).unwrap_err();
         assert!(matches!(err_neg, StorageError::InvalidSchemaVersion(-1)));
+    }
+
+    #[test]
+    fn upgrades_v1_database_to_v2_idempotently() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);",
+        )
+        .unwrap();
+        conn.execute_batch(SCHEMA_V1_SQL).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 1000)",
+            [],
+        )
+        .unwrap();
+
+        run_migrations(&mut conn).unwrap();
+        assert_eq!(read_existing_schema_version(&conn).unwrap(), Some(2));
+
+        // Running migrations again on an already-v2 DB is a no-op.
+        run_migrations(&mut conn).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 2);
     }
 }

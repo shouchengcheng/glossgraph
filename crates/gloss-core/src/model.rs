@@ -249,6 +249,25 @@ pub enum AnnotationStyle {
     Underline { color: AnnotationColor },
 }
 
+impl AnnotationStyle {
+    /// Returns the semantic color of this annotation style.
+    #[must_use]
+    pub const fn color(&self) -> AnnotationColor {
+        match *self {
+            Self::Highlight { color } | Self::Underline { color } => color,
+        }
+    }
+
+    /// Returns a copy of this annotation style with `color` applied.
+    #[must_use]
+    pub const fn with_color(&self, color: AnnotationColor) -> Self {
+        match *self {
+            Self::Highlight { .. } => Self::Highlight { color },
+            Self::Underline { .. } => Self::Underline { color },
+        }
+    }
+}
+
 /// Geometry and style payload of an immutable document anchor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AnchorPayload {
@@ -312,11 +331,53 @@ pub struct Document {
 pub struct Card {
     pub id: CardId,
     pub anchor_id: Option<AnchorId>,
+    #[serde(default)]
+    pub extra_anchor_ids: Vec<AnchorId>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub color: Option<AnnotationColor>,
     pub excerpt_text: String,
     pub note_markdown: String,
     pub tags: Vec<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+impl Card {
+    /// Returns all bound anchor IDs (primary `anchor_id` followed by `extra_anchor_ids` without duplicates).
+    #[must_use]
+    pub fn all_anchor_ids(&self) -> Vec<AnchorId> {
+        let mut ids =
+            Vec::with_capacity(usize::from(self.anchor_id.is_some()) + self.extra_anchor_ids.len());
+        if let Some(primary) = self.anchor_id {
+            ids.push(primary);
+        }
+        for &extra in &self.extra_anchor_ids {
+            if !ids.contains(&extra) {
+                ids.push(extra);
+            }
+        }
+        ids
+    }
+
+    /// Returns `true` if `anchor_id` is bound to this card as either its primary or an extra anchor.
+    #[must_use]
+    pub fn has_anchor(&self, anchor_id: AnchorId) -> bool {
+        self.anchor_id == Some(anchor_id) || self.extra_anchor_ids.contains(&anchor_id)
+    }
+
+    /// Returns the trimmed explicit `title` if non-empty, otherwise falls back to `excerpt_text`.
+    #[must_use]
+    pub fn display_title(&self) -> &str {
+        if let Some(title) = self.title.as_deref() {
+            let trimmed = title.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+        self.excerpt_text.as_str()
+    }
 }
 
 /// A node in the mind map forest referencing a [`Card`].

@@ -4,6 +4,19 @@ use std::collections::{HashMap, HashSet};
 
 use gloss_core::{DomainEvent, MindMapNode, MindMapNodeId, WorkspaceSnapshot};
 
+/// Directional input for keyboard focus navigation across the mind map forest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NavDirection {
+    /// Move focus upward (previous sibling or nearest visible node above).
+    Up,
+    /// Move focus downward (next sibling or nearest visible node below).
+    Down,
+    /// Move focus leftward (parent node or nearest visible node to the left).
+    Left,
+    /// Move focus rightward (first visible child or nearest visible node to the right).
+    Right,
+}
+
 /// In-memory parent/child forest index over [`MindMapNode`]s.
 ///
 /// Roots and child lists are deterministically ordered by `(order_index, node_id)`.
@@ -149,12 +162,243 @@ impl ForestIndex {
         result
     }
 
+    /// Returns the total number of structural descendants under `node_id`.
+    ///
+    /// Cycle-guarded and independent of collapsed state (used for collapsed `+N` badges).
+    #[must_use]
+    pub fn descendant_count(&self, node_id: MindMapNodeId) -> usize {
+        let mut count = 0usize;
+        let mut visited = HashSet::new();
+        visited.insert(node_id);
+
+        let mut stack: Vec<MindMapNodeId> = self.children(node_id).to_vec();
+        while let Some(curr) = stack.pop() {
+            if !visited.insert(curr) {
+                continue;
+            }
+            count += 1;
+            for &child in self.children(curr) {
+                if !visited.contains(&child) {
+                    stack.push(child);
+                }
+            }
+        }
+
+        count
+    }
+
+    /// Returns ancestors of `node_id` ordered from root down to `node_id`'s direct parent.
+    ///
+    /// Excludes `node_id` itself, is cycle-guarded, and returns an empty vector if `node_id` is a
+    /// root or not indexed.
+    #[must_use]
+    pub fn ancestor_chain(&self, node_id: MindMapNodeId) -> Vec<MindMapNodeId> {
+        let mut ancestors = Vec::new();
+        let mut visited = HashSet::new();
+        visited.insert(node_id);
+
+        let mut cursor = self.parent(node_id);
+        while let Some(parent_id) = cursor {
+            if !visited.insert(parent_id) {
+                break;
+            }
+            ancestors.push(parent_id);
+            cursor = self.parent(parent_id);
+        }
+
+        ancestors.reverse();
+        ancestors
+    }
+
+    /// Returns `true` if `candidate_id == root_id` or `root_id` is an ancestor of `candidate_id`.
+    #[must_use]
+    pub fn is_in_subtree(&self, root_id: MindMapNodeId, candidate_id: MindMapNodeId) -> bool {
+        if candidate_id == root_id {
+            return true;
+        }
+
+        let mut visited = HashSet::new();
+        visited.insert(candidate_id);
+
+        let mut cursor = self.parent(candidate_id);
+        while let Some(parent_id) = cursor {
+            if parent_id == root_id {
+                return true;
+            }
+            if !visited.insert(parent_id) {
+                break;
+            }
+            cursor = self.parent(parent_id);
+        }
+
+        false
+    }
+
     /// Returns visible node IDs in deterministic DFS pre-order, skipping children of collapsed nodes.
     #[must_use]
     pub fn visible_node_ids(&self, snapshot: &WorkspaceSnapshot) -> Vec<MindMapNodeId> {
+        self.visible_node_ids_from(snapshot, &self.roots)
+    }
+
+    /// Returns visible node IDs scoped to `hoist_root` if present in `snapshot.mindmap_nodes`,
+    /// otherwise delegates to [`Self::visible_node_ids`].
+    #[must_use]
+    pub fn visible_node_ids_scoped(
+        &self,
+        snapshot: &WorkspaceSnapshot,
+        hoist_root: Option<MindMapNodeId>,
+    ) -> Vec<MindMapNodeId> {
+        match hoist_root {
+            Some(root_id) if snapshot.mindmap_nodes.contains_key(&root_id) => {
+                self.visible_node_ids_from(snapshot, &[root_id])
+            }
+            _ => self.visible_node_ids(snapshot),
+        }
+    }
+
+    /// Returns visible parent-to-child edges `(parent_id, child_id)` in deterministic DFS order.
+    ///
+    /// Only edges whose parent is visible and not collapsed (and whose child exists in `snapshot`)
+    /// are included.
+    #[must_use]
+    pub fn visible_edges(
+        &self,
+        snapshot: &WorkspaceSnapshot,
+    ) -> Vec<(MindMapNodeId, MindMapNodeId)> {
+        self.visible_edges_from(snapshot, &self.roots)
+    }
+
+    /// Returns visible parent-to-child edges strictly within the hoisted subtree when `hoist_root`
+    /// is `Some(root_id)` and exists in `snapshot.mindmap_nodes`, otherwise returns edges for the
+    /// full forest.
+    #[must_use]
+    pub fn visible_edges_scoped(
+        &self,
+        snapshot: &WorkspaceSnapshot,
+        hoist_root: Option<MindMapNodeId>,
+    ) -> Vec<(MindMapNodeId, MindMapNodeId)> {
+        match hoist_root {
+            Some(root_id) if snapshot.mindmap_nodes.contains_key(&root_id) => {
+                self.visible_edges_from(snapshot, &[root_id])
+            }
+            _ => self.visible_edges(snapshot),
+        }
+    }
+
+    /// Navigates focus from `current` in `dir`, respecting visibility and optional `hoist_root`.
+    ///
+    /// Uses tree topology first (parent for `Left`, first visible child for `Right`, previous/next
+    /// visible sibling for `Up`/`Down`), and falls back to nearest visible node in the requested
+    /// half-plane weighted toward axis alignment.
+    #[must_use]
+    pub fn navigate_direction(
+        &self,
+        snapshot: &WorkspaceSnapshot,
+        current: MindMapNodeId,
+        dir: NavDirection,
+        hoist_root: Option<MindMapNodeId>,
+    ) -> Option<MindMapNodeId> {
+        let curr_node = snapshot.mindmap_nodes.get(&current)?;
+        let visible = self.visible_node_ids_scoped(snapshot, hoist_root);
+        let visible_set: HashSet<MindMapNodeId> = visible.iter().copied().collect();
+
+        match dir {
+            NavDirection::Left => {
+                if let Some(parent_id) = self.parent(current) {
+                    if visible_set.contains(&parent_id) {
+                        return Some(parent_id);
+                    }
+                }
+            }
+            NavDirection::Right => {
+                if !curr_node.collapsed {
+                    if let Some(&first_child) = self
+                        .children(current)
+                        .iter()
+                        .find(|id| visible_set.contains(id))
+                    {
+                        return Some(first_child);
+                    }
+                }
+            }
+            NavDirection::Up | NavDirection::Down => {
+                let raw_siblings = match self.parent(current) {
+                    Some(parent_id) => self.children(parent_id),
+                    None => self.roots(),
+                };
+                let visible_siblings: Vec<MindMapNodeId> = raw_siblings
+                    .iter()
+                    .copied()
+                    .filter(|id| visible_set.contains(id))
+                    .collect();
+
+                if let Some(pos) = visible_siblings.iter().position(|&id| id == current) {
+                    match dir {
+                        NavDirection::Up if pos > 0 => return Some(visible_siblings[pos - 1]),
+                        NavDirection::Down if pos + 1 < visible_siblings.len() => {
+                            return Some(visible_siblings[pos + 1]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Spatial fallback across visible nodes in the requested direction.
+        let mut best: Option<(f64, MindMapNodeId)> = None;
+        for &cand_id in &visible {
+            if cand_id == current {
+                continue;
+            }
+            let Some(cand_node) = snapshot.mindmap_nodes.get(&cand_id) else {
+                continue;
+            };
+            let dx = f64::from(cand_node.x - curr_node.x);
+            let dy = f64::from(cand_node.y - curr_node.y);
+
+            let in_direction = match dir {
+                NavDirection::Left => cand_node.x < curr_node.x,
+                NavDirection::Right => cand_node.x > curr_node.x,
+                NavDirection::Up => cand_node.y < curr_node.y,
+                NavDirection::Down => cand_node.y > curr_node.y,
+            };
+            if !in_direction {
+                continue;
+            }
+
+            // Weighted Euclidean distance favoring alignment along the movement axis.
+            let score = match dir {
+                NavDirection::Left | NavDirection::Right => dx.hypot(dy * 2.0),
+                NavDirection::Up | NavDirection::Down => (dx * 2.0).hypot(dy),
+            };
+            if !score.is_finite() {
+                continue;
+            }
+
+            let is_better = match best {
+                None => true,
+                Some((best_score, best_id)) => match score.total_cmp(&best_score) {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Equal => cand_id < best_id,
+                    std::cmp::Ordering::Greater => false,
+                },
+            };
+            if is_better {
+                best = Some((score, cand_id));
+            }
+        }
+
+        best.map(|(_, id)| id)
+    }
+
+    fn visible_node_ids_from(
+        &self,
+        snapshot: &WorkspaceSnapshot,
+        start_roots: &[MindMapNodeId],
+    ) -> Vec<MindMapNodeId> {
         let mut visible = Vec::new();
         let mut visited = HashSet::new();
-        let mut stack: Vec<MindMapNodeId> = self.roots.iter().copied().rev().collect();
+        let mut stack: Vec<MindMapNodeId> = start_roots.iter().copied().rev().collect();
 
         while let Some(curr_id) = stack.pop() {
             if !visited.insert(curr_id) {
@@ -176,19 +420,14 @@ impl ForestIndex {
         visible
     }
 
-    /// Returns visible parent-to-child edges `(parent_id, child_id)` in deterministic DFS order.
-    ///
-    /// Only edges whose parent is visible and not collapsed (and whose child exists in `snapshot`)
-    /// are included.
-    #[must_use]
-    pub fn visible_edges(
+    fn visible_edges_from(
         &self,
         snapshot: &WorkspaceSnapshot,
+        start_roots: &[MindMapNodeId],
     ) -> Vec<(MindMapNodeId, MindMapNodeId)> {
         let mut edges = Vec::new();
         let mut visited = HashSet::new();
-        let mut stack: Vec<(Option<MindMapNodeId>, MindMapNodeId)> = self
-            .roots
+        let mut stack: Vec<(Option<MindMapNodeId>, MindMapNodeId)> = start_roots
             .iter()
             .copied()
             .rev()
@@ -662,5 +901,326 @@ mod tests {
             vec![root, a, a1, a1_child, a2, b, b1]
         );
         assert_eq!(forest.visible_edges(state.snapshot()).len(), 6);
+    }
+
+    fn add_positioned_node(
+        state: &mut WorkspaceState,
+        forest: &mut ForestIndex,
+        parent_id: Option<MindMapNodeId>,
+        x: f32,
+        y: f32,
+        order_index: i32,
+        now_ms: i64,
+    ) -> MindMapNodeId {
+        let events = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: format!("PosNode {now_ms}"),
+                note_markdown: String::new(),
+                tags: Vec::new(),
+                mindmap: None,
+                now_ms,
+            })
+            .unwrap();
+        let card_id = match &events[0] {
+            DomainEvent::CardCreated(card) => card.id,
+            other => panic!("expected CardCreated, got {other:?}"),
+        };
+        let add_events = apply_and_sync(
+            state,
+            forest,
+            Command::AddCardToMindMap {
+                card_id,
+                parent_id,
+                x,
+                y,
+                order_index,
+            },
+        );
+        match &add_events[0] {
+            DomainEvent::MindMapNodeCreated(node) => node.id,
+            other => panic!("expected MindMapNodeCreated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn descendant_count_and_ancestor_chain_are_accurate_and_cycle_safe() {
+        let mut state = WorkspaceState::new();
+        let mut forest = ForestIndex::new();
+
+        let root = add_card_and_node(&mut state, &mut forest, None, Some(0), 1);
+        let a = add_card_and_node(&mut state, &mut forest, Some(root), Some(0), 2);
+        let b = add_card_and_node(&mut state, &mut forest, Some(root), Some(1), 3);
+        let a1 = add_card_and_node(&mut state, &mut forest, Some(a), Some(0), 4);
+        let a2 = add_card_and_node(&mut state, &mut forest, Some(a), Some(1), 5);
+        let a1_child = add_card_and_node(&mut state, &mut forest, Some(a1), Some(0), 6);
+        let unknown = MindMapNodeId::new();
+
+        // Structural descendant counts.
+        assert_eq!(forest.descendant_count(root), 5);
+        assert_eq!(forest.descendant_count(a), 3);
+        assert_eq!(forest.descendant_count(a1), 1);
+        assert_eq!(forest.descendant_count(a1_child), 0);
+        assert_eq!(forest.descendant_count(a2), 0);
+        assert_eq!(forest.descendant_count(b), 0);
+        assert_eq!(forest.descendant_count(unknown), 0);
+
+        // Collapsing a branch preserves its structural descendant count for `+N` badges.
+        apply_and_sync(
+            &mut state,
+            &mut forest,
+            Command::ToggleMindMapNodeCollapse { node_id: a },
+        );
+        assert_eq!(forest.descendant_count(a), 3);
+
+        // Ancestor chains ordered from root down to direct parent (excluding self).
+        assert!(forest.ancestor_chain(root).is_empty());
+        assert_eq!(forest.ancestor_chain(a), vec![root]);
+        assert_eq!(forest.ancestor_chain(b), vec![root]);
+        assert_eq!(forest.ancestor_chain(a1), vec![root, a]);
+        assert_eq!(forest.ancestor_chain(a2), vec![root, a]);
+        assert_eq!(forest.ancestor_chain(a1_child), vec![root, a, a1]);
+        assert!(forest.ancestor_chain(unknown).is_empty());
+
+        // Subtree membership checks.
+        assert!(forest.is_in_subtree(root, root));
+        assert!(forest.is_in_subtree(root, a1_child));
+        assert!(forest.is_in_subtree(a, a1_child));
+        assert!(!forest.is_in_subtree(a, b));
+        assert!(!forest.is_in_subtree(a1_child, root));
+        assert!(!forest.is_in_subtree(root, unknown));
+
+        // Cycle safety on a corrupted 2-cycle snapshot.
+        let mut corrupt = WorkspaceSnapshot::default();
+        let card_id = CardId::new();
+        let cyc_a = MindMapNodeId::new();
+        let cyc_b = MindMapNodeId::new();
+        corrupt.mindmap_nodes.insert(
+            cyc_a,
+            MindMapNode {
+                id: cyc_a,
+                card_id,
+                parent_id: Some(cyc_b),
+                x: 0.0,
+                y: 0.0,
+                collapsed: false,
+                order_index: 0,
+            },
+        );
+        corrupt.mindmap_nodes.insert(
+            cyc_b,
+            MindMapNode {
+                id: cyc_b,
+                card_id,
+                parent_id: Some(cyc_a),
+                x: 0.0,
+                y: 0.0,
+                collapsed: false,
+                order_index: 0,
+            },
+        );
+        let corrupt_forest = ForestIndex::rebuild(&corrupt);
+        assert_eq!(corrupt_forest.descendant_count(cyc_a), 1);
+        assert_eq!(corrupt_forest.ancestor_chain(cyc_a), vec![cyc_b]);
+        assert!(corrupt_forest.is_in_subtree(cyc_b, cyc_a));
+        assert!(!corrupt_forest.is_in_subtree(unknown, cyc_a));
+    }
+
+    #[test]
+    fn hoist_scoped_visibility_restricts_nodes_and_edges_to_focused_subtree() {
+        let mut state = WorkspaceState::new();
+        let mut forest = ForestIndex::new();
+
+        let r1 = add_card_and_node(&mut state, &mut forest, None, Some(0), 1);
+        let a = add_card_and_node(&mut state, &mut forest, Some(r1), Some(0), 2);
+        let b = add_card_and_node(&mut state, &mut forest, Some(r1), Some(1), 3);
+        let a1 = add_card_and_node(&mut state, &mut forest, Some(a), Some(0), 4);
+        let a2 = add_card_and_node(&mut state, &mut forest, Some(a), Some(1), 5);
+        let a1_child = add_card_and_node(&mut state, &mut forest, Some(a1), Some(0), 6);
+        let b1 = add_card_and_node(&mut state, &mut forest, Some(b), Some(0), 7);
+        let r2 = add_card_and_node(&mut state, &mut forest, None, Some(1), 8);
+        let r2_child = add_card_and_node(&mut state, &mut forest, Some(r2), Some(0), 9);
+
+        // `None` hoist root delegates to full forest.
+        assert_eq!(
+            forest.visible_node_ids_scoped(state.snapshot(), None),
+            forest.visible_node_ids(state.snapshot())
+        );
+        assert_eq!(
+            forest.visible_edges_scoped(state.snapshot(), None),
+            forest.visible_edges(state.snapshot())
+        );
+
+        // Missing hoist root also falls back to full forest.
+        let missing = MindMapNodeId::new();
+        assert_eq!(
+            forest.visible_node_ids_scoped(state.snapshot(), Some(missing)),
+            forest.visible_node_ids(state.snapshot())
+        );
+        assert_eq!(
+            forest.visible_edges_scoped(state.snapshot(), Some(missing)),
+            forest.visible_edges(state.snapshot())
+        );
+
+        // Hoist on `a`: only `a` and its descendants/edges are visible (no `(r1, a)` edge).
+        assert_eq!(
+            forest.visible_node_ids_scoped(state.snapshot(), Some(a)),
+            vec![a, a1, a1_child, a2]
+        );
+        assert_eq!(
+            forest.visible_edges_scoped(state.snapshot(), Some(a)),
+            vec![(a, a1), (a1, a1_child), (a, a2)]
+        );
+        assert!(!forest
+            .visible_node_ids_scoped(state.snapshot(), Some(a))
+            .contains(&r2_child));
+
+        // Collapse `a1` inside hoisted subtree `a`.
+        apply_and_sync(
+            &mut state,
+            &mut forest,
+            Command::ToggleMindMapNodeCollapse { node_id: a1 },
+        );
+        assert_eq!(
+            forest.visible_node_ids_scoped(state.snapshot(), Some(a)),
+            vec![a, a1, a2]
+        );
+        assert_eq!(
+            forest.visible_edges_scoped(state.snapshot(), Some(a)),
+            vec![(a, a1), (a, a2)]
+        );
+
+        // Collapse the hoist root `a` itself: only `a` remains visible with zero edges.
+        apply_and_sync(
+            &mut state,
+            &mut forest,
+            Command::ToggleMindMapNodeCollapse { node_id: a },
+        );
+        assert_eq!(
+            forest.visible_node_ids_scoped(state.snapshot(), Some(a)),
+            vec![a]
+        );
+        assert!(forest
+            .visible_edges_scoped(state.snapshot(), Some(a))
+            .is_empty());
+        assert_eq!(forest.visible_node_ids(state.snapshot()).len(), 6);
+        assert!(forest.visible_node_ids(state.snapshot()).contains(&b1));
+    }
+
+    #[test]
+    fn navigate_direction_handles_tree_topology_siblings_and_spatial_fallback() {
+        let mut state = WorkspaceState::new();
+        let mut forest = ForestIndex::new();
+
+        // Tree 1
+        let r1 = add_positioned_node(&mut state, &mut forest, None, 0.0, 100.0, 0, 1);
+        let c1 = add_positioned_node(&mut state, &mut forest, Some(r1), 300.0, 0.0, 0, 2);
+        let c2 = add_positioned_node(&mut state, &mut forest, Some(r1), 300.0, 100.0, 1, 3);
+        let c3 = add_positioned_node(&mut state, &mut forest, Some(r1), 300.0, 200.0, 2, 4);
+        let g1 = add_positioned_node(&mut state, &mut forest, Some(c1), 600.0, 0.0, 0, 5);
+
+        // Tree 2 below Tree 1
+        let r2 = add_positioned_node(&mut state, &mut forest, None, 0.0, 400.0, 1, 6);
+        let r2_c1 = add_positioned_node(&mut state, &mut forest, Some(r2), 300.0, 400.0, 0, 7);
+
+        let snap = state.snapshot();
+
+        // Right: moves to first visible child.
+        assert_eq!(
+            forest.navigate_direction(snap, r1, NavDirection::Right, None),
+            Some(c1)
+        );
+        assert_eq!(
+            forest.navigate_direction(snap, c1, NavDirection::Right, None),
+            Some(g1)
+        );
+        assert_eq!(
+            forest.navigate_direction(snap, g1, NavDirection::Right, None),
+            None
+        );
+
+        // Right spatial fallback from leaf `c2` finds `g1` to its right.
+        assert_eq!(
+            forest.navigate_direction(snap, c2, NavDirection::Right, None),
+            Some(g1)
+        );
+
+        // Left: moves to parent; root with nothing to its left returns None.
+        assert_eq!(
+            forest.navigate_direction(snap, g1, NavDirection::Left, None),
+            Some(c1)
+        );
+        assert_eq!(
+            forest.navigate_direction(snap, c2, NavDirection::Left, None),
+            Some(r1)
+        );
+        assert_eq!(
+            forest.navigate_direction(snap, r1, NavDirection::Left, None),
+            None
+        );
+
+        // Up/Down: sibling navigation among children and roots.
+        assert_eq!(
+            forest.navigate_direction(snap, c1, NavDirection::Down, None),
+            Some(c2)
+        );
+        assert_eq!(
+            forest.navigate_direction(snap, c2, NavDirection::Down, None),
+            Some(c3)
+        );
+        assert_eq!(
+            forest.navigate_direction(snap, c3, NavDirection::Up, None),
+            Some(c2)
+        );
+        assert_eq!(
+            forest.navigate_direction(snap, c2, NavDirection::Up, None),
+            Some(c1)
+        );
+        assert_eq!(
+            forest.navigate_direction(snap, r1, NavDirection::Down, None),
+            Some(r2)
+        );
+        assert_eq!(
+            forest.navigate_direction(snap, r2, NavDirection::Up, None),
+            Some(r1)
+        );
+
+        // Up/Down spatial fallback at sibling boundaries favors vertical alignment.
+        assert_eq!(
+            forest.navigate_direction(snap, c3, NavDirection::Down, None),
+            Some(r2_c1)
+        );
+        assert_eq!(
+            forest.navigate_direction(snap, r2_c1, NavDirection::Up, None),
+            Some(c3)
+        );
+
+        // Hoist scoping restricts navigation to the focused subtree.
+        assert_eq!(
+            forest.navigate_direction(snap, c1, NavDirection::Left, Some(c1)),
+            None
+        );
+        assert_eq!(
+            forest.navigate_direction(snap, c1, NavDirection::Right, Some(c1)),
+            Some(g1)
+        );
+        assert_eq!(
+            forest.navigate_direction(snap, g1, NavDirection::Left, Some(c1)),
+            Some(c1)
+        );
+        assert_eq!(
+            forest.navigate_direction(snap, c1, NavDirection::Down, Some(c1)),
+            None
+        );
+
+        // Collapsed node hides its children from Right navigation.
+        apply_and_sync(
+            &mut state,
+            &mut forest,
+            Command::ToggleMindMapNodeCollapse { node_id: c1 },
+        );
+        assert_eq!(
+            forest.navigate_direction(state.snapshot(), c1, NavDirection::Right, None),
+            None
+        );
     }
 }

@@ -5,8 +5,8 @@ use thiserror::Error;
 
 use crate::id::{AnchorId, CardId, DocumentId, LinkId, MindMapNodeId};
 use crate::model::{
-    Anchor, AnnotationStyle, Card, CardLink, Document, DocumentFingerprint, MindMapNode, NormQuad,
-    NormRect,
+    Anchor, AnnotationColor, AnnotationStyle, Card, CardLink, Document, DocumentFingerprint,
+    MindMapNode, NormQuad, NormRect,
 };
 
 /// Placement specification for optionally inserting a newly created card onto the mind map.
@@ -71,6 +71,16 @@ pub enum Command {
         tags: Vec<String>,
         now_ms: i64,
     },
+    SetCardTitle {
+        card_id: CardId,
+        title: Option<String>,
+        now_ms: i64,
+    },
+    SetCardsColor {
+        card_ids: Vec<CardId>,
+        color: AnnotationColor,
+        now_ms: i64,
+    },
     AddCardToMindMap {
         card_id: CardId,
         parent_id: Option<MindMapNodeId>,
@@ -83,12 +93,18 @@ pub enum Command {
         x: f32,
         y: f32,
     },
+    BatchMoveMindMapNodes {
+        moves: Vec<(MindMapNodeId, f32, f32)>,
+    },
     CommitMindMapNodeMove {
         node_id: MindMapNodeId,
         from_x: f32,
         from_y: f32,
         to_x: f32,
         to_y: f32,
+    },
+    CommitBatchMindMapNodeMove {
+        deltas: Vec<(MindMapNodeId, f32, f32, f32, f32)>,
     },
     ApplyMindMapLayout {
         positions: Vec<(MindMapNodeId, f32, f32)>,
@@ -104,6 +120,26 @@ pub enum Command {
     RemoveMindMapNode {
         node_id: MindMapNodeId,
         reparent_children: bool,
+    },
+    BatchRemoveMindMapNodes {
+        node_ids: Vec<MindMapNodeId>,
+        cascade: bool,
+    },
+    GroupMindMapNodes {
+        node_ids: Vec<MindMapNodeId>,
+        group_title: String,
+        now_ms: i64,
+    },
+    MergeCards {
+        source_node_id: MindMapNodeId,
+        target_node_id: MindMapNodeId,
+        now_ms: i64,
+    },
+    DetachMindMapNode {
+        node_id: MindMapNodeId,
+    },
+    ExpandMindMapPath {
+        node_id: MindMapNodeId,
     },
     CreateCardLink {
         source_id: CardId,
@@ -130,6 +166,7 @@ pub enum DomainEvent {
         new_path: String,
     },
     AnchorCreated(Anchor),
+    AnchorUpdated(Anchor),
     AnchorRemoved(AnchorId),
     CardCreated(Card),
     CardUpdated(Card),
@@ -207,6 +244,12 @@ pub enum CoreError {
 
     #[error("card has no source anchor: {0}")]
     CardHasNoSourceAnchor(CardId),
+
+    #[error("cannot merge mind map node into itself or same card: {0}")]
+    CannotMergeSameNode(MindMapNodeId),
+
+    #[error("batch command requires at least one item")]
+    EmptyBatch,
 
     #[error("nothing to undo")]
     NothingToUndo,

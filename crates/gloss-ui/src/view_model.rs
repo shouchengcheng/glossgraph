@@ -1,5 +1,7 @@
 //! Pure view-model projection, intent capture types, local transient UI state, and coordinate math.
 
+use std::collections::BTreeSet;
+
 use gloss_core::{
     AnchorId, AnnotationColor, AnnotationStyle, CardId, DocumentId, LinkId, MindMapNodeId,
     NormPoint, NormRect, WorkspaceSnapshot,
@@ -136,6 +138,22 @@ pub struct AnchorPulse {
     pub started_at_secs: f64,
 }
 
+/// Returns normalized pulse intensity in `[0.0, 1.0]` for an animation started at `started_at_secs`.
+#[must_use]
+fn pulse_intensity_at(started_at_secs: f64, now_secs: f64) -> f32 {
+    if !now_secs.is_finite() || !started_at_secs.is_finite() {
+        return 0.0;
+    }
+    let elapsed = now_secs - started_at_secs;
+    if !(0.0..ANCHOR_PULSE_DURATION_SECS).contains(&elapsed) {
+        return 0.0;
+    }
+    let progress = (elapsed / ANCHOR_PULSE_DURATION_SECS) as f32;
+    let fade = 1.0 - progress;
+    let wave = 0.65 + 0.35 * (progress * std::f32::consts::TAU * 2.0).sin().abs();
+    (fade * wave).clamp(0.0, 1.0)
+}
+
 /// Returns normalized pulse intensity in `[0.0, 1.0]` for `anchor_id` at `now_secs`.
 #[must_use]
 pub fn anchor_pulse_intensity(
@@ -146,17 +164,26 @@ pub fn anchor_pulse_intensity(
     let Some(pulse) = pulse else {
         return 0.0;
     };
-    if pulse.anchor_id != anchor_id || !now_secs.is_finite() || !pulse.started_at_secs.is_finite() {
+    if pulse.anchor_id != anchor_id {
         return 0.0;
     }
-    let elapsed = now_secs - pulse.started_at_secs;
-    if !(0.0..ANCHOR_PULSE_DURATION_SECS).contains(&elapsed) {
+    pulse_intensity_at(pulse.started_at_secs, now_secs)
+}
+
+/// Returns normalized pulse intensity in `[0.0, 1.0]` for mind map `node_id` at `now_secs`.
+#[must_use]
+pub fn node_focus_pulse_intensity(
+    pulse: Option<(MindMapNodeId, f64)>,
+    node_id: MindMapNodeId,
+    now_secs: f64,
+) -> f32 {
+    let Some((target_id, started_at_secs)) = pulse else {
+        return 0.0;
+    };
+    if target_id != node_id {
         return 0.0;
     }
-    let progress = (elapsed / ANCHOR_PULSE_DURATION_SECS) as f32;
-    let fade = 1.0 - progress;
-    let wave = 0.65 + 0.35 * (progress * std::f32::consts::TAU * 2.0).sin().abs();
-    (fade * wave).clamp(0.0, 1.0)
+    pulse_intensity_at(started_at_secs, now_secs)
 }
 
 /// Read-only projection of workspace state consumed by `gloss-ui` each frame.
@@ -175,6 +202,7 @@ pub struct UiViewModel<'a> {
     pub focused_anchor_id: Option<AnchorId>,
     pub selected_card_id: Option<CardId>,
     pub selected_node_id: Option<MindMapNodeId>,
+    pub focus_mindmap_node_request: Option<MindMapNodeId>,
     pub can_undo: bool,
     pub can_redo: bool,
     pub backend_status: &'a str,
@@ -260,6 +288,44 @@ pub enum UiIntent {
         card_id: CardId,
         tags: Vec<String>,
     },
+    SetCardTitle {
+        card_id: CardId,
+        title: Option<String>,
+    },
+    SetCardsColor {
+        card_ids: Vec<CardId>,
+        color: AnnotationColor,
+    },
+    ExtractTextAsNodeTitle {
+        doc_id: DocumentId,
+        page_idx: u32,
+        selection_rect: NormRect,
+        target_card_id: CardId,
+    },
+    BatchMoveMindMapNodesLive {
+        moves: Vec<(MindMapNodeId, f32, f32)>,
+    },
+    CommitBatchMindMapNodeMove {
+        deltas: Vec<(MindMapNodeId, f32, f32, f32, f32)>,
+    },
+    BatchRemoveMindMapNodes {
+        node_ids: Vec<MindMapNodeId>,
+        cascade: bool,
+    },
+    GroupMindMapNodes {
+        node_ids: Vec<MindMapNodeId>,
+        group_title: String,
+    },
+    MergeCards {
+        source_node_id: MindMapNodeId,
+        target_node_id: MindMapNodeId,
+    },
+    DetachMindMapNode {
+        node_id: MindMapNodeId,
+    },
+    ExpandMindMapPath {
+        node_id: MindMapNodeId,
+    },
     CreateCardLink {
         source_id: CardId,
         target_id: CardId,
@@ -280,6 +346,16 @@ pub struct ActiveNodeDrag {
     pub current_world: (f32, f32),
 }
 
+/// Per-node `(node_id, start_world, current_world)` entry during a batch drag.
+pub type BatchDragEntry = (MindMapNodeId, (f32, f32), (f32, f32));
+
+/// Active drag state for multiple selected mind map nodes being moved together.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveBatchDrag {
+    pub anchor_node_id: MindMapNodeId,
+    pub entries: Vec<BatchDragEntry>,
+}
+
 /// Transient UI-only interaction buffers (never persisted as domain state).
 #[derive(Debug, Clone)]
 pub struct UiLocalState {
@@ -293,6 +369,24 @@ pub struct UiLocalState {
     pub pan_offset: egui::Vec2,
     pub canvas_zoom: f32,
     pub active_node_drag: Option<ActiveNodeDrag>,
+    pub selected_node_ids: BTreeSet<MindMapNodeId>,
+    pub marquee_start: Option<egui::Pos2>,
+    pub marquee_current: Option<egui::Pos2>,
+    pub active_batch_drag: Option<ActiveBatchDrag>,
+    pub merge_target_node_id: Option<MindMapNodeId>,
+    pub hoist_root_node_id: Option<MindMapNodeId>,
+    pub show_mindmap_links: bool,
+    pub active_link_drag: Option<(MindMapNodeId, egui::Pos2)>,
+    pub inline_edit_node_id: Option<MindMapNodeId>,
+    pub inline_edit_draft: String,
+    pub inline_edit_just_opened: bool,
+    pub space_pressed_for_tap: bool,
+    pub space_dragged: bool,
+    pub camera_focus_target: Option<egui::Vec2>,
+    pub node_focus_pulse: Option<(MindMapNodeId, f64)>,
+    pub last_handled_focus_node: Option<MindMapNodeId>,
+    pub pending_fit_to_view: bool,
+    pub last_canvas_rect: Option<egui::Rect>,
     pub hovered_mindmap_node_id: Option<MindMapNodeId>,
     pub reparent_source_node_id: Option<MindMapNodeId>,
     pub inspector_open: bool,
@@ -327,6 +421,24 @@ impl Default for UiLocalState {
             pan_offset: DEFAULT_PAN_OFFSET,
             canvas_zoom: 1.0,
             active_node_drag: None,
+            selected_node_ids: BTreeSet::new(),
+            marquee_start: None,
+            marquee_current: None,
+            active_batch_drag: None,
+            merge_target_node_id: None,
+            hoist_root_node_id: None,
+            show_mindmap_links: true,
+            active_link_drag: None,
+            inline_edit_node_id: None,
+            inline_edit_draft: String::new(),
+            inline_edit_just_opened: false,
+            space_pressed_for_tap: false,
+            space_dragged: false,
+            camera_focus_target: None,
+            node_focus_pulse: None,
+            last_handled_focus_node: None,
+            pending_fit_to_view: false,
+            last_canvas_rect: None,
             hovered_mindmap_node_id: None,
             reparent_source_node_id: None,
             inspector_open: false,
@@ -571,6 +683,141 @@ pub fn hit_test_node(
         }
     }
     None
+}
+
+/// Computes `(pan_offset, zoom)` that fits all `node_positions` (each of `node_size`) inside
+/// `canvas_size` with `padding` margins on each side.
+#[must_use]
+pub fn compute_fit_to_view_camera(
+    canvas_size: egui::Vec2,
+    node_positions: &[(f32, f32)],
+    node_size: (f32, f32),
+    padding: f32,
+) -> (egui::Vec2, f32) {
+    if node_positions.is_empty()
+        || !canvas_size.x.is_finite()
+        || !canvas_size.y.is_finite()
+        || canvas_size.x <= 1.0
+        || canvas_size.y <= 1.0
+        || !node_size.0.is_finite()
+        || !node_size.1.is_finite()
+        || node_size.0 <= 0.0
+        || node_size.1 <= 0.0
+    {
+        return (DEFAULT_PAN_OFFSET, 1.0);
+    }
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(x, y) in node_positions {
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x + node_size.0);
+        max_y = max_y.max(y + node_size.1);
+    }
+
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return (DEFAULT_PAN_OFFSET, 1.0);
+    }
+
+    let safe_pad = if padding.is_finite() && padding >= 0.0 {
+        padding
+    } else {
+        0.0
+    };
+    let bbox_w = (max_x - min_x).max(1.0);
+    let bbox_h = (max_y - min_y).max(1.0);
+    let avail_w = (canvas_size.x - 2.0 * safe_pad).max(1.0);
+    let avail_h = (canvas_size.y - 2.0 * safe_pad).max(1.0);
+
+    let zoom = (avail_w / bbox_w).min(avail_h / bbox_h).clamp(0.25, 1.5);
+    let bbox_cx = (min_x + max_x) * 0.5;
+    let bbox_cy = (min_y + max_y) * 0.5;
+    let pan = egui::vec2(
+        canvas_size.x * 0.5 - bbox_cx * zoom,
+        canvas_size.y * 0.5 - bbox_cy * zoom,
+    );
+    (pan, zoom)
+}
+
+/// Returns all visible mind map node IDs whose screen-space rectangle intersects `marquee_rect`.
+#[must_use]
+pub fn hit_test_marquee_nodes(
+    snapshot: &WorkspaceSnapshot,
+    visible_ids: &[MindMapNodeId],
+    origin: egui::Pos2,
+    pan: egui::Vec2,
+    zoom: f32,
+    node_size: (f32, f32),
+    marquee_rect: egui::Rect,
+) -> Vec<MindMapNodeId> {
+    if !marquee_rect.is_finite() || node_size.0 <= 0.0 || node_size.1 <= 0.0 {
+        return Vec::new();
+    }
+    let z = sanitize_zoom(zoom);
+    let screen_size = egui::vec2(node_size.0 * z, node_size.1 * z);
+    let mut hits = Vec::new();
+    for &node_id in visible_ids {
+        let Some(node) = snapshot.mindmap_nodes.get(&node_id) else {
+            continue;
+        };
+        let min_screen = world_to_screen(origin, pan, z, node.x, node.y);
+        let node_rect = egui::Rect::from_min_size(min_screen, screen_size);
+        if node_rect.intersects(marquee_rect) {
+            hits.push(node_id);
+        }
+    }
+    hits
+}
+
+/// Evaluates a cubic Bezier curve `pts = [p0, p1, p2, p3]` at parameter `t` in `[0, 1]`.
+#[must_use]
+pub fn eval_cubic_bezier(pts: [egui::Pos2; 4], t: f32) -> egui::Pos2 {
+    let u = 1.0 - t;
+    let tt = t * t;
+    let uu = u * u;
+    let uuu = uu * u;
+    let ttt = tt * t;
+    let x = uuu * pts[0].x + 3.0 * uu * t * pts[1].x + 3.0 * u * tt * pts[2].x + ttt * pts[3].x;
+    let y = uuu * pts[0].y + 3.0 * uu * t * pts[1].y + 3.0 * u * tt * pts[2].y + ttt * pts[3].y;
+    egui::pos2(x, y)
+}
+
+fn point_to_segment_dist_sq(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
+    let ab = b - a;
+    let ab_len_sq = ab.length_sq();
+    if ab_len_sq <= 1.0e-8 {
+        return (p - a).length_sq();
+    }
+    let t = ((p - a).dot(ab) / ab_len_sq).clamp(0.0, 1.0);
+    let proj = a + ab * t;
+    (p - proj).length_sq()
+}
+
+/// Returns the approximate minimum squared Euclidean distance from `p` to a cubic Bezier curve.
+#[must_use]
+pub fn point_to_cubic_bezier_dist_sq(p: egui::Pos2, pts: [egui::Pos2; 4]) -> f32 {
+    const SEGMENTS: usize = 24;
+    if !p.x.is_finite() || !p.y.is_finite() {
+        return f32::INFINITY;
+    }
+    let mut prev = pts[0];
+    let mut min_dist_sq = f32::INFINITY;
+    for i in 1..=SEGMENTS {
+        let t = i as f32 / SEGMENTS as f32;
+        let curr = eval_cubic_bezier(pts, t);
+        let d2 = point_to_segment_dist_sq(p, prev, curr);
+        if d2 < min_dist_sq {
+            min_dist_sq = d2;
+        }
+        prev = curr;
+    }
+    min_dist_sq
 }
 
 /// Collapses whitespace and truncates `text` to at most `max_chars` Unicode scalar values.
@@ -833,6 +1080,7 @@ mod tests {
             focused_anchor_id: None,
             selected_card_id: None,
             selected_node_id: None,
+            focus_mindmap_node_request: None,
             can_undo: false,
             can_redo: false,
             backend_status: "hayro",
@@ -891,5 +1139,88 @@ mod tests {
         let expected_second = compute_reader_page_layout(748.0, [612.0, 792.0], true, 1.0, 1.0);
         assert!((second_scale - expected_second.render_scale).abs() < 1e-4);
         assert!(second_scale > first_scale);
+    }
+
+    #[test]
+    fn compute_fit_to_view_camera_fits_bounds_and_handles_empty() {
+        let (empty_pan, empty_zoom) =
+            compute_fit_to_view_camera(egui::vec2(800.0, 600.0), &[], (220.0, 72.0), 32.0);
+        assert_eq!(empty_pan, DEFAULT_PAN_OFFSET);
+        assert_eq!(empty_zoom, 1.0);
+
+        let positions = [(0.0, 0.0), (1000.0, 400.0)];
+        let (pan, zoom) =
+            compute_fit_to_view_camera(egui::vec2(800.0, 600.0), &positions, (220.0, 72.0), 40.0);
+        // Bounding box width = 1220, avail_w = 720 -> zoom ~ 720 / 1220 = 0.59016
+        assert!((zoom - (720.0 / 1220.0)).abs() < 1e-3);
+        let top_left = world_to_screen(egui::pos2(0.0, 0.0), pan, zoom, 0.0, 0.0);
+        let bottom_right = world_to_screen(egui::pos2(0.0, 0.0), pan, zoom, 1220.0, 472.0);
+        assert!(top_left.x >= 39.5);
+        assert!(bottom_right.x <= 760.5);
+        assert!(top_left.y >= 39.5);
+        assert!(bottom_right.y <= 560.5);
+    }
+
+    #[test]
+    fn hit_test_marquee_nodes_selects_intersecting_visible_nodes() {
+        let mut state = WorkspaceState::new();
+        let mut forest = ForestIndex::new();
+        let mut add_node = |title: &str, x: f32, y: f32, now_ms: i64| -> MindMapNodeId {
+            let ev = state
+                .apply(Command::CreateStandaloneCard {
+                    title_or_excerpt: title.to_owned(),
+                    note_markdown: String::new(),
+                    tags: Vec::new(),
+                    mindmap: Some(MindMapInsertSpec {
+                        parent_id: None,
+                        x,
+                        y,
+                    }),
+                    now_ms,
+                })
+                .unwrap();
+            for e in &ev {
+                forest.apply_event(e, state.snapshot());
+            }
+            match &ev[1] {
+                gloss_core::DomainEvent::MindMapNodeCreated(n) => n.id,
+                _ => unreachable!(),
+            }
+        };
+
+        let n1 = add_node("甲", 0.0, 0.0, 1);
+        let n2 = add_node("乙", 260.0, 100.0, 2);
+        let n3 = add_node("丙", 900.0, 600.0, 3);
+
+        let visible = forest.visible_node_ids(state.snapshot());
+        let marquee = egui::Rect::from_min_max(egui::pos2(50.0, 20.0), egui::pos2(360.0, 200.0));
+        let hits = hit_test_marquee_nodes(
+            state.snapshot(),
+            &visible,
+            egui::pos2(0.0, 0.0),
+            egui::vec2(0.0, 0.0),
+            1.0,
+            (220.0, 72.0),
+            marquee,
+        );
+        assert!(hits.contains(&n1));
+        assert!(hits.contains(&n2));
+        assert!(!hits.contains(&n3));
+    }
+
+    #[test]
+    fn point_to_cubic_bezier_dist_sq_measures_curve_hit_accurately() {
+        let pts = [
+            egui::pos2(0.0, 0.0),
+            egui::pos2(100.0, 100.0),
+            egui::pos2(200.0, 100.0),
+            egui::pos2(300.0, 0.0),
+        ];
+        let mid = eval_cubic_bezier(pts, 0.5);
+        assert!(point_to_cubic_bezier_dist_sq(mid, pts) < 1.0);
+        let near = egui::pos2(mid.x, mid.y + 4.0);
+        assert!(point_to_cubic_bezier_dist_sq(near, pts) <= 17.0);
+        let far = egui::pos2(mid.x, mid.y + 100.0);
+        assert!(point_to_cubic_bezier_dist_sq(far, pts) > 9000.0);
     }
 }

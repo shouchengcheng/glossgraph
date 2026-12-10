@@ -4,8 +4,9 @@ use std::path::Path;
 use std::str::FromStr;
 
 use gloss_core::{
-    Anchor, AnchorId, AnchorPayload, Card, CardId, CardLink, Document, DocumentFingerprint,
-    DocumentId, DomainEvent, LinkId, MindMapNode, MindMapNodeId, WorkspaceSnapshot,
+    Anchor, AnchorId, AnchorPayload, AnnotationColor, Card, CardId, CardLink, Document,
+    DocumentFingerprint, DocumentId, DomainEvent, LinkId, MindMapNode, MindMapNodeId,
+    WorkspaceSnapshot,
 };
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 
@@ -160,7 +161,7 @@ impl StorageEngine {
 
         {
             let mut stmt = tx.prepare(
-                "SELECT id, anchor_id, excerpt_text, note_markdown, tags_json, created_at_ms, updated_at_ms
+                "SELECT id, anchor_id, title, color, excerpt_text, note_markdown, tags_json, created_at_ms, updated_at_ms
                  FROM cards",
             )?;
             let mut rows = stmt.query([])?;
@@ -172,18 +173,27 @@ impl StorageEngine {
                     .as_deref()
                     .map(|s| parse_id::<AnchorId>(s, "cards.anchor_id"))
                     .transpose()?;
-                let excerpt_text: String = row.get(2)?;
-                let note_markdown: String = row.get(3)?;
-                let tags_json: String = row.get(4)?;
+                let title: Option<String> = row.get(2)?;
+                let color_str: Option<String> = row.get(3)?;
+                let color = color_str
+                    .as_deref()
+                    .map(|s| decode_annotation_color(s, id))
+                    .transpose()?;
+                let excerpt_text: String = row.get(4)?;
+                let note_markdown: String = row.get(5)?;
+                let tags_json: String = row.get(6)?;
                 let tags: Vec<String> = serde_json::from_str(&tags_json)?;
-                let created_at_ms: i64 = row.get(5)?;
-                let updated_at_ms: i64 = row.get(6)?;
+                let created_at_ms: i64 = row.get(7)?;
+                let updated_at_ms: i64 = row.get(8)?;
 
                 snapshot.cards.insert(
                     id,
                     Card {
                         id,
                         anchor_id,
+                        extra_anchor_ids: Vec::new(),
+                        title,
+                        color,
                         excerpt_text,
                         note_markdown,
                         tags,
@@ -191,6 +201,27 @@ impl StorageEngine {
                         updated_at_ms,
                     },
                 );
+            }
+        }
+
+        {
+            let mut stmt = tx.prepare(
+                "SELECT card_id, anchor_id
+                 FROM card_anchors
+                 ORDER BY card_id, sort_order",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let card_id_str: String = row.get(0)?;
+                let card_id = parse_id::<CardId>(&card_id_str, "card_anchors.card_id")?;
+                let anchor_id_str: String = row.get(1)?;
+                let anchor_id = parse_id::<AnchorId>(&anchor_id_str, "card_anchors.anchor_id")?;
+                let card = snapshot.cards.get_mut(&card_id).ok_or_else(|| {
+                    StorageError::CorruptData(format!(
+                        "card_anchors references missing card {card_id}"
+                    ))
+                })?;
+                card.extra_anchor_ids.push(anchor_id);
             }
         }
 
@@ -311,6 +342,29 @@ where
     })
 }
 
+fn encode_annotation_color(color: AnnotationColor) -> &'static str {
+    match color {
+        AnnotationColor::Yellow => "Yellow",
+        AnnotationColor::Green => "Green",
+        AnnotationColor::Blue => "Blue",
+        AnnotationColor::Pink => "Pink",
+        AnnotationColor::Purple => "Purple",
+    }
+}
+
+fn decode_annotation_color(raw: &str, card_id: CardId) -> Result<AnnotationColor, StorageError> {
+    match raw {
+        "Yellow" => Ok(AnnotationColor::Yellow),
+        "Green" => Ok(AnnotationColor::Green),
+        "Blue" => Ok(AnnotationColor::Blue),
+        "Pink" => Ok(AnnotationColor::Pink),
+        "Purple" => Ok(AnnotationColor::Purple),
+        other => Err(StorageError::CorruptData(format!(
+            "invalid annotation color '{other}' for card {card_id}"
+        ))),
+    }
+}
+
 fn apply_single_event(tx: &Transaction<'_>, event: &DomainEvent) -> Result<(), StorageError> {
     match event {
         DomainEvent::DocumentRegistered(doc) => {
@@ -372,19 +426,33 @@ fn apply_single_event(tx: &Transaction<'_>, event: &DomainEvent) -> Result<(), S
                 anchor.created_at_ms,
             ])?;
         }
+        DomainEvent::AnchorUpdated(anchor) => {
+            let kind = match &anchor.payload {
+                AnchorPayload::Text { .. } => "text",
+                AnchorPayload::Region { .. } => "region",
+            };
+            let payload_json = serde_json::to_string(&anchor.payload)?;
+            let mut stmt =
+                tx.prepare_cached("UPDATE anchors SET kind = ?1, payload_json = ?2 WHERE id = ?3")?;
+            stmt.execute(params![kind, payload_json, anchor.id.to_string()])?;
+        }
         DomainEvent::AnchorRemoved(anchor_id) => {
             let mut stmt = tx.prepare_cached("DELETE FROM anchors WHERE id = ?1")?;
             stmt.execute(params![anchor_id.to_string()])?;
         }
         DomainEvent::CardCreated(card) | DomainEvent::CardUpdated(card) => {
+            let card_id_str = card.id.to_string();
             let anchor_id_str = card.anchor_id.map(|id| id.to_string());
+            let color_str = card.color.map(encode_annotation_color);
             let tags_json = serde_json::to_string(&card.tags)?;
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO cards (
-                     id, anchor_id, excerpt_text, note_markdown, tags_json, created_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     id, anchor_id, title, color, excerpt_text, note_markdown, tags_json, created_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(id) DO UPDATE SET
                      anchor_id = excluded.anchor_id,
+                     title = excluded.title,
+                     color = excluded.color,
                      excerpt_text = excluded.excerpt_text,
                      note_markdown = excluded.note_markdown,
                      tags_json = excluded.tags_json,
@@ -392,14 +460,39 @@ fn apply_single_event(tx: &Transaction<'_>, event: &DomainEvent) -> Result<(), S
                      updated_at_ms = excluded.updated_at_ms",
             )?;
             stmt.execute(params![
-                card.id.to_string(),
+                card_id_str,
                 anchor_id_str,
+                card.title,
+                color_str,
                 card.excerpt_text,
                 card.note_markdown,
                 tags_json,
                 card.created_at_ms,
                 card.updated_at_ms,
             ])?;
+
+            let mut del_stmt = tx.prepare_cached("DELETE FROM card_anchors WHERE card_id = ?1")?;
+            del_stmt.execute(params![card_id_str])?;
+
+            if !card.extra_anchor_ids.is_empty() {
+                let mut ins_stmt = tx.prepare_cached(
+                    "INSERT INTO card_anchors (card_id, anchor_id, sort_order)
+                     VALUES (?1, ?2, ?3)",
+                )?;
+                for (sort_order, extra_anchor_id) in card.extra_anchor_ids.iter().enumerate() {
+                    let sort_order_i64 = i64::try_from(sort_order).map_err(|_| {
+                        StorageError::CorruptData(format!(
+                            "card {} extra_anchor_ids index {sort_order} exceeds SQLite INTEGER range",
+                            card.id
+                        ))
+                    })?;
+                    ins_stmt.execute(params![
+                        card_id_str,
+                        extra_anchor_id.to_string(),
+                        sort_order_i64,
+                    ])?;
+                }
+            }
         }
         DomainEvent::CardRemoved(card_id) => {
             let mut stmt = tx.prepare_cached("DELETE FROM cards WHERE id = ?1")?;

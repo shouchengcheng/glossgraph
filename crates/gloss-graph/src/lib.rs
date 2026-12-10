@@ -5,6 +5,6 @@ pub mod forest;
 pub mod layout;
 pub mod link_index;
 
-pub use forest::ForestIndex;
+pub use forest::{ForestIndex, NavDirection};
 pub use layout::{compute_forest_layout, suggest_child_position, LayoutConfig};
 pub use link_index::LinkIndex;

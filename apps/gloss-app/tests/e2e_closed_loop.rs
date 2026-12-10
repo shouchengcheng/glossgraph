@@ -686,3 +686,352 @@ fn standalone_cards_auto_layout_collapse_and_zoom_cancellation() {
 
     controller.flush_storage().unwrap();
 }
+
+#[test]
+fn e2e_marginnote_mindmap_merge_group_color_sync_hoist_detach_and_auto_expand_persistence() {
+    let temp = TempDirGuard::new("mn-mindmap");
+    let data_dir = temp.path.join("workspace_data");
+    let pdf_path = temp.path.join("marginnote_study.pdf");
+    let pdf_bytes = create_minimal_test_pdf(&[
+        "Alpha Concept Page One",
+        "Beta Evidence Page Two",
+        "Gamma Heading Page Three",
+    ]);
+    fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+    let mut controller = AppController::open_with_debounce(&data_dir, 30).unwrap();
+
+    // 1. Open minimal 3-page PDF and create 3 text excerpts (cards A, B, C) with mindmap nodes.
+    controller.open_pdf_path(&pdf_path);
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "open 3-page study PDF",
+        |c| c.state.snapshot().documents.len() == 1 && c.pending_page_texture.is_some(),
+    );
+    let doc_id = *controller.state.snapshot().documents.keys().next().unwrap();
+    controller.pending_page_texture.take();
+
+    // Excerpt A (page 0)
+    controller.selected_node_id = None;
+    controller.handle_intent(UiIntent::ExtractTextExcerpt {
+        doc_id,
+        page_idx: 0,
+        selection_rect: NormRect::new(0.05, 0.03, 0.60, 0.12).unwrap(),
+        style: AnnotationStyle::Highlight {
+            color: AnnotationColor::Yellow,
+        },
+        add_to_mindmap: true,
+    });
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "extract card A",
+        |c| c.state.snapshot().cards.len() == 1,
+    );
+    let card_a = *controller.state.snapshot().cards.keys().next().unwrap();
+    let anchor_a = controller.state.snapshot().cards[&card_a]
+        .anchor_id
+        .unwrap();
+    let node_a = controller.state.nodes_for_card(card_a)[0].id;
+
+    // Excerpt B (page 1)
+    controller.selected_node_id = None;
+    controller.handle_intent(UiIntent::ExtractTextExcerpt {
+        doc_id,
+        page_idx: 1,
+        selection_rect: NormRect::new(0.05, 0.03, 0.60, 0.12).unwrap(),
+        style: AnnotationStyle::Highlight {
+            color: AnnotationColor::Yellow,
+        },
+        add_to_mindmap: true,
+    });
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "extract card B",
+        |c| c.state.snapshot().cards.len() == 2,
+    );
+    let card_b = *controller
+        .state
+        .snapshot()
+        .cards
+        .keys()
+        .find(|&&id| id != card_a)
+        .unwrap();
+    let anchor_b = controller.state.snapshot().cards[&card_b]
+        .anchor_id
+        .unwrap();
+    let node_b = controller.state.nodes_for_card(card_b)[0].id;
+
+    // Excerpt C (page 2)
+    controller.selected_node_id = None;
+    controller.handle_intent(UiIntent::ExtractTextExcerpt {
+        doc_id,
+        page_idx: 2,
+        selection_rect: NormRect::new(0.05, 0.03, 0.60, 0.12).unwrap(),
+        style: AnnotationStyle::Underline {
+            color: AnnotationColor::Blue,
+        },
+        add_to_mindmap: true,
+    });
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "extract card C",
+        |c| c.state.snapshot().cards.len() == 3,
+    );
+    let card_c = *controller
+        .state
+        .snapshot()
+        .cards
+        .keys()
+        .find(|&&id| id != card_a && id != card_b)
+        .unwrap();
+    let node_c = controller.state.nodes_for_card(card_c)[0].id;
+
+    // 2. Test SetCardTitle (inline edit), ExtractTextAsNodeTitle (async), & SetCardsColor sync to PDF anchor.
+    controller.handle_intent(UiIntent::SetCardTitle {
+        card_id: card_a,
+        title: Some("核心论点 A".to_owned()),
+    });
+    assert_eq!(
+        controller.state.snapshot().cards[&card_a].title.as_deref(),
+        Some("核心论点 A")
+    );
+    assert_eq!(controller.status_message.as_deref(), Some("已更新节点标题"));
+    assert!(controller.status_undoable);
+
+    controller.handle_intent(UiIntent::ExtractTextAsNodeTitle {
+        doc_id,
+        page_idx: 2,
+        selection_rect: NormRect::new(0.05, 0.03, 0.60, 0.12).unwrap(),
+        target_card_id: card_c,
+    });
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "async ExtractTextAsNodeTitle for card C",
+        |c| {
+            c.state.snapshot().cards[&card_c]
+                .title
+                .as_deref()
+                .is_some_and(|t| t.contains("Gamma Heading Page Three"))
+        },
+    );
+    assert_eq!(
+        controller.state.snapshot().cards.len(),
+        3,
+        "ExtractTextAsNodeTitle must not create an extra card"
+    );
+
+    controller.handle_intent(UiIntent::SetCardsColor {
+        card_ids: vec![card_a, card_b],
+        color: AnnotationColor::Green,
+    });
+    assert_eq!(
+        controller.state.snapshot().cards[&card_a].color,
+        Some(AnnotationColor::Green)
+    );
+    assert_eq!(
+        controller.state.snapshot().cards[&card_b].color,
+        Some(AnnotationColor::Green)
+    );
+    assert!(matches!(
+        &controller.state.snapshot().anchors[&anchor_a].payload,
+        AnchorPayload::Text {
+            style: AnnotationStyle::Highlight {
+                color: AnnotationColor::Green
+            },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &controller.state.snapshot().anchors[&anchor_b].payload,
+        AnchorPayload::Text {
+            style: AnnotationStyle::Highlight {
+                color: AnnotationColor::Green
+            },
+            ..
+        }
+    ));
+
+    // 3. Test GroupMindMapNodes (Ctrl+G) -> verify parent group node & atomic Undo/Redo.
+    controller.handle_intent(UiIntent::GroupMindMapNodes {
+        node_ids: vec![node_a, node_b],
+        group_title: "论证分组".to_owned(),
+    });
+    let group_node = controller.selected_node_id.unwrap();
+    assert_ne!(group_node, node_a);
+    assert_ne!(group_node, node_b);
+    assert_eq!(
+        controller.state.snapshot().mindmap_nodes[&node_a].parent_id,
+        Some(group_node)
+    );
+    assert_eq!(
+        controller.state.snapshot().mindmap_nodes[&node_b].parent_id,
+        Some(group_node)
+    );
+    assert_eq!(controller.forest.parent(node_a), Some(group_node));
+    assert_eq!(controller.forest.parent(node_b), Some(group_node));
+
+    controller.handle_intent(UiIntent::Undo);
+    assert!(!controller
+        .state
+        .snapshot()
+        .mindmap_nodes
+        .contains_key(&group_node));
+    assert_eq!(
+        controller.state.snapshot().mindmap_nodes[&node_a].parent_id,
+        None
+    );
+    assert_eq!(
+        controller.state.snapshot().mindmap_nodes[&node_b].parent_id,
+        None
+    );
+
+    controller.handle_intent(UiIntent::Redo);
+    assert!(controller
+        .state
+        .snapshot()
+        .mindmap_nodes
+        .contains_key(&group_node));
+    assert_eq!(
+        controller.state.snapshot().mindmap_nodes[&node_a].parent_id,
+        Some(group_node)
+    );
+    assert_eq!(
+        controller.state.snapshot().mindmap_nodes[&node_b].parent_id,
+        Some(group_node)
+    );
+
+    // 4. Test MergeCards (merge B into A) -> verify 1 Card : N Anchors, combined text, atomic Undo/Redo.
+    controller.handle_intent(UiIntent::MergeCards {
+        source_node_id: node_b,
+        target_node_id: node_a,
+    });
+    assert_eq!(controller.selected_node_id, Some(node_a));
+    assert!(!controller
+        .state
+        .snapshot()
+        .mindmap_nodes
+        .contains_key(&node_b));
+    assert!(!controller.state.snapshot().cards.contains_key(&card_b));
+    {
+        let merged = &controller.state.snapshot().cards[&card_a];
+        assert_eq!(merged.all_anchor_ids().len(), 2);
+        assert!(merged.has_anchor(anchor_a));
+        assert!(merged.has_anchor(anchor_b));
+        assert!(merged.excerpt_text.contains("Alpha Concept Page One"));
+        assert!(merged.excerpt_text.contains("Beta Evidence Page Two"));
+    }
+
+    // Undo restores card B, node B, and card A's single anchor atomically.
+    controller.handle_intent(UiIntent::Undo);
+    assert!(controller.state.snapshot().cards.contains_key(&card_b));
+    assert!(controller
+        .state
+        .snapshot()
+        .mindmap_nodes
+        .contains_key(&node_b));
+    assert_eq!(
+        controller.state.snapshot().cards[&card_a]
+            .all_anchor_ids()
+            .len(),
+        1
+    );
+
+    // Redo re-merges B into A.
+    controller.handle_intent(UiIntent::Redo);
+    assert!(!controller.state.snapshot().cards.contains_key(&card_b));
+    assert!(!controller
+        .state
+        .snapshot()
+        .mindmap_nodes
+        .contains_key(&node_b));
+    assert_eq!(
+        controller.state.snapshot().cards[&card_a]
+            .all_anchor_ids()
+            .len(),
+        2
+    );
+
+    // 5. Collapse group_node, then click merged PDF anchor_b -> auto-expand & focus_mindmap_node_request == Some(node_a).
+    controller.handle_intent(UiIntent::ToggleMindMapNodeCollapse {
+        node_id: group_node,
+    });
+    assert!(controller.state.snapshot().mindmap_nodes[&group_node].collapsed);
+    assert!(!controller
+        .forest
+        .visible_node_ids(controller.state.snapshot())
+        .contains(&node_a));
+
+    controller.focus_mindmap_node_request = None;
+    controller.handle_intent(UiIntent::SelectAnchor(anchor_b));
+    assert!(!controller.state.snapshot().mindmap_nodes[&group_node].collapsed);
+    assert!(controller
+        .forest
+        .visible_node_ids(controller.state.snapshot())
+        .contains(&node_a));
+    assert_eq!(controller.selected_node_id, Some(node_a));
+    assert_eq!(controller.focus_mindmap_node_request, Some(node_a));
+    assert_eq!(
+        controller.view_model(None, None).focus_mindmap_node_request,
+        Some(node_a)
+    );
+
+    // 6. Test DetachMindMapNode -> node_a becomes root (parent_id == None).
+    controller.handle_intent(UiIntent::DetachMindMapNode { node_id: node_a });
+    assert_eq!(
+        controller.state.snapshot().mindmap_nodes[&node_a].parent_id,
+        None
+    );
+    assert_eq!(controller.forest.parent(node_a), None);
+
+    // Reparent node_c under group_node and collapse group_node to verify collapsed persistence across restart.
+    controller.handle_intent(UiIntent::ReparentMindMapNode {
+        node_id: node_c,
+        new_parent_id: Some(group_node),
+    });
+    controller.handle_intent(UiIntent::ToggleMindMapNodeCollapse {
+        node_id: group_node,
+    });
+    assert!(controller.state.snapshot().mindmap_nodes[&group_node].collapsed);
+
+    // 7. Flush, drop AppController, reopen on same data_dir -> verify Schema v2 SQLite restores everything identically.
+    controller.flush_storage().unwrap();
+    let expected_snapshot = controller.state.snapshot().clone();
+    drop(controller);
+
+    let reopened = AppController::open(&data_dir).unwrap();
+    assert_eq!(reopened.state.snapshot(), &expected_snapshot);
+    let restored_a = &reopened.state.snapshot().cards[&card_a];
+    assert_eq!(restored_a.title.as_deref(), Some("核心论点 A"));
+    assert_eq!(restored_a.color, Some(AnnotationColor::Green));
+    assert_eq!(restored_a.all_anchor_ids().len(), 2);
+    assert!(restored_a.has_anchor(anchor_a));
+    assert!(restored_a.has_anchor(anchor_b));
+    assert_eq!(restored_a.extra_anchor_ids, vec![anchor_b]);
+    assert!(reopened.state.snapshot().cards[&card_c]
+        .title
+        .as_deref()
+        .is_some_and(|t| t.contains("Gamma Heading Page Three")));
+    assert!(reopened.state.snapshot().mindmap_nodes[&group_node].collapsed);
+    assert_eq!(
+        reopened.state.snapshot().mindmap_nodes[&node_a].parent_id,
+        None
+    );
+    assert!(matches!(
+        &reopened.state.snapshot().anchors[&anchor_a].payload,
+        AnchorPayload::Text {
+            style: AnnotationStyle::Highlight {
+                color: AnnotationColor::Green
+            },
+            ..
+        }
+    ));
+    assert_eq!(
+        reopened.forest,
+        ForestIndex::rebuild(reopened.state.snapshot())
+    );
+}

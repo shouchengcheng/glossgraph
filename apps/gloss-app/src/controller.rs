@@ -9,8 +9,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gloss_core::{
-    AnchorId, AnchorPayload, CardId, Command, CoreError, DocumentId, DomainEvent,
-    MindMapInsertSpec, MindMapNodeId, WorkspaceState,
+    AnchorId, AnchorPayload, AnnotationColor, AnnotationStyle, CardId, Command, CoreError,
+    DocumentId, DomainEvent, MindMapInsertSpec, MindMapNodeId, WorkspaceState,
 };
 use gloss_doc::{
     load_blob_rgba, CancellationToken, DocError, DocRequest, DocResponse, DocWorkerPool,
@@ -170,12 +170,14 @@ pub struct AppController {
     pub focused_anchor_id: Option<AnchorId>,
     pub selected_card_id: Option<CardId>,
     pub selected_node_id: Option<MindMapNodeId>,
+    pub focus_mindmap_node_request: Option<MindMapNodeId>,
     pub status_message: Option<String>,
     pub status_undoable: bool,
     pub open_requested_doc_ids: HashSet<DocumentId>,
     loaded_doc_ids: HashSet<DocumentId>,
     last_requested_render_key: Option<(DocumentId, u32, u32)>,
     pending_doc_tasks: usize,
+    pending_title_extracts: HashMap<i64, CardId>,
     waiting_active_page_render: bool,
     pending_render_retry: bool,
     blob_loader: BlobLoaderWorker,
@@ -231,12 +233,14 @@ impl AppController {
             focused_anchor_id: None,
             selected_card_id: None,
             selected_node_id: None,
+            focus_mindmap_node_request: None,
             status_message: None,
             status_undoable: false,
             open_requested_doc_ids: HashSet::new(),
             loaded_doc_ids: HashSet::new(),
             last_requested_render_key: None,
             pending_doc_tasks: 0,
+            pending_title_extracts: HashMap::new(),
             waiting_active_page_render: false,
             pending_render_retry: false,
             blob_loader,
@@ -378,6 +382,7 @@ impl AppController {
                 }
                 DomainEvent::DocumentRegistered(_)
                 | DomainEvent::DocumentRelocated { .. }
+                | DomainEvent::AnchorUpdated(_)
                 | DomainEvent::CardUpdated(_)
                 | DomainEvent::MindMapNodeMoved { .. }
                 | DomainEvent::MindMapNodeUpdated(_)
@@ -548,10 +553,17 @@ impl AppController {
             UiIntent::SelectAnchor(anchor_id) => {
                 if let Some(anchor) = self.state.snapshot().anchors.get(&anchor_id).cloned() {
                     self.focused_anchor_id = Some(anchor.id);
-                    if let Some(card) = self.state.card_for_anchor(anchor.id) {
-                        self.selected_card_id = Some(card.id);
-                        self.selected_node_id =
-                            self.state.nodes_for_card(card.id).first().map(|n| n.id);
+                    if let Some(card_id) = self.state.card_for_anchor(anchor.id).map(|c| c.id) {
+                        self.selected_card_id = Some(card_id);
+                        let target_node_id =
+                            self.state.nodes_for_card(card_id).first().map(|n| n.id);
+                        if let Some(node_id) = target_node_id {
+                            self.dispatch_command(Command::ExpandMindMapPath { node_id })?;
+                            self.selected_node_id = Some(node_id);
+                            self.focus_mindmap_node_request = Some(node_id);
+                        } else {
+                            self.selected_node_id = None;
+                        }
                     }
                 }
             }
@@ -720,6 +732,102 @@ impl AppController {
                     now_ms: Self::now_ms(),
                 })?;
                 self.set_status("已更新标签", true);
+            }
+            UiIntent::SetCardTitle { card_id, title } => {
+                self.dispatch_command(Command::SetCardTitle {
+                    card_id,
+                    title,
+                    now_ms: Self::now_ms(),
+                })?;
+                self.set_status("已更新节点标题", true);
+            }
+            UiIntent::SetCardsColor { card_ids, color } => {
+                self.dispatch_command(Command::SetCardsColor {
+                    card_ids,
+                    color,
+                    now_ms: Self::now_ms(),
+                })?;
+                self.set_status("已更新语义颜色（已同步文档高亮）", true);
+            }
+            UiIntent::ExtractTextAsNodeTitle {
+                doc_id,
+                page_idx,
+                selection_rect,
+                target_card_id,
+            } => {
+                let mut nonce = Self::now_ms();
+                while self.pending_title_extracts.contains_key(&nonce) {
+                    nonce = nonce.saturating_add(1);
+                }
+                self.docs.try_submit(DocRequest::ExtractText {
+                    doc_id,
+                    page_idx,
+                    selection_rect,
+                    style: AnnotationStyle::Highlight {
+                        color: AnnotationColor::Yellow,
+                    },
+                    mindmap: None,
+                    now_ms: nonce,
+                })?;
+                self.pending_title_extracts.insert(nonce, target_card_id);
+                self.pending_doc_tasks += 1;
+            }
+            UiIntent::BatchMoveMindMapNodesLive { moves } => {
+                self.dispatch_command(Command::BatchMoveMindMapNodes { moves })?;
+            }
+            UiIntent::CommitBatchMindMapNodeMove { deltas } => {
+                self.dispatch_command(Command::CommitBatchMindMapNodeMove { deltas })?;
+            }
+            UiIntent::BatchRemoveMindMapNodes { node_ids, cascade } => {
+                self.dispatch_command(Command::BatchRemoveMindMapNodes { node_ids, cascade })?;
+                self.set_status("已批量移出脑图节点（底层卡片与锚点已保留）", true);
+            }
+            UiIntent::GroupMindMapNodes {
+                node_ids,
+                group_title,
+            } => {
+                let events = self.dispatch_command(Command::GroupMindMapNodes {
+                    node_ids,
+                    group_title,
+                    now_ms: Self::now_ms(),
+                })?;
+                if let Some(group_node) = events.iter().find_map(|ev| match ev {
+                    DomainEvent::MindMapNodeCreated(node) => Some(node),
+                    _ => None,
+                }) {
+                    self.selected_node_id = Some(group_node.id);
+                    self.selected_card_id = Some(group_node.card_id);
+                }
+                self.set_status("已创建分组节点", true);
+            }
+            UiIntent::MergeCards {
+                source_node_id,
+                target_node_id,
+            } => {
+                self.dispatch_command(Command::MergeCards {
+                    source_node_id,
+                    target_node_id,
+                    now_ms: Self::now_ms(),
+                })?;
+                self.selected_node_id = Some(target_node_id);
+                if let Some(target_node) = self.state.snapshot().mindmap_nodes.get(&target_node_id)
+                {
+                    self.selected_card_id = Some(target_node.card_id);
+                    self.focused_anchor_id = self
+                        .state
+                        .snapshot()
+                        .cards
+                        .get(&target_node.card_id)
+                        .and_then(|c| c.anchor_id);
+                }
+                self.set_status("已合并卡片与原文锚点", true);
+            }
+            UiIntent::DetachMindMapNode { node_id } => {
+                self.dispatch_command(Command::DetachMindMapNode { node_id })?;
+                self.set_status("已脱离父级成为独立根节点", true);
+            }
+            UiIntent::ExpandMindMapPath { node_id } => {
+                self.dispatch_command(Command::ExpandMindMapPath { node_id })?;
             }
             UiIntent::CreateCardLink {
                 source_id,
@@ -952,7 +1060,27 @@ impl AppController {
                     selection,
                 } => {
                     self.pending_doc_tasks = self.pending_doc_tasks.saturating_sub(1);
-                    if !selection.quads.is_empty() && selection.char_start < selection.char_end {
+                    if let Some(target_card_id) = self.pending_title_extracts.remove(&now_ms) {
+                        let trimmed = selection.text.trim().to_owned();
+                        if !trimmed.is_empty() {
+                            match self.dispatch_command(Command::SetCardTitle {
+                                card_id: target_card_id,
+                                title: Some(trimmed),
+                                now_ms: Self::now_ms(),
+                            }) {
+                                Ok(_) => {
+                                    self.set_status("已更新节点标题", true);
+                                }
+                                Err(err) => {
+                                    self.set_status(format!("更新节点标题失败：{err}"), false);
+                                }
+                            }
+                        } else {
+                            self.set_status("所选区域未检测到可选中文本", false);
+                        }
+                    } else if !selection.quads.is_empty()
+                        && selection.char_start < selection.char_end
+                    {
                         let valid_mindmap = self.sanitize_mindmap_spec(mindmap);
                         match self.dispatch_command(Command::CreateTextExcerpt {
                             doc_id,
@@ -1190,6 +1318,7 @@ impl AppController {
             focused_anchor_id: self.focused_anchor_id,
             selected_card_id: self.selected_card_id,
             selected_node_id: self.selected_node_id,
+            focus_mindmap_node_request: self.focus_mindmap_node_request,
             can_undo: self.state.can_undo(),
             can_redo: self.state.can_redo(),
             backend_status: self.docs.backend_status(),
@@ -1324,6 +1453,8 @@ fn format_app_error_zh(err: &AppError) -> String {
         AppError::Core(CoreError::NothingToUndo) => "当前没有可撤销的操作".to_owned(),
         AppError::Core(CoreError::NothingToRedo) => "当前没有可重做的操作".to_owned(),
         AppError::Core(CoreError::CardHasNoSourceAnchor(_)) => "该卡片暂无原文锚点".to_owned(),
+        AppError::Core(CoreError::CannotMergeSameNode(_)) => "不能将节点与自身合并".to_owned(),
+        AppError::Core(CoreError::EmptyBatch) => "未选中可操作的节点".to_owned(),
         other => format!("操作失败：{other}"),
     }
 }
