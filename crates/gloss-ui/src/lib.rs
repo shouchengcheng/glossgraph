@@ -1,19 +1,27 @@
 #![forbid(unsafe_code)]
 //! Pure Rust UI projection and input capture layer for GlossGraph.
 
+pub mod command_palette;
 pub mod gpu;
 pub mod inspector_pane;
 pub mod mindmap_pane;
 pub mod reader_pane;
+pub mod shortcuts;
 pub mod text_shaper;
+pub mod theme;
+pub mod toast;
 pub mod view_model;
 
 pub use gpu::{build_page_texture_descriptor, describe_wgpu_adapter, PDF_PAGE_TEXTURE_FORMAT};
+pub use shortcuts::process_global_shortcuts;
 pub use text_shaper::{TextMetrics, TextShaper};
+pub use theme::{apply_theme, install_cjk_fallback_fonts};
+pub use toast::{ToastKind, ToastMessage, ToastState, DEFAULT_TOAST_DURATION_SECS};
 pub use view_model::{
-    norm_rect_to_screen, screen_rect_to_norm, screen_to_world, truncate_preview, world_to_screen,
-    ActiveNodeDrag, PageTextureView, ReaderToolMode, RegionPreview, UiIntent, UiLocalState,
-    UiViewModel,
+    anchor_pulse_intensity, norm_rect_to_screen, screen_rect_to_norm, screen_to_world,
+    truncate_preview, world_to_screen, ActiveNodeDrag, AnchorPulse, PageTextureView,
+    PendingReaderSelection, ReaderToolMode, RegionPreview, UiIntent, UiLocalState, UiViewModel,
+    ANCHOR_PULSE_DURATION_SECS,
 };
 
 /// Projects `vm` onto the root `egui::Context` and collects user intents for this frame.
@@ -40,62 +48,172 @@ pub fn render_workspace_ui(
     shaper: &mut TextShaper,
 ) -> Vec<UiIntent> {
     let mut intents = Vec::new();
+    let ctx = ui.ctx().clone();
+    let now_secs = ctx.input(|i| i.time);
+
     local.sync_selected_card(vm.snapshot, vm.selected_card_id);
+    local.sync_focus_pulse(vm.focused_anchor_id, now_secs);
+    local.sync_status_toast(vm.status_message, vm.status_undoable, now_secs);
 
-    // Top bar: Open PDF, Undo/Redo, backend diagnostic, status banner
-    egui::Panel::top("gloss_top_bar").show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("GlossGraph");
-            ui.separator();
+    shortcuts::process_global_shortcuts(&ctx, vm, local, &mut intents);
 
-            if ui.button("Open PDF").clicked() {
-                intents.push(UiIntent::RequestOpenDocumentDialog);
-            }
-            if ui
-                .add_enabled(vm.can_undo, egui::Button::new("Undo"))
-                .clicked()
-            {
-                intents.push(UiIntent::Undo);
-            }
-            if ui
-                .add_enabled(vm.can_redo, egui::Button::new("Redo"))
-                .clicked()
-            {
-                intents.push(UiIntent::Redo);
-            }
+    // Ultra-slim <= 32px Chinese top bar
+    egui::Panel::top("gloss_top_bar")
+        .exact_size(theme::TOP_BAR_HEIGHT)
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::SURFACE_PRIMARY)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .inner_margin(egui::Margin::symmetric(
+                    theme::SPACE_MD as i8,
+                    theme::SPACE_XS as i8,
+                )),
+        )
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("GlossGraph")
+                        .size(theme::FONT_SUBHEAD)
+                        .color(theme::TEXT_PRIMARY)
+                        .strong(),
+                )
+                .on_hover_text(format!("渲染后端：{}", vm.backend_status));
 
-            ui.separator();
-            ui.small(format!("Backend: {}", vm.backend_status));
-
-            if let Some(status) = vm.status_message {
                 ui.separator();
-                ui.colored_label(egui::Color32::from_rgb(240, 185, 80), status);
-            }
-        });
-    });
 
-    // Left pane: PDF Reader & Excerpt capture
+                let active_doc = vm
+                    .active_doc_id
+                    .and_then(|id| vm.snapshot.documents.get(&id));
+                let selected_doc_label = active_doc.map_or_else(
+                    || "选择文档…".to_owned(),
+                    |d| truncate_preview(&d.title, 22),
+                );
+                egui::ComboBox::from_id_salt("top_doc_switcher")
+                    .selected_text(selected_doc_label)
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for doc in vm.snapshot.documents.values() {
+                            let selected = vm.active_doc_id == Some(doc.id);
+                            if ui
+                                .selectable_label(selected, truncate_preview(&doc.title, 32))
+                                .clicked()
+                                && !selected
+                            {
+                                intents.push(UiIntent::SelectDocument(doc.id));
+                            }
+                        }
+                        if !vm.snapshot.documents.is_empty() {
+                            ui.separator();
+                        }
+                        if ui.button("打开 PDF… (Ctrl+O)").clicked() {
+                            intents.push(UiIntent::RequestOpenDocumentDialog);
+                        }
+                        if let Some(doc) = active_doc {
+                            if ui
+                                .button("重新定位文档路径…")
+                                .on_hover_text(format!("当前路径：{}", doc.file_path))
+                                .clicked()
+                            {
+                                intents.push(UiIntent::RequestRelocateDocumentDialog {
+                                    doc_id: doc.id,
+                                });
+                            }
+                        }
+                    });
+
+                if active_doc.is_none() && ui.button("打开 PDF").clicked() {
+                    intents.push(UiIntent::RequestOpenDocumentDialog);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let inspector_resp =
+                        ui.add(egui::Button::selectable(local.inspector_open, "检查器 ⌘I"));
+                    if inspector_resp
+                        .on_hover_text("展开/收起右侧卡片详情与双链抽屉 (Ctrl+I)")
+                        .clicked()
+                    {
+                        local.inspector_open = !local.inspector_open;
+                    }
+
+                    if ui
+                        .button("自动排版")
+                        .on_hover_text("对脑图森林执行自动树形排版")
+                        .clicked()
+                    {
+                        intents.push(UiIntent::AutoLayoutMindMap);
+                    }
+
+                    if ui
+                        .button("命令 ⌘K")
+                        .on_hover_text("打开命令与卡片/双链快搜面板 (Ctrl+K)")
+                        .clicked()
+                    {
+                        local.command_palette_open = !local.command_palette_open;
+                        if local.command_palette_open {
+                            local.command_palette_query.clear();
+                            local.command_palette_selected_idx = 0;
+                        }
+                    }
+
+                    if ui
+                        .add_enabled(vm.can_redo, egui::Button::new("重做"))
+                        .on_hover_text("重做 (Ctrl+Shift+Z)")
+                        .clicked()
+                    {
+                        intents.push(UiIntent::Redo);
+                    }
+
+                    if ui
+                        .add_enabled(vm.can_undo, egui::Button::new("撤销"))
+                        .on_hover_text("撤销 (Ctrl+Z)")
+                        .clicked()
+                    {
+                        intents.push(UiIntent::Undo);
+                    }
+                });
+            });
+        });
+
+    let total_w = ui.available_rect_before_wrap().width();
+    let default_reader_w = (total_w * 0.45).clamp(280.0, 680.0);
+
+    // Left pane (~45% width): Pure PDF Reader & In-Place Popover
     egui::Panel::left("gloss_reader_pane")
         .resizable(true)
-        .default_size(420.0)
-        .min_size(240.0)
+        .default_size(default_reader_w)
+        .min_size(260.0)
+        .frame(egui::Frame::NONE.fill(theme::SURFACE_CANVAS))
         .show(ui, |ui| {
             reader_pane::render_reader_pane(ui, vm, local, &mut intents);
         });
 
-    // Right pane: Card Inspector & Bidirectional Links
-    egui::Panel::right("gloss_inspector_pane")
-        .resizable(true)
-        .default_size(320.0)
-        .min_size(220.0)
+    // Progressive-disclosure right drawer: ONLY rendered when inspector_open == true
+    if local.inspector_open {
+        egui::Panel::right("gloss_inspector_pane")
+            .resizable(true)
+            .default_size(340.0)
+            .min_size(240.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::SURFACE_PRIMARY)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::same(theme::SPACE_MD as i8)),
+            )
+            .show(ui, |ui| {
+                inspector_pane::render_inspector_pane(ui, vm, local, shaper, &mut intents);
+            });
+    }
+
+    // Center/Right main canvas: Infinite Mind Map (must be added last)
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE.fill(theme::SURFACE_CANVAS))
         .show(ui, |ui| {
-            inspector_pane::render_inspector_pane(ui, vm, local, shaper, &mut intents);
+            mindmap_pane::render_mindmap_pane(ui, vm, local, &mut intents);
         });
 
-    // Center pane: Infinite Mind Map Canvas (must be added last)
-    egui::CentralPanel::default().show(ui, |ui| {
-        mindmap_pane::render_mindmap_pane(ui, vm, local, &mut intents);
-    });
+    // Floating overlays
+    command_palette::render_command_palette(&ctx, vm, local, &mut intents);
+    toast::render_toast_overlay(&ctx, &mut local.toast, vm.can_undo, &mut intents);
 
     intents
 }
@@ -111,14 +229,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn headless_render_workspace_runs_on_empty_and_populated_view_models() {
+    fn headless_workspace_progressive_disclosure_and_in_place_popover_flow() {
         let ctx = egui::Context::default();
         ctx.set_fonts(egui::FontDefinitions::empty());
+        apply_theme(&ctx);
 
         let mut local = UiLocalState::new();
+        assert!(
+            !local.inspector_open,
+            "inspector drawer must be collapsed by default (progressive disclosure)"
+        );
         let mut shaper = TextShaper::new();
 
-        // 1. Empty workspace via render_workspace (run_pass) and render_workspace_ui (run_ui)
+        // 1. Empty workspace via render_workspace
         let empty_state = WorkspaceState::new();
         let empty_forest = ForestIndex::new();
         let empty_links = LinkIndex::new();
@@ -136,8 +259,9 @@ mod tests {
             selected_node_id: None,
             can_undo: false,
             can_redo: false,
-            backend_status: "FallbackPureRust (headless test)",
+            backend_status: "纯Rust回退",
             status_message: None,
+            status_undoable: false,
         };
 
         let mut empty_intents = Vec::new();
@@ -155,7 +279,7 @@ mod tests {
         let doc_ev = state
             .apply(Command::RegisterDocument {
                 doc_id: None,
-                title: "Test Paper".to_owned(),
+                title: "分布式系统精读".to_owned(),
                 file_path: "/tmp/test.pdf".to_owned(),
                 page_count: 5,
                 fingerprint: DocumentFingerprint {
@@ -183,7 +307,7 @@ mod tests {
                     color: AnnotationColor::Yellow,
                 },
                 excerpt_text: "核心概念摘要".to_owned(),
-                note_markdown: "Note with **Markdown**".to_owned(),
+                note_markdown: "Markdown 批注内容".to_owned(),
                 mindmap: Some(MindMapInsertSpec {
                     parent_id: None,
                     x: 0.0,
@@ -215,7 +339,7 @@ mod tests {
                 page_idx: 0,
                 norm_rect: NormRect::new(0.2, 0.4, 0.4, 0.2).unwrap(),
                 image_blob_hash: "blobhash_001".to_owned(),
-                caption: "Architecture diagram".to_owned(),
+                caption: "架构示意图".to_owned(),
                 note_markdown: String::new(),
                 mindmap: Some(MindMapInsertSpec {
                     parent_id: Some(node_a),
@@ -238,7 +362,7 @@ mod tests {
             .apply(Command::CreateCardLink {
                 source_id: card_a,
                 target_id: card_b,
-                label: Some("illustrates".to_owned()),
+                label: Some("阐释".to_owned()),
                 now_ms: 400,
             })
             .unwrap();
@@ -255,7 +379,7 @@ mod tests {
             zoom: 1.0,
             active_page_texture: Some(PageTextureView {
                 texture_id: egui::TextureId::User(1),
-                size_px: [612, 792],
+                size_px: [520, 720],
             }),
             region_preview: Some(RegionPreview {
                 blob_hash: "blobhash_001",
@@ -267,18 +391,11 @@ mod tests {
             selected_node_id: Some(node_a),
             can_undo: state.can_undo(),
             can_redo: state.can_redo(),
-            backend_status: "PDFium active",
-            status_message: Some("Loaded 2 excerpts"),
+            backend_status: "PDFium 已激活",
+            status_message: Some("已加载 2 条摘录"),
+            status_undoable: true,
         };
 
-        let mut pop_intents = Vec::new();
-        let out_pop = ctx.run_ui(egui::RawInput::default(), |ui| {
-            pop_intents = render_workspace_ui(ui, &populated_vm, &mut local, &mut shaper);
-        });
-        out_pop.drop_without_applying_deltas();
-        assert!(pop_intents.is_empty());
-
-        // 3. Simulate a pointer drag on the reader page canvas to verify ExtractTextExcerpt capture.
         let screen_rect = Some(egui::Rect::from_min_size(
             egui::pos2(0.0, 0.0),
             egui::vec2(1280.0, 800.0),
@@ -286,6 +403,7 @@ mod tests {
         let warm_out = ctx.run_ui(
             egui::RawInput {
                 screen_rect,
+                time: Some(0.05),
                 ..Default::default()
             },
             |ui| {
@@ -293,59 +411,127 @@ mod tests {
             },
         );
         warm_out.drop_without_applying_deltas();
+        assert!(local.toast.current().is_some());
+        assert!(local.focus_pulse.is_some());
 
-        let press_input = egui::RawInput {
-            screen_rect,
-            time: Some(0.1),
-            events: vec![
-                egui::Event::PointerMoved(egui::pos2(80.0, 320.0)),
-                egui::Event::PointerButton {
-                    pos: egui::pos2(80.0, 320.0),
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-            ..Default::default()
-        };
-        let out_press = ctx.run_ui(press_input, |ui| {
-            let _ = render_workspace_ui(ui, &populated_vm, &mut local, &mut shaper);
-        });
+        // 3. Simulate pointer drag on PDF canvas -> opens In-Place Popover (pending_reader_selection)
+        let out_press = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.1),
+                events: vec![
+                    egui::Event::PointerMoved(egui::pos2(80.0, 140.0)),
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(80.0, 140.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_workspace_ui(ui, &populated_vm, &mut local, &mut shaper);
+            },
+        );
         out_press.drop_without_applying_deltas();
 
-        let drag_input = egui::RawInput {
-            screen_rect,
-            time: Some(0.2),
-            events: vec![egui::Event::PointerMoved(egui::pos2(220.0, 390.0))],
-            ..Default::default()
-        };
-        let out_drag = ctx.run_ui(drag_input, |ui| {
-            let _ = render_workspace_ui(ui, &populated_vm, &mut local, &mut shaper);
-        });
+        let out_drag = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.2),
+                events: vec![egui::Event::PointerMoved(egui::pos2(240.0, 260.0))],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_workspace_ui(ui, &populated_vm, &mut local, &mut shaper);
+            },
+        );
         out_drag.drop_without_applying_deltas();
 
         let mut release_intents = Vec::new();
-        let release_input = egui::RawInput {
-            screen_rect,
-            time: Some(0.3),
-            events: vec![egui::Event::PointerButton {
-                pos: egui::pos2(220.0, 390.0),
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-            ..Default::default()
-        };
-        let out_release = ctx.run_ui(release_input, |ui| {
-            release_intents = render_workspace_ui(ui, &populated_vm, &mut local, &mut shaper);
-        });
+        let out_release = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.3),
+                events: vec![egui::Event::PointerButton {
+                    pos: egui::pos2(240.0, 260.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                release_intents = render_workspace_ui(ui, &populated_vm, &mut local, &mut shaper);
+            },
+        );
         out_release.drop_without_applying_deltas();
 
         assert!(
-            release_intents
-                .iter()
-                .any(|intent| matches!(intent, UiIntent::ExtractTextExcerpt { doc_id: d, page_idx: 0, add_to_mindmap: true, .. } if *d == doc_id)),
-            "expected ExtractTextExcerpt intent after pointer drag, got {release_intents:?}"
+            local.pending_reader_selection.is_some(),
+            "dragging on PDF must open In-Place Contextual Popover instead of blind submit"
         );
+        assert!(
+            release_intents.is_empty(),
+            "releasing selection should await popover choice before emitting excerpt intent"
+        );
+
+        // 4. Press 'H' in-place shortcut -> emits ExtractTextExcerpt and closes popover
+        let mut highlight_intents = Vec::new();
+        let out_h = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.4),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::H,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                highlight_intents = render_workspace_ui(ui, &populated_vm, &mut local, &mut shaper);
+            },
+        );
+        out_h.drop_without_applying_deltas();
+
+        assert!(local.pending_reader_selection.is_none());
+        assert!(
+            highlight_intents.iter().any(|intent| matches!(
+                intent,
+                UiIntent::ExtractTextExcerpt {
+                    doc_id: d,
+                    page_idx: 0,
+                    style: AnnotationStyle::Highlight { .. },
+                    add_to_mindmap: true,
+                    ..
+                } if *d == doc_id
+            )),
+            "expected ExtractTextExcerpt after pressing H on popover, got {highlight_intents:?}"
+        );
+
+        // 5. Press Cmd/Ctrl+I -> toggles inspector drawer open and renders Chinese inspector
+        let out_inspector = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.5),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::I,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_workspace_ui(ui, &populated_vm, &mut local, &mut shaper);
+            },
+        );
+        out_inspector.drop_without_applying_deltas();
+        assert!(local.inspector_open);
     }
 }

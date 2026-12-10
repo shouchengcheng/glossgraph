@@ -1,0 +1,504 @@
+//! Centered floating Cmd/Ctrl+K Command Palette & in-memory card/backlink quick launcher.
+
+use gloss_core::{Card, WorkspaceSnapshot};
+
+use crate::theme;
+use crate::view_model::{truncate_preview, UiIntent, UiLocalState, UiViewModel};
+
+/// Maximum number of card entries displayed concurrently inside the Command Palette.
+pub const MAX_PALETTE_CARDS: usize = 12;
+
+/// Built-in workspace command action inside the Command Palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinPaletteAction {
+    OpenPdf,
+    AutoLayout,
+    ToggleInspector,
+    NewRootCard,
+    ResetMindMapView,
+    Undo,
+    Redo,
+}
+
+/// Metadata for a filtered built-in command entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinPaletteCommand {
+    pub action: BuiltinPaletteAction,
+    pub label: &'static str,
+    pub shortcut_hint: &'static str,
+    pub enabled: bool,
+}
+
+const ALL_BUILTIN_COMMANDS: &[(BuiltinPaletteAction, &str, &str)] = &[
+    (BuiltinPaletteAction::OpenPdf, "打开 PDF 文档", "Ctrl+O"),
+    (BuiltinPaletteAction::AutoLayout, "脑图自动排版", ""),
+    (
+        BuiltinPaletteAction::ToggleInspector,
+        "切换卡片检查器",
+        "Ctrl+I",
+    ),
+    (BuiltinPaletteAction::NewRootCard, "新建脑图根节点", "Enter"),
+    (
+        BuiltinPaletteAction::ResetMindMapView,
+        "重置脑图视图",
+        "Ctrl+0",
+    ),
+    (BuiltinPaletteAction::Undo, "撤销", "Ctrl+Z"),
+    (BuiltinPaletteAction::Redo, "重做", "Ctrl+Shift+Z"),
+];
+
+/// Filters built-in Chinese workspace commands by case-insensitive substring match.
+#[must_use]
+pub fn filter_builtin_commands(
+    query: &str,
+    can_undo: bool,
+    can_redo: bool,
+) -> Vec<BuiltinPaletteCommand> {
+    let q = query.trim().to_lowercase();
+    ALL_BUILTIN_COMMANDS
+        .iter()
+        .filter_map(|&(action, label, shortcut_hint)| {
+            if !q.is_empty()
+                && !label.to_lowercase().contains(&q)
+                && !shortcut_hint.to_lowercase().contains(&q)
+            {
+                return None;
+            }
+            let enabled = match action {
+                BuiltinPaletteAction::Undo => can_undo,
+                BuiltinPaletteAction::Redo => can_redo,
+                _ => true,
+            };
+            Some(BuiltinPaletteCommand {
+                action,
+                label,
+                shortcut_hint,
+                enabled,
+            })
+        })
+        .collect()
+}
+
+/// Filters in-memory cards in `snapshot` by excerpt, Markdown note, or tags (no disk/FTS5 I/O).
+#[must_use]
+pub fn filter_palette_cards<'a>(
+    snapshot: &'a WorkspaceSnapshot,
+    query: &str,
+    limit: usize,
+) -> Vec<&'a Card> {
+    let q = query.trim().to_lowercase();
+    snapshot
+        .cards
+        .values()
+        .filter(|card| {
+            if q.is_empty() {
+                return true;
+            }
+            card.excerpt_text.to_lowercase().contains(&q)
+                || card.note_markdown.to_lowercase().contains(&q)
+                || card.tags.iter().any(|t| t.to_lowercase().contains(&q))
+        })
+        .take(limit)
+        .collect()
+}
+
+fn execute_builtin_action(
+    action: BuiltinPaletteAction,
+    local: &mut UiLocalState,
+    intents: &mut Vec<UiIntent>,
+) {
+    match action {
+        BuiltinPaletteAction::OpenPdf => intents.push(UiIntent::RequestOpenDocumentDialog),
+        BuiltinPaletteAction::AutoLayout => intents.push(UiIntent::AutoLayoutMindMap),
+        BuiltinPaletteAction::ToggleInspector => local.inspector_open = !local.inspector_open,
+        BuiltinPaletteAction::NewRootCard => intents.push(UiIntent::CreateStandaloneCard {
+            title_or_excerpt: "新根卡片".to_owned(),
+            parent_node_id: None,
+        }),
+        BuiltinPaletteAction::ResetMindMapView => local.reset_view(),
+        BuiltinPaletteAction::Undo => intents.push(UiIntent::Undo),
+        BuiltinPaletteAction::Redo => intents.push(UiIntent::Redo),
+    }
+    local.command_palette_open = false;
+}
+
+fn select_card_from_palette(
+    card: &Card,
+    vm: &UiViewModel<'_>,
+    local: &mut UiLocalState,
+    intents: &mut Vec<UiIntent>,
+) {
+    intents.push(UiIntent::SelectCard(card.id));
+    if let Some(node) = vm
+        .snapshot
+        .mindmap_nodes
+        .values()
+        .find(|n| n.card_id == card.id)
+    {
+        intents.push(UiIntent::SelectMindMapNode(node.id));
+    }
+    local.inspector_open = true;
+    local.command_palette_open = false;
+}
+
+/// Renders the centered floating Command Palette when `local.command_palette_open` is `true`.
+pub fn render_command_palette(
+    ctx: &egui::Context,
+    vm: &UiViewModel<'_>,
+    local: &mut UiLocalState,
+    intents: &mut Vec<UiIntent>,
+) {
+    if !local.command_palette_open {
+        return;
+    }
+
+    let commands = filter_builtin_commands(&local.command_palette_query, vm.can_undo, vm.can_redo);
+    let cards = filter_palette_cards(vm.snapshot, &local.command_palette_query, MAX_PALETTE_CARDS);
+    let total_items = commands.len() + cards.len();
+
+    if total_items == 0 {
+        local.command_palette_selected_idx = 0;
+    } else if local.command_palette_selected_idx >= total_items {
+        local.command_palette_selected_idx = total_items - 1;
+    }
+
+    let (arrow_up, arrow_down, enter_pressed, shift_held) = ctx.input(|i| {
+        let mut up = false;
+        let mut down = false;
+        let mut enter = false;
+        let mut shift = i.modifiers.shift;
+        for event in &i.events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            {
+                match *key {
+                    egui::Key::ArrowUp => up = true,
+                    egui::Key::ArrowDown => down = true,
+                    egui::Key::Enter => {
+                        enter = true;
+                        shift |= modifiers.shift;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (up, down, enter, shift)
+    });
+
+    if total_items > 0 {
+        if arrow_up {
+            local.command_palette_selected_idx = if local.command_palette_selected_idx == 0 {
+                total_items - 1
+            } else {
+                local.command_palette_selected_idx - 1
+            };
+        } else if arrow_down {
+            local.command_palette_selected_idx =
+                (local.command_palette_selected_idx + 1) % total_items;
+        }
+    }
+
+    if enter_pressed && total_items > 0 {
+        let idx = local.command_palette_selected_idx;
+        if idx < commands.len() {
+            let cmd = commands[idx];
+            if cmd.enabled {
+                execute_builtin_action(cmd.action, local, intents);
+                return;
+            }
+        } else {
+            let card = cards[idx - commands.len()];
+            if shift_held {
+                if let Some(source_id) = vm.selected_card_id.filter(|&sid| sid != card.id) {
+                    intents.push(UiIntent::CreateCardLink {
+                        source_id,
+                        target_id: card.id,
+                        label: None,
+                    });
+                    local.command_palette_open = false;
+                    return;
+                }
+            }
+            select_card_from_palette(card, vm, local, intents);
+            return;
+        }
+    }
+
+    let viewport_w = ctx.content_rect().width();
+    let palette_w = (viewport_w - theme::SPACE_XL).clamp(280.0, theme::COMMAND_PALETTE_WIDTH);
+
+    let area_resp = egui::Area::new(egui::Id::unique("gloss_command_palette"))
+        .order(egui::Order::Foreground)
+        .anchor(
+            egui::Align2::CENTER_TOP,
+            egui::vec2(0.0, theme::COMMAND_PALETTE_TOP_OFFSET),
+        )
+        .constrain(true)
+        .show(ctx, |ui| {
+            ui.set_width(palette_w);
+            theme::floating_pill_frame().show(ui, |ui| {
+                ui.set_width(palette_w - theme::SPACE_XL);
+
+                let input_id = egui::Id::unique("gloss_command_palette_input");
+                let search_resp = ui.add(
+                    egui::TextEdit::singleline(&mut local.command_palette_query)
+                        .id(input_id)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(
+                            "搜索卡片、快速建双链或执行命令…（Enter 跳转 / Shift+Enter 链接当前卡片）",
+                        ),
+                );
+                if !search_resp.has_focus() {
+                    search_resp.request_focus();
+                }
+                if search_resp.changed() {
+                    local.command_palette_selected_idx = 0;
+                }
+
+                ui.add_space(theme::SPACE_XS);
+                ui.separator();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("gloss_command_palette_scroll")
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        if !commands.is_empty() {
+                            ui.label(
+                                egui::RichText::new("工作区命令")
+                                    .size(theme::FONT_CAPTION)
+                                    .color(theme::TEXT_TERTIARY),
+                            );
+                            for (idx, cmd) in commands.iter().enumerate() {
+                                let is_selected = local.command_palette_selected_idx == idx;
+                                let label = if cmd.shortcut_hint.is_empty() {
+                                    cmd.label.to_owned()
+                                } else {
+                                    format!("{}   [{}]", cmd.label, cmd.shortcut_hint)
+                                };
+                                let resp = ui.add_enabled(
+                                    cmd.enabled,
+                                    egui::Button::selectable(is_selected, label),
+                                );
+                                if resp.clicked() {
+                                    execute_builtin_action(cmd.action, local, intents);
+                                }
+                            }
+                            ui.add_space(theme::SPACE_XS);
+                        }
+
+                        if !cards.is_empty() {
+                            ui.label(
+                                egui::RichText::new("卡片与双向链接")
+                                    .size(theme::FONT_CAPTION)
+                                    .color(theme::TEXT_TERTIARY),
+                            );
+                            for (offset, card) in cards.iter().enumerate() {
+                                let idx = commands.len() + offset;
+                                let is_selected = local.command_palette_selected_idx == idx;
+                                let in_deg = vm.link_index.in_degree(card.id);
+                                let title = {
+                                    let t = truncate_preview(&card.excerpt_text, 28);
+                                    if t.is_empty() {
+                                        "未命名卡片".to_owned()
+                                    } else {
+                                        t
+                                    }
+                                };
+
+                                ui.horizontal(|ui| {
+                                    let row_label = format!("{title}  ·  {in_deg} 反链");
+                                    if ui
+                                        .add(egui::Button::selectable(is_selected, row_label))
+                                        .clicked()
+                                    {
+                                        select_card_from_palette(card, vm, local, intents);
+                                    }
+
+                                    if let Some(source_id) =
+                                        vm.selected_card_id.filter(|&sid| sid != card.id)
+                                    {
+                                        if ui
+                                            .small_button("双链")
+                                            .on_hover_text("链接当前选中卡片 (Shift+Enter)")
+                                            .clicked()
+                                        {
+                                            intents.push(UiIntent::CreateCardLink {
+                                                source_id,
+                                                target_id: card.id,
+                                                label: None,
+                                            });
+                                            local.command_palette_open = false;
+                                        }
+                                    }
+                                });
+                            }
+                        }
+
+                        if commands.is_empty() && cards.is_empty() {
+                            ui.label(
+                                egui::RichText::new("未找到匹配的命令或卡片")
+                                    .size(theme::FONT_BODY)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        }
+                    });
+            });
+        });
+
+    if area_resp.response.clicked_elsewhere() {
+        local.command_palette_open = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gloss_core::{Command, DomainEvent, WorkspaceState};
+    use gloss_graph::{ForestIndex, LinkIndex};
+
+    use super::*;
+
+    #[test]
+    fn command_palette_filters_chinese_commands_and_cards() {
+        let cmds_all = filter_builtin_commands("", false, true);
+        assert_eq!(cmds_all.len(), 7);
+        assert!(
+            !cmds_all
+                .iter()
+                .find(|c| c.action == BuiltinPaletteAction::Undo)
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            cmds_all
+                .iter()
+                .find(|c| c.action == BuiltinPaletteAction::Redo)
+                .unwrap()
+                .enabled
+        );
+
+        let cmds_layout = filter_builtin_commands("排版", true, true);
+        assert_eq!(cmds_layout.len(), 1);
+        assert_eq!(cmds_layout[0].label, "脑图自动排版");
+
+        let mut state = WorkspaceState::new();
+        let ev_a = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "线性一致性模型".to_owned(),
+                note_markdown: "分布式共识核心约束".to_owned(),
+                tags: vec!["分布式".to_owned()],
+                mindmap: None,
+                now_ms: 1,
+            })
+            .unwrap();
+        let card_a = match &ev_a[0] {
+            DomainEvent::CardCreated(c) => c.id,
+            _ => unreachable!(),
+        };
+        let _ = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "B+树索引页结构".to_owned(),
+                note_markdown: "存储引擎章节".to_owned(),
+                tags: vec!["数据库".to_owned()],
+                mindmap: None,
+                now_ms: 2,
+            })
+            .unwrap();
+
+        let hit_note = filter_palette_cards(state.snapshot(), "共识", MAX_PALETTE_CARDS);
+        assert_eq!(hit_note.len(), 1);
+        assert_eq!(hit_note[0].id, card_a);
+
+        let hit_tag = filter_palette_cards(state.snapshot(), "数据库", MAX_PALETTE_CARDS);
+        assert_eq!(hit_tag.len(), 1);
+    }
+
+    #[test]
+    fn command_palette_renders_and_triggers_quick_link_on_shift_enter() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let mut state = WorkspaceState::new();
+        let ev_a = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "源卡片".to_owned(),
+                note_markdown: String::new(),
+                tags: Vec::new(),
+                mindmap: None,
+                now_ms: 1,
+            })
+            .unwrap();
+        let card_a = match &ev_a[0] {
+            DomainEvent::CardCreated(c) => c.id,
+            _ => unreachable!(),
+        };
+        let ev_b = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "目标双链卡片".to_owned(),
+                note_markdown: String::new(),
+                tags: Vec::new(),
+                mindmap: None,
+                now_ms: 2,
+            })
+            .unwrap();
+        let card_b = match &ev_b[0] {
+            DomainEvent::CardCreated(c) => c.id,
+            _ => unreachable!(),
+        };
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: None,
+            active_page_idx: 0,
+            zoom: 1.0,
+            active_page_texture: None,
+            region_preview: None,
+            focused_anchor_id: None,
+            selected_card_id: Some(card_a),
+            selected_node_id: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "纯Rust回退",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let mut local = UiLocalState::new();
+        local.command_palette_open = true;
+        local.command_palette_query = "目标双链".to_owned();
+
+        let mut intents = Vec::new();
+        let out = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::SHIFT,
+                }],
+                ..Default::default()
+            },
+            |ctx| render_command_palette(ctx, &vm, &mut local, &mut intents),
+        );
+        out.drop_without_applying_deltas();
+
+        assert!(!local.command_palette_open);
+        assert!(intents.contains(&UiIntent::CreateCardLink {
+            source_id: card_a,
+            target_id: card_b,
+            label: None,
+        }));
+    }
+}

@@ -1,11 +1,12 @@
-//! Right pane: card details, immutable excerpt snapshot, region preview, notes/tags, and bidirectional links.
+//! Right progressive-disclosure drawer: Chinese card details, excerpt snapshot, region preview, notes/tags, and bidirectional links.
 
 use gloss_core::AnchorPayload;
 
 use crate::text_shaper::TextShaper;
+use crate::theme;
 use crate::view_model::{truncate_preview, UiIntent, UiLocalState, UiViewModel};
 
-/// Renders the card inspector & bidirectional links pane and appends user intents to `intents`.
+/// Renders the card inspector & bidirectional links drawer and appends user intents to `intents`.
 pub fn render_inspector_pane(
     ui: &mut egui::Ui,
     vm: &UiViewModel<'_>,
@@ -15,33 +16,72 @@ pub fn render_inspector_pane(
 ) {
     local.sync_selected_card(vm.snapshot, vm.selected_card_id);
 
-    ui.heading("Card Inspector");
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("卡片详情")
+                .size(theme::FONT_TITLE)
+                .color(theme::TEXT_PRIMARY)
+                .strong(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("×")
+                .on_hover_text("收起检查器 (Esc / Ctrl+I)")
+                .clicked()
+            {
+                local.inspector_open = false;
+            }
+        });
+    });
+
+    ui.add_space(theme::SPACE_XS);
     ui.separator();
+    ui.add_space(theme::SPACE_XS);
 
     let Some(card) = vm
         .selected_card_id
         .and_then(|id| vm.snapshot.cards.get(&id))
     else {
-        ui.label("No card selected.");
-        ui.add_space(6.0);
-        ui.small("Select an annotation in the PDF reader, click a mind map node, or choose a card below:");
+        ui.label(
+            egui::RichText::new("未选中卡片")
+                .size(theme::FONT_SUBHEAD)
+                .color(theme::TEXT_PRIMARY),
+        );
+        ui.add_space(theme::SPACE_XS);
+        ui.label(
+            egui::RichText::new("在左侧阅读器点击批注、或在脑图中选中节点以查看详情。")
+                .size(theme::FONT_BODY)
+                .color(theme::TEXT_SECONDARY),
+        );
+        ui.add_space(theme::SPACE_SM);
         ui.separator();
-        ui.label(format!(
-            "Workspace: {} docs | {} cards | {} map nodes | {} links",
-            vm.snapshot.documents.len(),
-            vm.snapshot.cards.len(),
-            vm.snapshot.mindmap_nodes.len(),
-            vm.snapshot.card_links.len()
-        ));
+        ui.add_space(theme::SPACE_XS);
+        ui.label(
+            egui::RichText::new(format!(
+                "工作区：{} 篇文档 · {} 张卡片 · {} 个脑图节点 · {} 条链接",
+                vm.snapshot.documents.len(),
+                vm.snapshot.cards.len(),
+                vm.snapshot.mindmap_nodes.len(),
+                vm.snapshot.card_links.len()
+            ))
+            .size(theme::FONT_CAPTION)
+            .color(theme::TEXT_SECONDARY),
+        );
+
         if !vm.snapshot.cards.is_empty() {
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_SM);
+            ui.label(
+                egui::RichText::new("全部卡片")
+                    .size(theme::FONT_CAPTION)
+                    .color(theme::TEXT_TERTIARY),
+            );
             egui::ScrollArea::vertical()
                 .id_salt("inspector_card_list_empty")
                 .show(ui, |ui| {
                     for card in vm.snapshot.cards.values() {
-                        let preview = truncate_preview(&card.excerpt_text, 34);
+                        let preview = truncate_preview(&card.excerpt_text, 28);
                         let label = if preview.is_empty() {
-                            format!("Card {}", truncate_preview(&card.id.to_string(), 8))
+                            format!("卡片 {}", truncate_preview(&card.id.to_string(), 8))
                         } else {
                             preview
                         };
@@ -59,16 +99,30 @@ pub fn render_inspector_pane(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             // Read-only source excerpt snapshot
-            ui.group(|ui| {
-                ui.label(egui::RichText::new("Source Excerpt (Immutable)").strong());
+            theme::card_group_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new("原文摘录（只读）")
+                        .size(theme::FONT_CAPTION)
+                        .color(theme::TEXT_TERTIARY),
+                );
+                ui.add_space(theme::SPACE_XS);
                 if card.excerpt_text.trim().is_empty() {
-                    ui.small("(Empty excerpt)");
+                    ui.label(
+                        egui::RichText::new("(无摘录正文)")
+                            .size(theme::FONT_BODY)
+                            .color(theme::TEXT_SECONDARY),
+                    );
                 } else {
-                    ui.label(&card.excerpt_text);
+                    ui.label(
+                        egui::RichText::new(&card.excerpt_text)
+                            .size(theme::FONT_BODY)
+                            .color(theme::TEXT_PRIMARY),
+                    );
                 }
             });
 
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_SM);
 
             // Anchor metadata + Jump to Source + Region crop thumbnail
             if let Some(anchor) = card.anchor_id.and_then(|aid| vm.snapshot.anchors.get(&aid)) {
@@ -76,16 +130,21 @@ pub fn render_inspector_pane(
                     .snapshot
                     .documents
                     .get(&anchor.doc_id)
-                    .map_or("Unknown document", |d| d.title.as_str());
+                    .map_or("未知文档", |d| d.title.as_str());
 
-                ui.group(|ui| {
+                theme::card_group_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(format!(
-                            "Source: {} — Page {}",
-                            truncate_preview(doc_title, 24),
-                            anchor.page_idx + 1
-                        ));
-                        if ui.button("Jump to Source").clicked() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "来源：{} · 第 {} 页",
+                                truncate_preview(doc_title, 18),
+                                anchor.page_idx + 1
+                            ))
+                            .size(theme::FONT_BODY)
+                            .color(theme::TEXT_SECONDARY),
+                        );
+                        if ui.button("回溯原文").clicked() {
                             intents.push(UiIntent::JumpToCardSource { card_id: card.id });
                         }
                     });
@@ -94,6 +153,7 @@ pub fn render_inspector_pane(
                         image_blob_hash, ..
                     } = &anchor.payload
                     {
+                        ui.add_space(theme::SPACE_XS);
                         if let Some(preview) = vm.region_preview {
                             if preview.blob_hash == image_blob_hash {
                                 let tex = egui::load::SizedTexture::new(
@@ -109,22 +169,36 @@ pub fn render_inspector_pane(
                                         .max_size(egui::vec2(max_w, 180.0)),
                                 );
                             } else {
-                                ui.small(format!(
-                                    "Region snapshot ({})",
-                                    truncate_preview(image_blob_hash, 16)
-                                ));
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "区域截图（{}）",
+                                        truncate_preview(image_blob_hash, 16)
+                                    ))
+                                    .size(theme::FONT_CAPTION)
+                                    .color(theme::TEXT_TERTIARY),
+                                );
                             }
                         } else {
-                            ui.small(format!(
-                                "Region snapshot ({})",
-                                truncate_preview(image_blob_hash, 16)
-                            ));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "区域截图（{}）",
+                                    truncate_preview(image_blob_hash, 16)
+                                ))
+                                .size(theme::FONT_CAPTION)
+                                .color(theme::TEXT_TERTIARY),
+                            );
                         }
                     }
                 });
             } else {
-                ui.small("Standalone card (not anchored to a PDF excerpt).");
+                ui.label(
+                    egui::RichText::new("独立知识卡片（未绑定原文锚点）")
+                        .size(theme::FONT_CAPTION)
+                        .color(theme::TEXT_TERTIARY),
+                );
             }
+
+            ui.add_space(theme::SPACE_XS);
 
             // Mind map membership action
             let map_nodes: Vec<_> = vm
@@ -134,7 +208,7 @@ pub fn render_inspector_pane(
                 .filter(|n| n.card_id == card.id)
                 .collect();
             if map_nodes.is_empty() {
-                if ui.button("Add to Mind Map").clicked() {
+                if ui.button("加入脑图").clicked() {
                     intents.push(UiIntent::AddCardToMindMap {
                         card_id: card.id,
                         parent_id: vm.selected_node_id,
@@ -142,10 +216,14 @@ pub fn render_inspector_pane(
                 }
             } else {
                 ui.horizontal_wrapped(|ui| {
-                    ui.small(format!("On Mind Map ({} node(s))", map_nodes.len()));
+                    ui.label(
+                        egui::RichText::new(format!("已在脑图中（{} 个节点）", map_nodes.len()))
+                            .size(theme::FONT_CAPTION)
+                            .color(theme::TEXT_SECONDARY),
+                    );
                     if let Some(node) = map_nodes.first() {
                         if vm.selected_node_id != Some(node.id)
-                            && ui.small_button("Focus Node").clicked()
+                            && ui.small_button("定位节点").clicked()
                         {
                             intents.push(UiIntent::SelectMindMapNode(node.id));
                         }
@@ -153,27 +231,44 @@ pub fn render_inspector_pane(
                 });
             }
 
+            ui.add_space(theme::SPACE_SM);
             ui.separator();
+            ui.add_space(theme::SPACE_SM);
 
             // Editable Markdown note + live TextShaper metrics
-            ui.label(egui::RichText::new("Markdown Note").strong());
+            ui.label(
+                egui::RichText::new("Markdown 批注")
+                    .size(theme::FONT_SUBHEAD)
+                    .color(theme::TEXT_PRIMARY)
+                    .strong(),
+            );
+            ui.add_space(theme::SPACE_XS);
             ui.add(
                 egui::TextEdit::multiline(&mut local.note_draft)
                     .desired_rows(5)
                     .desired_width(f32::INFINITY)
-                    .hint_text("Write Markdown notes..."),
+                    .hint_text("在此输入 Markdown 批注…"),
             );
             let wrap_width = ui.available_width().max(120.0);
-            let shaped = shaper.measure_wrapped_text(&local.note_draft, 13.0, 18.0, wrap_width);
+            let shaped = shaper.measure_wrapped_text(
+                &local.note_draft,
+                theme::FONT_BODY,
+                theme::FONT_BODY + theme::SPACE_XS,
+                wrap_width,
+            );
             ui.horizontal(|ui| {
-                ui.small(format!(
-                    "{} lines | {:.0}x{:.0}px",
-                    shaped.line_count, shaped.width, shaped.height
-                ));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} 行 · {:.0}×{:.0}px",
+                        shaped.line_count, shaped.width, shaped.height
+                    ))
+                    .size(theme::FONT_CAPTION)
+                    .color(theme::TEXT_TERTIARY),
+                );
                 if ui
                     .add_enabled(
                         local.note_draft != card.note_markdown,
-                        egui::Button::new("Save Note"),
+                        egui::Button::new("保存批注"),
                     )
                     .clicked()
                 {
@@ -184,20 +279,28 @@ pub fn render_inspector_pane(
                 }
             });
 
+            ui.add_space(theme::SPACE_SM);
             ui.separator();
+            ui.add_space(theme::SPACE_SM);
 
             // Editable comma-separated tags
-            ui.label(egui::RichText::new("Tags (comma-separated)").strong());
+            ui.label(
+                egui::RichText::new("标签")
+                    .size(theme::FONT_SUBHEAD)
+                    .color(theme::TEXT_PRIMARY)
+                    .strong(),
+            );
+            ui.add_space(theme::SPACE_XS);
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut local.tags_draft)
-                        .desired_width((ui.available_width() - 78.0).max(60.0))
-                        .hint_text("tag1, tag2"),
+                        .desired_width((ui.available_width() - 80.0).max(64.0))
+                        .hint_text("多个标签用逗号分隔"),
                 );
-                if ui.button("Save Tags").clicked() {
+                if ui.button("保存标签").clicked() {
                     let tags = local
                         .tags_draft
-                        .split(',')
+                        .split([',', '，'])
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
@@ -209,70 +312,93 @@ pub fn render_inspector_pane(
                 }
             });
 
+            ui.add_space(theme::SPACE_SM);
             ui.separator();
+            ui.add_space(theme::SPACE_SM);
 
             // Bidirectional Links Panel
-            ui.label(egui::RichText::new("Bidirectional Links").strong());
+            ui.label(
+                egui::RichText::new("双向链接")
+                    .size(theme::FONT_SUBHEAD)
+                    .color(theme::TEXT_PRIMARY)
+                    .strong(),
+            );
+            ui.add_space(theme::SPACE_XS);
 
             let outgoing = vm.link_index.outgoing_links(card.id);
-            ui.label(format!("Outgoing Links ({})", outgoing.len()));
+            ui.label(
+                egui::RichText::new(format!("正链 ({})", outgoing.len()))
+                    .size(theme::FONT_CAPTION)
+                    .color(theme::TEXT_SECONDARY),
+            );
             if outgoing.is_empty() {
-                ui.small("No outgoing links.");
+                ui.label(
+                    egui::RichText::new("暂无正链")
+                        .size(theme::FONT_CAPTION)
+                        .color(theme::TEXT_TERTIARY),
+                );
             } else {
                 for link in outgoing {
                     let target_title = vm.snapshot.cards.get(&link.target_id).map_or_else(
-                        || "(Missing card)".to_owned(),
-                        |c| truncate_preview(&c.excerpt_text, 24),
+                        || "(卡片缺失)".to_owned(),
+                        |c| truncate_preview(&c.excerpt_text, 22),
                     );
                     let display = match &link.label {
                         Some(lbl) if !lbl.trim().is_empty() => {
-                            format!("[{}] -> {}", truncate_preview(lbl, 12), target_title)
+                            format!("[{}] → {}", truncate_preview(lbl, 10), target_title)
                         }
-                        _ => format!("-> {target_title}"),
+                        _ => format!("→ {target_title}"),
                     };
                     ui.horizontal(|ui| {
                         if ui.button(display).clicked() {
                             intents.push(UiIntent::SelectCard(link.target_id));
                         }
-                        if ui.small_button("x").clicked() {
+                        if ui.small_button("×").on_hover_text("删除链接").clicked() {
                             intents.push(UiIntent::RemoveCardLink { link_id: link.id });
                         }
                     });
                 }
             }
 
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
 
             let incoming = vm.link_index.incoming_links(card.id);
-            ui.label(format!("Backlinks ({})", incoming.len()));
+            ui.label(
+                egui::RichText::new(format!("反链 ({})", incoming.len()))
+                    .size(theme::FONT_CAPTION)
+                    .color(theme::TEXT_SECONDARY),
+            );
             if incoming.is_empty() {
-                ui.small("No incoming backlinks.");
+                ui.label(
+                    egui::RichText::new("暂无反链")
+                        .size(theme::FONT_CAPTION)
+                        .color(theme::TEXT_TERTIARY),
+                );
             } else {
                 for link in incoming {
                     let source_title = vm.snapshot.cards.get(&link.source_id).map_or_else(
-                        || "(Missing card)".to_owned(),
-                        |c| truncate_preview(&c.excerpt_text, 24),
+                        || "(卡片缺失)".to_owned(),
+                        |c| truncate_preview(&c.excerpt_text, 22),
                     );
                     let display = match &link.label {
                         Some(lbl) if !lbl.trim().is_empty() => {
-                            format!("{} -[{}]->", source_title, truncate_preview(lbl, 12))
+                            format!("{} —[{}]→", source_title, truncate_preview(lbl, 10))
                         }
-                        _ => format!("{source_title} ->"),
+                        _ => format!("{source_title} →"),
                     };
                     ui.horizontal(|ui| {
                         if ui.button(display).clicked() {
                             intents.push(UiIntent::SelectCard(link.source_id));
                         }
-                        if ui.small_button("x").clicked() {
+                        if ui.small_button("×").on_hover_text("删除链接").clicked() {
                             intents.push(UiIntent::RemoveCardLink { link_id: link.id });
                         }
                     });
                 }
             }
 
-            ui.add_space(6.0);
+            ui.add_space(theme::SPACE_SM);
 
-            // Create Link form (target card dropdown excluding self)
             if local
                 .link_target_card_id
                 .is_some_and(|tid| tid == card.id || !vm.snapshot.cards.contains_key(&tid))
@@ -280,14 +406,19 @@ pub fn render_inspector_pane(
                 local.link_target_card_id = None;
             }
 
-            ui.group(|ui| {
-                ui.label("Create Link");
+            theme::card_group_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new("新建链接")
+                        .size(theme::FONT_CAPTION)
+                        .color(theme::TEXT_SECONDARY),
+                );
                 let target_preview = local
                     .link_target_card_id
                     .and_then(|tid| vm.snapshot.cards.get(&tid))
                     .map_or_else(
-                        || "Select target card...".to_owned(),
-                        |c| truncate_preview(&c.excerpt_text, 26),
+                        || "选择目标卡片…".to_owned(),
+                        |c| truncate_preview(&c.excerpt_text, 24),
                     );
                 egui::ComboBox::from_id_salt(("inspector_link_target", card.id))
                     .selected_text(target_preview)
@@ -298,9 +429,9 @@ pub fn render_inspector_pane(
                                 continue;
                             }
                             let selected = local.link_target_card_id == Some(candidate.id);
-                            let label = truncate_preview(&candidate.excerpt_text, 32);
+                            let label = truncate_preview(&candidate.excerpt_text, 28);
                             let shown = if label.is_empty() {
-                                format!("Card {}", truncate_preview(&candidate.id.to_string(), 8))
+                                format!("卡片 {}", truncate_preview(&candidate.id.to_string(), 8))
                             } else {
                                 label
                             };
@@ -310,17 +441,18 @@ pub fn render_inspector_pane(
                         }
                     });
 
+                ui.add_space(theme::SPACE_XS);
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut local.link_label_draft)
-                            .desired_width((ui.available_width() - 80.0).max(60.0))
-                            .hint_text("Link label (optional)"),
+                            .desired_width((ui.available_width() - 88.0).max(64.0))
+                            .hint_text("关系说明（可选）"),
                     );
                     let can_add = local
                         .link_target_card_id
                         .is_some_and(|tid| tid != card.id && vm.snapshot.cards.contains_key(&tid));
                     if ui
-                        .add_enabled(can_add, egui::Button::new("Add Link"))
+                        .add_enabled(can_add, egui::Button::new("添加链接"))
                         .clicked()
                     {
                         if let Some(target_id) = local.link_target_card_id {

@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use gloss_core::DocumentId;
 use gloss_ui::{
-    describe_wgpu_adapter, render_workspace_ui, PageTextureView, RegionPreview, TextShaper,
-    UiIntent, UiLocalState,
+    apply_theme, install_cjk_fallback_fonts, render_workspace_ui, PageTextureView, RegionPreview,
+    TextShaper, UiIntent, UiLocalState,
 };
 
 use crate::controller::{AppController, AppError};
@@ -37,18 +37,17 @@ impl GlossDesktopApp {
         cc: &eframe::CreationContext<'_>,
         data_dir: impl AsRef<Path>,
     ) -> Result<Self, AppError> {
-        let mut controller = AppController::open(data_dir)?;
-        let adapter_summary = describe_wgpu_adapter(cc.wgpu_render_state.as_ref());
-        if controller.status_message.is_none() {
-            controller.status_message = Some(format!("Renderer: {adapter_summary}"));
-        }
+        let mut shaper = TextShaper::new();
+        apply_theme(&cc.egui_ctx);
+        let _ = install_cjk_fallback_fonts(&cc.egui_ctx, &mut shaper);
 
+        let controller = AppController::open(data_dir)?;
         let (dialog_tx, dialog_rx) = mpsc::channel();
 
         Ok(Self {
             controller,
             local: UiLocalState::new(),
-            shaper: TextShaper::new(),
+            shaper,
             active_page_tex: None,
             cached_region_tex: None,
             dialog_tx,
@@ -76,14 +75,13 @@ impl GlossDesktopApp {
                     self.controller.open_pdf_path(path);
                 }
                 DialogOutcome::OpenPdf(None) => {
-                    self.controller.status_message = Some("Open PDF cancelled".to_owned());
+                    self.controller.set_status("已取消打开文档", false);
                 }
                 DialogOutcome::RelocateDir(doc_id, Some(dir)) => {
                     self.controller.relocate_doc_from_dir(doc_id, dir);
                 }
                 DialogOutcome::RelocateDir(_, None) => {
-                    self.controller.status_message =
-                        Some("Relocate folder selection cancelled".to_owned());
+                    self.controller.set_status("已取消选择重定位目录", false);
                 }
             }
         }
@@ -91,7 +89,8 @@ impl GlossDesktopApp {
 
     fn spawn_open_pdf_dialog(&mut self, ctx: &egui::Context) {
         if self.dialog_in_flight {
-            self.controller.status_message = Some("A file dialog is already open".to_owned());
+            self.controller
+                .set_status("已有文件对话框处于打开状态", false);
             return;
         }
         self.dialog_in_flight = true;
@@ -102,21 +101,23 @@ impl GlossDesktopApp {
             .name("gloss-open-pdf-dialog".to_owned())
             .spawn(move || {
                 let picked = rfd::FileDialog::new()
-                    .set_title("Open PDF Document")
-                    .add_filter("PDF", &["pdf"])
+                    .set_title("打开 PDF 文档")
+                    .add_filter("PDF 文档", &["pdf"])
                     .pick_file();
                 let _ = tx.send(DialogOutcome::OpenPdf(picked));
                 repaint_ctx.request_repaint();
             })
         {
             self.dialog_in_flight = false;
-            self.controller.status_message = Some(format!("Failed to launch file dialog: {err}"));
+            self.controller
+                .set_status(format!("无法打开文件对话框：{err}"), false);
         }
     }
 
     fn spawn_relocate_dir_dialog(&mut self, ctx: &egui::Context, doc_id: DocumentId) {
         if self.dialog_in_flight {
-            self.controller.status_message = Some("A file dialog is already open".to_owned());
+            self.controller
+                .set_status("已有文件对话框处于打开状态", false);
             return;
         }
         self.dialog_in_flight = true;
@@ -137,8 +138,7 @@ impl GlossDesktopApp {
         if let Err(err) = thread::Builder::new()
             .name("gloss-relocate-dialog".to_owned())
             .spawn(move || {
-                let mut dialog =
-                    rfd::FileDialog::new().set_title("Select Folder Containing Relocated PDF");
+                let mut dialog = rfd::FileDialog::new().set_title("选择包含已移动 PDF 的文件夹");
                 if let Some(dir) = initial_dir {
                     dialog = dialog.set_directory(dir);
                 }
@@ -148,7 +148,8 @@ impl GlossDesktopApp {
             })
         {
             self.dialog_in_flight = false;
-            self.controller.status_message = Some(format!("Failed to launch folder dialog: {err}"));
+            self.controller
+                .set_status(format!("无法打开目录对话框：{err}"), false);
         }
     }
 
@@ -186,24 +187,6 @@ impl GlossDesktopApp {
             self.cached_region_tex = Some((pending.blob_hash, handle));
         }
     }
-
-    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
-            return;
-        }
-        let (undo_pressed, redo_pressed) = ctx.input(|i| {
-            let undo = i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Z);
-            let redo = i.modifiers.command
-                && ((i.modifiers.shift && i.key_pressed(egui::Key::Z))
-                    || (!i.modifiers.shift && i.key_pressed(egui::Key::Y)));
-            (undo, redo)
-        });
-        if undo_pressed && self.controller.state.can_undo() {
-            self.controller.handle_intent(UiIntent::Undo);
-        } else if redo_pressed && self.controller.state.can_redo() {
-            self.controller.handle_intent(UiIntent::Redo);
-        }
-    }
 }
 
 impl eframe::App for GlossDesktopApp {
@@ -214,7 +197,6 @@ impl eframe::App for GlossDesktopApp {
         let _bg_changed = self.controller.poll_background_events();
         self.controller.request_region_preview_if_needed();
         self.upload_pending_textures(&ctx);
-        self.handle_keyboard_shortcuts(&ctx);
 
         let active_zoom_t = self.controller.zoom_thousandths();
         let page_tex_view =
@@ -259,7 +241,10 @@ impl eframe::App for GlossDesktopApp {
             }
         }
 
-        if self.controller.has_pending_background_work() {
+        if self.controller.has_pending_background_work()
+            || self.local.focus_pulse.is_some()
+            || self.local.toast.current().is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
@@ -286,10 +271,16 @@ mod tests {
         std::fs::create_dir_all(&temp_dir).unwrap();
 
         let ctx = egui::Context::default();
-        ctx.set_fonts(egui::FontDefinitions::empty());
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = GlossDesktopApp::new(&cc, &temp_dir).unwrap();
         let mut frame = eframe::Frame::_new_kittest();
+
+        // Startup must apply Apple HIG theme cleanly and keep status_message empty (no Renderer banner).
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark).visuals.panel_fill,
+            gloss_ui::theme::SURFACE_PRIMARY
+        );
+        assert!(app.controller().status_message.is_none());
 
         let doc_id = DocumentId::new();
         let ctrl = app.controller_mut();
@@ -311,14 +302,62 @@ mod tests {
                 rgba: vec![128u8; 2 * 2 * 4],
             });
 
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            app.ui(ui, &mut frame);
-        });
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1280.0, 800.0),
+        ));
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| {
+                app.ui(ui, &mut frame);
+            },
+        );
         out.drop_without_applying_deltas();
         assert!(app.controller().pending_page_texture.is_none());
         assert!(app.controller().pending_region_textures.is_empty());
-        app.on_exit();
 
+        // Create two standalone cards and verify Cmd/Ctrl+Z triggers exactly ONE Undo (no double-undo).
+        app.controller_mut()
+            .handle_intent(UiIntent::CreateStandaloneCard {
+                title_or_excerpt: "卡片一".to_owned(),
+                parent_node_id: None,
+            });
+        app.controller_mut()
+            .handle_intent(UiIntent::CreateStandaloneCard {
+                title_or_excerpt: "卡片二".to_owned(),
+                parent_node_id: None,
+            });
+        assert_eq!(app.controller().state.snapshot().cards.len(), 2);
+
+        let undo_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.2),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                app.ui(ui, &mut frame);
+            },
+        );
+        undo_out.drop_without_applying_deltas();
+        assert_eq!(
+            app.controller().state.snapshot().cards.len(),
+            1,
+            "Cmd/Ctrl+Z must undo exactly once, not double-undo"
+        );
+
+        app.on_exit();
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

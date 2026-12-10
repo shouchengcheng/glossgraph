@@ -6,8 +6,13 @@ use gloss_core::{
 };
 use gloss_graph::{ForestIndex, LinkIndex};
 
+use crate::toast::{ToastKind, ToastState};
+
 /// Default canvas pan offset so roots placed at `(0, 0)` start inside the visible viewport.
-pub const DEFAULT_PAN_OFFSET: egui::Vec2 = egui::vec2(40.0, 40.0);
+pub const DEFAULT_PAN_OFFSET: egui::Vec2 = egui::vec2(48.0, 48.0);
+
+/// Duration of the anchor jump highlight pulse animation in seconds.
+pub const ANCHOR_PULSE_DURATION_SECS: f64 = 1.2;
 
 /// Active pointer tool mode in the PDF reader pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -45,6 +50,45 @@ pub struct RegionPreview<'a> {
     pub size_px: [u32; 2],
 }
 
+/// Pending PDF drag selection awaiting action in the in-place contextual popover.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PendingReaderSelection {
+    pub doc_id: DocumentId,
+    pub page_idx: u32,
+    pub norm_rect: NormRect,
+    pub anchor_screen_pos: egui::Pos2,
+}
+
+/// Active focus pulse animation triggered after jumping to a source anchor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnchorPulse {
+    pub anchor_id: AnchorId,
+    pub started_at_secs: f64,
+}
+
+/// Returns normalized pulse intensity in `[0.0, 1.0]` for `anchor_id` at `now_secs`.
+#[must_use]
+pub fn anchor_pulse_intensity(
+    pulse: Option<AnchorPulse>,
+    anchor_id: AnchorId,
+    now_secs: f64,
+) -> f32 {
+    let Some(pulse) = pulse else {
+        return 0.0;
+    };
+    if pulse.anchor_id != anchor_id || !now_secs.is_finite() || !pulse.started_at_secs.is_finite() {
+        return 0.0;
+    }
+    let elapsed = now_secs - pulse.started_at_secs;
+    if !(0.0..ANCHOR_PULSE_DURATION_SECS).contains(&elapsed) {
+        return 0.0;
+    }
+    let progress = (elapsed / ANCHOR_PULSE_DURATION_SECS) as f32;
+    let fade = 1.0 - progress;
+    let wave = 0.65 + 0.35 * (progress * std::f32::consts::TAU * 2.0).sin().abs();
+    (fade * wave).clamp(0.0, 1.0)
+}
+
 /// Read-only projection of workspace state consumed by `gloss-ui` each frame.
 #[derive(Debug, Clone, Copy)]
 pub struct UiViewModel<'a> {
@@ -63,6 +107,7 @@ pub struct UiViewModel<'a> {
     pub can_redo: bool,
     pub backend_status: &'a str,
     pub status_message: Option<&'a str>,
+    pub status_undoable: bool,
 }
 
 /// User actions emitted by `gloss-ui` for execution by the application controller.
@@ -95,6 +140,10 @@ pub enum UiIntent {
     CreateStandaloneCard {
         title_or_excerpt: String,
         parent_node_id: Option<MindMapNodeId>,
+    },
+    CreateSiblingCard {
+        reference_node_id: MindMapNodeId,
+        title_or_excerpt: String,
     },
     AddCardToMindMap {
         card_id: CardId,
@@ -164,10 +213,20 @@ pub struct UiLocalState {
     pub region_caption_draft: String,
     pub reader_drag_start: Option<egui::Pos2>,
     pub reader_drag_current: Option<egui::Pos2>,
+    pub pending_reader_selection: Option<PendingReaderSelection>,
     pub pan_offset: egui::Vec2,
     pub canvas_zoom: f32,
     pub active_node_drag: Option<ActiveNodeDrag>,
+    pub hovered_mindmap_node_id: Option<MindMapNodeId>,
     pub reparent_source_node_id: Option<MindMapNodeId>,
+    pub inspector_open: bool,
+    pub command_palette_open: bool,
+    pub command_palette_query: String,
+    pub command_palette_selected_idx: usize,
+    pub focus_pulse: Option<AnchorPulse>,
+    pub last_seen_focused_anchor: Option<AnchorId>,
+    pub toast: ToastState,
+    pub last_seen_status: Option<String>,
     pub editing_card_id: Option<CardId>,
     pub note_draft: String,
     pub tags_draft: String,
@@ -185,10 +244,20 @@ impl Default for UiLocalState {
             region_caption_draft: String::new(),
             reader_drag_start: None,
             reader_drag_current: None,
+            pending_reader_selection: None,
             pan_offset: DEFAULT_PAN_OFFSET,
             canvas_zoom: 1.0,
             active_node_drag: None,
+            hovered_mindmap_node_id: None,
             reparent_source_node_id: None,
+            inspector_open: false,
+            command_palette_open: false,
+            command_palette_query: String::new(),
+            command_palette_selected_idx: 0,
+            focus_pulse: None,
+            last_seen_focused_anchor: None,
+            toast: ToastState::new(),
+            last_seen_status: None,
             editing_card_id: None,
             note_draft: String::new(),
             tags_draft: String::new(),
@@ -200,10 +269,53 @@ impl Default for UiLocalState {
 }
 
 impl UiLocalState {
-    /// Creates a fresh [`UiLocalState`] with sensible defaults.
+    /// Creates a fresh [`UiLocalState`] with progressive-disclosure defaults (`inspector_open = false`).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Resets mind map camera pan and zoom back to defaults.
+    pub fn reset_view(&mut self) {
+        self.pan_offset = DEFAULT_PAN_OFFSET;
+        self.canvas_zoom = 1.0;
+    }
+
+    /// Starts a 1.2s focus pulse animation whenever `focused_anchor_id` transitions to a new anchor.
+    pub fn sync_focus_pulse(&mut self, focused_anchor_id: Option<AnchorId>, now_secs: f64) {
+        if focused_anchor_id != self.last_seen_focused_anchor {
+            self.last_seen_focused_anchor = focused_anchor_id;
+            self.focus_pulse = focused_anchor_id.map(|anchor_id| AnchorPulse {
+                anchor_id,
+                started_at_secs: now_secs,
+            });
+        }
+        if let Some(pulse) = self.focus_pulse {
+            if anchor_pulse_intensity(Some(pulse), pulse.anchor_id, now_secs) <= 0.0 {
+                self.focus_pulse = None;
+            }
+        }
+    }
+
+    /// Synchronizes new controller status messages into the auto-dismissing toast slot.
+    pub fn sync_status_toast(
+        &mut self,
+        status_message: Option<&str>,
+        status_undoable: bool,
+        now_secs: f64,
+    ) {
+        match status_message {
+            Some(msg) => {
+                if self.last_seen_status.as_deref() != Some(msg) {
+                    self.last_seen_status = Some(msg.to_owned());
+                    let kind = classify_status_kind(msg);
+                    self.toast.show(msg, kind, now_secs, status_undoable);
+                }
+            }
+            None => {
+                self.last_seen_status = None;
+            }
+        }
     }
 
     /// Loads `note_markdown` and `tags` into editor drafts when the selected card changes,
@@ -240,6 +352,23 @@ impl UiLocalState {
                 self.link_target_card_id = None;
             }
         }
+    }
+}
+
+fn classify_status_kind(msg: &str) -> ToastKind {
+    if msg.contains("失败")
+        || msg.contains("错误")
+        || msg.contains("环路")
+        || msg.contains("无法")
+        || msg.contains("不存在")
+        || msg.contains("缺失")
+        || msg.contains("无") && msg.contains("重做")
+    {
+        ToastKind::Warning
+    } else if msg.contains("已") || msg.contains("成功") || msg.contains("完成") {
+        ToastKind::Success
+    } else {
+        ToastKind::Info
     }
 }
 
@@ -404,7 +533,6 @@ mod tests {
         assert!((roundtrip.width - original.width).abs() < 1e-5);
         assert!((roundtrip.height - original.height).abs() < 1e-5);
 
-        // Drag extending outside canvas is clamped to [0, 1]
         let clamped =
             screen_rect_to_norm(canvas, egui::pos2(50.0, 10.0), egui::pos2(300.0, 350.0)).unwrap();
         assert_eq!(clamped.x, 0.0);
@@ -412,7 +540,6 @@ mod tests {
         assert!((clamped.width - 0.5).abs() < 1e-5);
         assert!((clamped.height - 0.5).abs() < 1e-5);
 
-        // Zero-area click or completely outside edge returns None
         assert!(
             screen_rect_to_norm(canvas, egui::pos2(150.0, 150.0), egui::pos2(150.0, 200.0))
                 .is_none()
@@ -437,7 +564,7 @@ mod tests {
         let mut forest = ForestIndex::new();
         let ev1 = state
             .apply(Command::CreateStandaloneCard {
-                title_or_excerpt: "First".to_owned(),
+                title_or_excerpt: "节点一".to_owned(),
                 note_markdown: String::new(),
                 tags: Vec::new(),
                 mindmap: Some(MindMapInsertSpec {
@@ -455,7 +582,7 @@ mod tests {
 
         let ev2 = state
             .apply(Command::CreateStandaloneCard {
-                title_or_excerpt: "Overlap Top".to_owned(),
+                title_or_excerpt: "上层节点".to_owned(),
                 note_markdown: String::new(),
                 tags: Vec::new(),
                 mindmap: Some(MindMapInsertSpec {
@@ -476,13 +603,11 @@ mod tests {
             hit_test_node(state.snapshot(), &visible, node_size, 15.0, 25.0),
             Some(n1)
         );
-        // Inside overlapping region hits the later/topmost visible node
         let top_node = *visible.last().unwrap();
         assert_eq!(
             hit_test_node(state.snapshot(), &visible, node_size, 110.0, 50.0),
             Some(top_node)
         );
-        // Outside all nodes
         assert_eq!(
             hit_test_node(state.snapshot(), &visible, node_size, -50.0, -50.0),
             None
@@ -494,9 +619,9 @@ mod tests {
         let mut state = WorkspaceState::new();
         let ev_a = state
             .apply(Command::CreateStandaloneCard {
-                title_or_excerpt: "Card A".to_owned(),
-                note_markdown: "Note A".to_owned(),
-                tags: vec!["rust".to_owned(), "pdf".to_owned()],
+                title_or_excerpt: "卡片甲".to_owned(),
+                note_markdown: "批注甲".to_owned(),
+                tags: vec!["Rust".to_owned(), "精读".to_owned()],
                 mindmap: None,
                 now_ms: 1,
             })
@@ -507,9 +632,9 @@ mod tests {
         };
         let ev_b = state
             .apply(Command::CreateStandaloneCard {
-                title_or_excerpt: "Card B".to_owned(),
-                note_markdown: "Note B".to_owned(),
-                tags: vec!["graph".to_owned()],
+                title_or_excerpt: "卡片乙".to_owned(),
+                note_markdown: "批注乙".to_owned(),
+                tags: vec!["导图".to_owned()],
                 mindmap: None,
                 now_ms: 2,
             })
@@ -520,21 +645,36 @@ mod tests {
         };
 
         let mut local = UiLocalState::new();
-        local.sync_selected_card(state.snapshot(), Some(card_a));
-        assert_eq!(local.note_draft, "Note A");
-        assert_eq!(local.tags_draft, "rust, pdf");
+        assert!(!local.inspector_open);
 
-        local.note_draft = "Unsaved edits".to_owned();
         local.sync_selected_card(state.snapshot(), Some(card_a));
-        assert_eq!(local.note_draft, "Unsaved edits");
+        assert_eq!(local.note_draft, "批注甲");
+        assert_eq!(local.tags_draft, "Rust, 精读");
+
+        local.note_draft = "未保存的中文修改".to_owned();
+        local.sync_selected_card(state.snapshot(), Some(card_a));
+        assert_eq!(local.note_draft, "未保存的中文修改");
 
         local.sync_selected_card(state.snapshot(), Some(card_b));
-        assert_eq!(local.note_draft, "Note B");
-        assert_eq!(local.tags_draft, "graph");
+        assert_eq!(local.note_draft, "批注乙");
+        assert_eq!(local.tags_draft, "导图");
 
         local.sync_selected_card(state.snapshot(), None);
         assert!(local.note_draft.is_empty());
         assert!(local.tags_draft.is_empty());
+    }
+
+    #[test]
+    fn anchor_pulse_intensity_animates_over_1200ms_and_decays_to_zero() {
+        let aid = AnchorId::new();
+        let pulse = Some(AnchorPulse {
+            anchor_id: aid,
+            started_at_secs: 5.0,
+        });
+        assert!(anchor_pulse_intensity(pulse, aid, 5.0) > 0.5);
+        assert!(anchor_pulse_intensity(pulse, aid, 5.6) > 0.1);
+        assert_eq!(anchor_pulse_intensity(pulse, aid, 6.2), 0.0);
+        assert_eq!(anchor_pulse_intensity(pulse, AnchorId::new(), 5.2), 0.0);
     }
 
     #[test]

@@ -167,6 +167,7 @@ pub struct AppController {
     pub selected_card_id: Option<CardId>,
     pub selected_node_id: Option<MindMapNodeId>,
     pub status_message: Option<String>,
+    pub status_undoable: bool,
     pub open_requested_doc_ids: HashSet<DocumentId>,
     loaded_doc_ids: HashSet<DocumentId>,
     pending_doc_tasks: usize,
@@ -223,6 +224,7 @@ impl AppController {
             selected_card_id: None,
             selected_node_id: None,
             status_message: None,
+            status_undoable: false,
             open_requested_doc_ids: HashSet::new(),
             loaded_doc_ids: HashSet::new(),
             pending_doc_tasks: 0,
@@ -292,6 +294,12 @@ impl AppController {
             || self.inflight_blob_count > 0
     }
 
+    /// Updates the status notification message and whether a quick Undo button should appear on its toast.
+    pub fn set_status(&mut self, msg: impl Into<String>, undoable: bool) {
+        self.status_message = Some(msg.into());
+        self.status_undoable = undoable;
+    }
+
     /// Applies a domain [`Command`] to authoritative state, updates indices/selection, and enqueues persistence.
     pub fn dispatch_command(&mut self, cmd: Command) -> Result<Vec<DomainEvent>, CoreError> {
         let events = self.state.apply(cmd)?;
@@ -358,7 +366,7 @@ impl AppController {
             .any(|ev| !matches!(ev, DomainEvent::JumpToAnchor { .. }));
         if has_persistent_events {
             if let Err(err) = self.storage.enqueue_events(events.clone()) {
-                self.status_message = Some(format!("Storage enqueue failed: {err}"));
+                self.set_status(format!("写入本地存储队列失败：{err}"), false);
             }
         }
 
@@ -369,10 +377,10 @@ impl AppController {
         Ok(events)
     }
 
-    /// Processes a [`UiIntent`], updating status message on error.
+    /// Processes a [`UiIntent`], updating status message in Simplified Chinese on error.
     pub fn handle_intent(&mut self, intent: UiIntent) {
         if let Err(err) = self.try_handle_intent(intent) {
-            self.status_message = Some(err.to_string());
+            self.set_status(format_app_error_zh(&err), false);
         }
     }
 
@@ -380,10 +388,10 @@ impl AppController {
     pub fn try_handle_intent(&mut self, intent: UiIntent) -> Result<(), AppError> {
         match intent {
             UiIntent::RequestOpenDocumentDialog => {
-                self.status_message = Some("Open PDF dialog requested".to_owned());
+                self.set_status("正在请求打开 PDF 文档…", false);
             }
             UiIntent::RequestRelocateDocumentDialog { doc_id } => {
-                self.status_message = Some(format!("Relocate dialog requested for {doc_id}"));
+                self.set_status(format!("正在请求重定位文档 {doc_id}…"), false);
             }
             UiIntent::SelectDocument(doc_id) => {
                 if !self.state.snapshot().documents.contains_key(&doc_id) {
@@ -528,6 +536,32 @@ impl AppController {
                     }),
                     now_ms: Self::now_ms(),
                 })?;
+                self.set_status("已新建卡片", true);
+            }
+            UiIntent::CreateSiblingCard {
+                reference_node_id,
+                title_or_excerpt,
+            } => {
+                let parent_id = self
+                    .state
+                    .snapshot()
+                    .mindmap_nodes
+                    .get(&reference_node_id)
+                    .and_then(|n| n.parent_id);
+                let (x, y) = suggest_child_position(
+                    self.state.snapshot(),
+                    &self.forest,
+                    parent_id,
+                    &LayoutConfig::default(),
+                );
+                self.dispatch_command(Command::CreateStandaloneCard {
+                    title_or_excerpt,
+                    note_markdown: String::new(),
+                    tags: Vec::new(),
+                    mindmap: Some(MindMapInsertSpec { parent_id, x, y }),
+                    now_ms: Self::now_ms(),
+                })?;
+                self.set_status("已新建同级卡片", true);
             }
             UiIntent::AddCardToMindMap { card_id, parent_id } => {
                 let valid_parent =
@@ -546,6 +580,7 @@ impl AppController {
                     y,
                     order_index,
                 })?;
+                self.set_status("已添加到脑图", true);
             }
             UiIntent::MoveMindMapNodeLive { node_id, x, y } => {
                 self.dispatch_command(Command::MoveMindMapNode { node_id, x, y })?;
@@ -575,6 +610,7 @@ impl AppController {
                     new_parent_id,
                     new_order_index,
                 })?;
+                self.set_status("已调整节点父级关系", true);
             }
             UiIntent::ToggleMindMapNodeCollapse { node_id } => {
                 self.dispatch_command(Command::ToggleMindMapNodeCollapse { node_id })?;
@@ -587,6 +623,7 @@ impl AppController {
                     node_id,
                     reparent_children,
                 })?;
+                self.set_status("已从脑图移出节点（保留底层卡片与原文锚点）", true);
             }
             UiIntent::AutoLayoutMindMap => {
                 let positions = compute_forest_layout(
@@ -596,6 +633,7 @@ impl AppController {
                 );
                 if !positions.is_empty() {
                     self.dispatch_command(Command::ApplyMindMapLayout { positions })?;
+                    self.set_status("已完成脑图自动排版", true);
                 }
             }
             UiIntent::JumpToCardSource { card_id } => {
@@ -610,6 +648,7 @@ impl AppController {
                     note_markdown,
                     now_ms: Self::now_ms(),
                 })?;
+                self.set_status("已保存批注", true);
             }
             UiIntent::UpdateCardTags { card_id, tags } => {
                 self.dispatch_command(Command::UpdateCardTags {
@@ -617,6 +656,7 @@ impl AppController {
                     tags,
                     now_ms: Self::now_ms(),
                 })?;
+                self.set_status("已更新标签", true);
             }
             UiIntent::CreateCardLink {
                 source_id,
@@ -629,15 +669,19 @@ impl AppController {
                     label,
                     now_ms: Self::now_ms(),
                 })?;
+                self.set_status("已创建双链", true);
             }
             UiIntent::RemoveCardLink { link_id } => {
                 self.dispatch_command(Command::RemoveCardLink { link_id })?;
+                self.set_status("已移除双链", true);
             }
             UiIntent::Undo => {
                 self.dispatch_command(Command::Undo)?;
+                self.set_status("已撤销", false);
             }
             UiIntent::Redo => {
                 self.dispatch_command(Command::Redo)?;
+                self.set_status("已重做", false);
             }
         }
         Ok(())
@@ -673,10 +717,10 @@ impl AppController {
         }) {
             Ok(()) => {
                 self.pending_doc_tasks += 1;
-                self.status_message = Some("Opening PDF...".to_owned());
+                self.set_status("正在打开 PDF 文档…", false);
             }
             Err(err) => {
-                self.status_message = Some(format!("Failed to queue PDF open: {err}"));
+                self.set_status(format!("打开文档队列失败：{err}"), false);
             }
         }
     }
@@ -690,7 +734,7 @@ impl AppController {
             .get(&doc_id)
             .map(|doc| doc.fingerprint.clone())
         else {
-            self.status_message = Some(format!("Document not found: {doc_id}"));
+            self.set_status(format!("未找到文档：{doc_id}"), false);
             return;
         };
 
@@ -701,10 +745,10 @@ impl AppController {
         }) {
             Ok(()) => {
                 self.pending_doc_tasks += 1;
-                self.status_message = Some("Scanning folder for relocated PDF...".to_owned());
+                self.set_status("正在扫描目录匹配文档指纹…", false);
             }
             Err(err) => {
-                self.status_message = Some(format!("Failed to queue relocate scan: {err}"));
+                self.set_status(format!("提交重定位扫描失败：{err}"), false);
             }
         }
     }
@@ -724,7 +768,7 @@ impl AppController {
                     title,
                     page_count,
                     fingerprint,
-                    backend,
+                    backend: _,
                 } => {
                     self.pending_doc_tasks = self.pending_doc_tasks.saturating_sub(1);
                     let path_str = path.to_string_lossy().into_owned();
@@ -771,7 +815,7 @@ impl AppController {
                             self.active_page_idx = self.active_page_idx.min(max_page);
                             self.request_active_page_render();
                         }
-                        self.status_message = Some(format!("Loaded '{title}' ({backend:?})"));
+                        self.set_status(format!("已打开文档「{title}」"), false);
                     } else {
                         match self.dispatch_command(Command::RegisterDocument {
                             doc_id,
@@ -794,13 +838,10 @@ impl AppController {
                                     self.focused_anchor_id = None;
                                     self.request_active_page_render();
                                 }
-                                self.status_message = Some(format!(
-                                    "Opened '{title}' ({page_count} pages, {backend:?})"
-                                ));
+                                self.set_status(format!("已打开文档「{title}」"), false);
                             }
                             Err(err) => {
-                                self.status_message =
-                                    Some(format!("Failed to register document: {err}"));
+                                self.set_status(format!("注册文档失败：{err}"), false);
                             }
                         }
                     }
@@ -853,15 +894,14 @@ impl AppController {
                             now_ms,
                         }) {
                             Ok(_) => {
-                                self.status_message = Some("Created text excerpt".to_owned());
+                                self.set_status("已创建文本摘录", true);
                             }
                             Err(err) => {
-                                self.status_message =
-                                    Some(format!("Failed to create text excerpt: {err}"));
+                                self.set_status(format!("创建文本摘录失败：{err}"), false);
                             }
                         }
                     } else {
-                        self.status_message = Some("No selectable text in region".to_owned());
+                        self.set_status("所选区域未检测到可选中文本", false);
                     }
                 }
                 DocResponse::RegionCropped {
@@ -888,11 +928,10 @@ impl AppController {
                         now_ms,
                     }) {
                         Ok(_) => {
-                            self.status_message = Some("Created region excerpt".to_owned());
+                            self.set_status("已创建区域截图摘录", true);
                         }
                         Err(err) => {
-                            self.status_message =
-                                Some(format!("Failed to create region excerpt: {err}"));
+                            self.set_status(format!("创建区域截图摘录失败：{err}"), false);
                         }
                     }
                 }
@@ -916,25 +955,23 @@ impl AppController {
                                     }) {
                                         Ok(()) => {
                                             self.pending_doc_tasks += 1;
-                                            self.status_message = Some(
-                                                "Document relocated; reopening PDF".to_owned(),
-                                            );
+                                            self.set_status("已自动重新定位文档路径", false);
                                         }
                                         Err(err) => {
-                                            self.status_message = Some(format!(
-                                                "Relocated path saved, reopen failed: {err}"
-                                            ));
+                                            self.set_status(
+                                                format!("已更新路径，但重新打开文档失败：{err}"),
+                                                false,
+                                            );
                                         }
                                     }
                                 }
                                 Err(err) => {
-                                    self.status_message = Some(format!("Relocate failed: {err}"));
+                                    self.set_status(format!("重定位文档路径失败：{err}"), false);
                                 }
                             }
                         }
                         None => {
-                            self.status_message =
-                                Some("No matching PDF file found in selected folder".to_owned());
+                            self.set_status("未在所选目录找到指纹匹配的 PDF", false);
                         }
                     }
                 }
@@ -955,9 +992,9 @@ impl AppController {
                     if context.starts_with("extract_text(")
                         && error.contains("no characters matched")
                     {
-                        self.status_message = Some("No selectable text in region".to_owned());
+                        self.set_status("所选区域未检测到可选中文本", false);
                     } else {
-                        self.status_message = Some(format!("{context}: {error}"));
+                        self.set_status(format!("操作失败（{context}）：{error}"), false);
                     }
                 }
             }
@@ -981,7 +1018,7 @@ impl AppController {
                 }
                 Err(err) => {
                     self.failed_blob_hashes.insert(hash);
-                    self.status_message = Some(format!("Failed to load region preview: {err}"));
+                    self.set_status(format!("加载截图预览失败：{err}"), false);
                 }
             }
         }
@@ -1071,6 +1108,7 @@ impl AppController {
             can_redo: self.state.can_redo(),
             backend_status: self.docs.backend_status(),
             status_message: self.status_message.as_deref(),
+            status_undoable: self.status_undoable,
         }
     }
 
@@ -1091,7 +1129,7 @@ impl AppController {
                 self.pending_doc_tasks += 1;
             }
             Err(err) => {
-                self.status_message = Some(format!("Failed to queue PDF open: {err}"));
+                self.set_status(format!("打开文档队列失败：{err}"), false);
             }
         }
     }
@@ -1133,7 +1171,7 @@ impl AppController {
             }
             Err(err) => {
                 self.waiting_active_page_render = false;
-                self.status_message = Some(format!("Failed to queue page render: {err}"));
+                self.set_status(format!("请求渲染页面失败：{err}"), false);
             }
         }
     }
@@ -1185,6 +1223,18 @@ impl AppController {
             .map(|n| n.order_index)
             .max()
             .map_or(0, |max_idx| max_idx.saturating_add(1))
+    }
+}
+
+fn format_app_error_zh(err: &AppError) -> String {
+    match err {
+        AppError::Core(CoreError::CycleDetected) => "检测到循环挂载，已拒绝重挂".to_owned(),
+        AppError::Core(CoreError::SelfLinkNotAllowed(_)) => "不能将卡片链接到自身".to_owned(),
+        AppError::Core(CoreError::DuplicateLink { .. }) => "该双向链接已存在".to_owned(),
+        AppError::Core(CoreError::NothingToUndo) => "当前没有可撤销的操作".to_owned(),
+        AppError::Core(CoreError::NothingToRedo) => "当前没有可重做的操作".to_owned(),
+        AppError::Core(CoreError::CardHasNoSourceAnchor(_)) => "该卡片暂无原文锚点".to_owned(),
+        other => format!("操作失败：{other}"),
     }
 }
 
@@ -1250,9 +1300,7 @@ mod tests {
                 add_to_mindmap: true,
             });
             wait_for(&mut ctrl, "blank text status", |c| {
-                c.status_message
-                    .as_deref()
-                    .is_some_and(|m| m.contains("No selectable text"))
+                c.status_message.as_deref() == Some("所选区域未检测到可选中文本")
             });
             assert!(ctrl.state.snapshot().cards.is_empty());
 
@@ -1283,6 +1331,72 @@ mod tests {
                 .as_ref()
                 .is_some_and(|t| t.doc_id == other_doc)
         });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_sibling_card_shares_parent_for_root_and_child_nodes() {
+        let dir = std::env::temp_dir().join(format!(
+            "gloss-ctrl-sibling-{}-{}",
+            std::process::id(),
+            DocumentId::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ctrl = AppController::open_with_debounce(dir.join("data"), 20).unwrap();
+
+        // 1. Root reference node -> sibling is also a root (`parent_id == None`).
+        ctrl.handle_intent(UiIntent::CreateStandaloneCard {
+            title_or_excerpt: "根节点甲".to_owned(),
+            parent_node_id: None,
+        });
+        let root1 = ctrl.selected_node_id.unwrap();
+        assert_eq!(ctrl.state.snapshot().mindmap_nodes[&root1].parent_id, None);
+
+        ctrl.handle_intent(UiIntent::CreateSiblingCard {
+            reference_node_id: root1,
+            title_or_excerpt: "同级根节点乙".to_owned(),
+        });
+        let root2 = ctrl.selected_node_id.unwrap();
+        assert_ne!(root1, root2);
+        assert_eq!(ctrl.state.snapshot().mindmap_nodes[&root2].parent_id, None);
+        assert_eq!(ctrl.forest.roots(), &[root1, root2]);
+        assert_eq!(ctrl.status_message.as_deref(), Some("已新建同级卡片"));
+        assert!(ctrl.status_undoable);
+
+        // 2. Child reference node -> sibling shares `parent_id == Some(root1)`.
+        ctrl.handle_intent(UiIntent::CreateStandaloneCard {
+            title_or_excerpt: "子节点一".to_owned(),
+            parent_node_id: Some(root1),
+        });
+        let child1 = ctrl.selected_node_id.unwrap();
+        assert_eq!(
+            ctrl.state.snapshot().mindmap_nodes[&child1].parent_id,
+            Some(root1)
+        );
+
+        ctrl.handle_intent(UiIntent::CreateSiblingCard {
+            reference_node_id: child1,
+            title_or_excerpt: "同级子节点二".to_owned(),
+        });
+        let child2 = ctrl.selected_node_id.unwrap();
+        assert_ne!(child1, child2);
+        assert_eq!(
+            ctrl.state.snapshot().mindmap_nodes[&child2].parent_id,
+            Some(root1)
+        );
+        assert_eq!(ctrl.forest.children(root1), &[child1, child2]);
+
+        // 3. Cycle rejection sets Chinese warning status with status_undoable == false.
+        ctrl.handle_intent(UiIntent::ReparentMindMapNode {
+            node_id: root1,
+            new_parent_id: Some(child1),
+        });
+        assert_eq!(
+            ctrl.status_message.as_deref(),
+            Some("检测到循环挂载，已拒绝重挂")
+        );
+        assert!(!ctrl.status_undoable);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
