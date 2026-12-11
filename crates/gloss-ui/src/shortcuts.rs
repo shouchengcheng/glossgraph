@@ -131,6 +131,8 @@ pub fn process_global_shortcuts(
             let m = *modifiers | i.modifiers;
             let cmd_only = m.command && !m.shift && !m.alt;
             let cmd_shift = m.command && m.shift && !m.alt;
+            let ctrl_or_cmd_only = (m.ctrl || m.command) && !m.shift && !m.alt;
+            let ctrl_or_cmd_shift = (m.ctrl || m.command) && m.shift && !m.alt;
             let no_mods = !m.command && !m.alt && !m.ctrl && !m.shift;
 
             if *key == egui::Key::Space {
@@ -149,6 +151,7 @@ pub fn process_global_shortcuts(
             match *key {
                 egui::Key::I if cmd_only => snap.cmd_i = true,
                 egui::Key::O if cmd_only => snap.cmd_o = true,
+                egui::Key::W if cmd_only => snap.cmd_w = true,
                 egui::Key::G if cmd_only => snap.cmd_g = true,
                 egui::Key::L if cmd_only => snap.cmd_l = true,
                 egui::Key::F if cmd_shift => snap.cmd_shift_f = true,
@@ -158,7 +161,17 @@ pub fn process_global_shortcuts(
                 egui::Key::Y if cmd_only => snap.cmd_redo = true,
                 egui::Key::Z if cmd_only => snap.cmd_undo = true,
                 egui::Key::Num0 if cmd_only => snap.cmd_fit_view = true,
-                egui::Key::Num1 if cmd_only => snap.cmd_zoom_100 = true,
+                egui::Key::Num1 if cmd_only => snap.cmd_tab_index = Some(0),
+                egui::Key::Num2 if cmd_only => snap.cmd_tab_index = Some(1),
+                egui::Key::Num3 if cmd_only => snap.cmd_tab_index = Some(2),
+                egui::Key::Num4 if cmd_only => snap.cmd_tab_index = Some(3),
+                egui::Key::Num5 if cmd_only => snap.cmd_tab_index = Some(4),
+                egui::Key::Num6 if cmd_only => snap.cmd_tab_index = Some(5),
+                egui::Key::Num7 if cmd_only => snap.cmd_tab_index = Some(6),
+                egui::Key::Num8 if cmd_only => snap.cmd_tab_index = Some(7),
+                egui::Key::Num9 if cmd_only => snap.cmd_tab_index = Some(8),
+                egui::Key::Tab if ctrl_or_cmd_shift => snap.tab_prev = true,
+                egui::Key::Tab if ctrl_or_cmd_only => snap.tab_next = true,
                 egui::Key::Num1 if no_mods => snap.color_key = Some(AnnotationColor::Yellow),
                 egui::Key::Num2 if no_mods => snap.color_key = Some(AnnotationColor::Green),
                 egui::Key::Num3 if no_mods => snap.color_key = Some(AnnotationColor::Blue),
@@ -171,6 +184,8 @@ pub fn process_global_shortcuts(
                 egui::Key::ArrowRight if no_mods => snap.nav_dir = Some(NavDirection::Right),
                 egui::Key::OpenBracket | egui::Key::PageUp if no_mods => snap.prev_page = true,
                 egui::Key::CloseBracket | egui::Key::PageDown if no_mods => snap.next_page = true,
+                egui::Key::Home if no_mods => snap.first_page = true,
+                egui::Key::End if no_mods => snap.last_page = true,
                 egui::Key::H if no_mods => snap.key_h = true,
                 egui::Key::U if no_mods => snap.key_u = true,
                 egui::Key::R if no_mods => snap.key_r = true,
@@ -210,9 +225,33 @@ pub fn process_global_shortcuts(
         local.camera_focus_target = None;
     }
 
-    if snapshot.cmd_zoom_100 {
-        local.canvas_zoom = 1.0;
-        local.camera_focus_target = None;
+    if snapshot.cmd_w {
+        if let Some(doc_id) = vm.active_doc_id {
+            intents.push(UiIntent::CloseDocumentTab(doc_id));
+        }
+    }
+
+    if (snapshot.tab_next || snapshot.tab_prev) && !vm.open_doc_tabs.is_empty() {
+        let len = vm.open_doc_tabs.len();
+        let current_idx = vm
+            .active_doc_id
+            .and_then(|aid| vm.open_doc_tabs.iter().position(|&id| id == aid));
+        let target_idx = if snapshot.tab_prev {
+            current_idx.map_or(len - 1, |i| (i + len - 1) % len)
+        } else {
+            current_idx.map_or(0, |i| (i + 1) % len)
+        };
+        intents.push(UiIntent::SelectDocument(vm.open_doc_tabs[target_idx]));
+    }
+
+    if let Some(tab_idx) = snapshot.cmd_tab_index {
+        if let Some(&target_doc_id) = vm.open_doc_tabs.get(tab_idx) {
+            intents.push(UiIntent::SelectDocument(target_doc_id));
+        } else if tab_idx == 0 && vm.open_doc_tabs.is_empty() {
+            // Preserve Ctrl/Cmd+1 100% zoom reset when no document tabs are open.
+            local.canvas_zoom = 1.0;
+            local.camera_focus_target = None;
+        }
     }
 
     if snapshot.cmd_l {
@@ -223,16 +262,20 @@ pub fn process_global_shortcuts(
         local.show_node_notes = !local.show_node_notes;
     }
 
-    if snapshot.prev_page && vm.active_doc_id.is_some() && vm.active_page_idx > 0 {
-        intents.push(UiIntent::SetPage(vm.active_page_idx.saturating_sub(1)));
-    } else if snapshot.next_page {
-        if let Some(doc) = vm
-            .active_doc_id
-            .and_then(|id| vm.snapshot.documents.get(&id))
-        {
-            if vm.active_page_idx + 1 < doc.page_count {
-                intents.push(UiIntent::SetPage(vm.active_page_idx + 1));
-            }
+    if let Some(doc) = vm
+        .active_doc_id
+        .and_then(|id| vm.snapshot.documents.get(&id))
+        .filter(|d| d.page_count > 0)
+    {
+        let max_page = doc.page_count - 1;
+        if snapshot.first_page {
+            intents.push(UiIntent::SetPage(0));
+        } else if snapshot.last_page {
+            intents.push(UiIntent::SetPage(max_page));
+        } else if snapshot.prev_page {
+            intents.push(UiIntent::SetPage(vm.active_page_idx.saturating_sub(1)));
+        } else if snapshot.next_page {
+            intents.push(UiIntent::SetPage((vm.active_page_idx + 1).min(max_page)));
         }
     }
 
@@ -475,6 +518,7 @@ pub fn process_global_shortcuts(
 struct ShortcutSnapshot {
     cmd_i: bool,
     cmd_o: bool,
+    cmd_w: bool,
     cmd_g: bool,
     cmd_l: bool,
     cmd_shift_f: bool,
@@ -483,7 +527,9 @@ struct ShortcutSnapshot {
     cmd_redo: bool,
     cmd_undo: bool,
     cmd_fit_view: bool,
-    cmd_zoom_100: bool,
+    cmd_tab_index: Option<usize>,
+    tab_next: bool,
+    tab_prev: bool,
     color_key: Option<AnnotationColor>,
     key_f2: bool,
     nav_dir: Option<NavDirection>,
@@ -491,6 +537,8 @@ struct ShortcutSnapshot {
     space_released: bool,
     prev_page: bool,
     next_page: bool,
+    first_page: bool,
+    last_page: bool,
     key_h: bool,
     key_u: bool,
     key_r: bool,
@@ -616,6 +664,7 @@ mod tests {
             forest: &forest,
             link_index: &links,
             active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
             active_page_idx: 1,
             active_page_size_pt: Some([595.0, 842.0]),
             active_doc_page_sizes_pt: &[],
@@ -633,6 +682,7 @@ mod tests {
             selected_card_id: Some(card_id),
             selected_node_id: Some(node_id),
             focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
             can_undo: true,
             can_redo: true,
             backend_status: "纯Rust回退",
@@ -929,6 +979,7 @@ mod tests {
             forest: &forest,
             link_index: &links,
             active_doc_id: None,
+            open_doc_tabs: &[],
             active_page_idx: 0,
             active_page_size_pt: None,
             active_doc_page_sizes_pt: &[],
@@ -946,6 +997,7 @@ mod tests {
             selected_card_id: Some(root_card),
             selected_node_id: Some(root_node),
             focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
             can_undo: true,
             can_redo: false,
             backend_status: "hayro",
@@ -1184,5 +1236,184 @@ mod tests {
             false,
         );
         assert!(!local.inspector_open);
+    }
+
+    #[test]
+    fn tab_and_page_turn_shortcuts_cover_ctrl_tab_ctrl_digits_ctrl_w_and_page_keys() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let mut state = WorkspaceState::new();
+        let mut register_doc = |title: &str, path: &str, pages: u32, now_ms: i64| {
+            let ev = state
+                .apply(Command::RegisterDocument {
+                    doc_id: None,
+                    title: title.to_owned(),
+                    file_path: path.to_owned(),
+                    relative_path: Some(title.to_owned()),
+                    format: gloss_core::DocumentFormat::Pdf,
+                    page_count: pages,
+                    fingerprint: DocumentFingerprint {
+                        file_size: 256,
+                        head_tail_blake3: format!("h_{now_ms}"),
+                    },
+                    now_ms,
+                })
+                .unwrap();
+            match &ev[0] {
+                DomainEvent::DocumentRegistered(d) => d.id,
+                _ => unreachable!(),
+            }
+        };
+
+        let doc_a = register_doc("文档A", "/tmp/a.pdf", 8, 1);
+        let doc_b = register_doc("文档B", "/tmp/b.pdf", 10, 2);
+        let doc_c = register_doc("文档C", "/tmp/c.pdf", 5, 3);
+        let open_tabs = [doc_a, doc_b, doc_c];
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_b),
+            open_doc_tabs: &open_tabs,
+            active_page_idx: 3,
+            active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &[],
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let mut local = UiLocalState::new();
+
+        // Ctrl+Tab cycles forward (doc_b -> doc_c)
+        let next_tab = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Tab, egui::Modifiers::CTRL)],
+            false,
+        );
+        assert!(next_tab.contains(&UiIntent::SelectDocument(doc_c)));
+
+        // Ctrl+Shift+Tab cycles backward (doc_b -> doc_a)
+        let prev_tab = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(
+                egui::Key::Tab,
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+            )],
+            false,
+        );
+        assert!(prev_tab.contains(&UiIntent::SelectDocument(doc_a)));
+
+        // Ctrl/Cmd + 1 / 3 switch directly to tab index 0 / 2
+        let tab1 = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Num1, egui::Modifiers::COMMAND)],
+            false,
+        );
+        assert!(tab1.contains(&UiIntent::SelectDocument(doc_a)));
+
+        let tab3 = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Num3, egui::Modifiers::COMMAND)],
+            false,
+        );
+        assert!(tab3.contains(&UiIntent::SelectDocument(doc_c)));
+
+        // Ctrl/Cmd + W closes the active document tab
+        let close_tab = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::W, egui::Modifiers::COMMAND)],
+            false,
+        );
+        assert!(close_tab.contains(&UiIntent::CloseDocumentTab(doc_b)));
+
+        // PageUp / PageDown / [ / ] / Home / End navigate pages of doc_b (10 pages, active=3)
+        let pg_up = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::PageUp, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(pg_up.contains(&UiIntent::SetPage(2)));
+
+        let pg_down = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::PageDown, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(pg_down.contains(&UiIntent::SetPage(4)));
+
+        let bracket_prev = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::OpenBracket, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(bracket_prev.contains(&UiIntent::SetPage(2)));
+
+        let bracket_next = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::CloseBracket, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(bracket_next.contains(&UiIntent::SetPage(4)));
+
+        let home = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Home, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(home.contains(&UiIntent::SetPage(0)));
+
+        let end = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::End, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(end.contains(&UiIntent::SetPage(9)));
     }
 }

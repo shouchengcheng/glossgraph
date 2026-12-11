@@ -470,6 +470,23 @@ pub fn node_focus_pulse_intensity(
     pulse_intensity_at(started_at_secs, now_secs)
 }
 
+/// Returns normalized pulse intensity in `[0.0, 1.0]` for mind map `node_id` using a monotonic [`Instant`].
+#[must_use]
+pub fn mindmap_node_pulse_intensity(
+    pulse: Option<(MindMapNodeId, Instant)>,
+    node_id: MindMapNodeId,
+    now: Instant,
+) -> f32 {
+    let Some((target_id, started_at)) = pulse else {
+        return 0.0;
+    };
+    if target_id != node_id || now < started_at {
+        return 0.0;
+    }
+    let elapsed = now.saturating_duration_since(started_at).as_secs_f64();
+    pulse_intensity_at(0.0, elapsed)
+}
+
 /// Read-only projection of workspace state consumed by `gloss-ui` each frame.
 #[derive(Debug, Clone, Copy)]
 pub struct UiViewModel<'a> {
@@ -477,6 +494,7 @@ pub struct UiViewModel<'a> {
     pub forest: &'a ForestIndex,
     pub link_index: &'a LinkIndex,
     pub active_doc_id: Option<DocumentId>,
+    pub open_doc_tabs: &'a [DocumentId],
     pub active_page_idx: u32,
     pub active_page_size_pt: Option<[f32; 2]>,
     pub active_doc_page_sizes_pt: &'a [[f32; 2]],
@@ -494,6 +512,7 @@ pub struct UiViewModel<'a> {
     pub selected_card_id: Option<CardId>,
     pub selected_node_id: Option<MindMapNodeId>,
     pub focus_mindmap_node_request: Option<MindMapNodeId>,
+    pub focus_sidebar_card_request: Option<CardId>,
     pub can_undo: bool,
     pub can_redo: bool,
     pub backend_status: &'a str,
@@ -512,6 +531,7 @@ pub enum UiIntent {
         doc_id: DocumentId,
     },
     SelectDocument(DocumentId),
+    CloseDocumentTab(DocumentId),
     SetPage(u32),
     SetZoom(f32),
     SetFitToWidth(bool),
@@ -628,6 +648,9 @@ pub enum UiIntent {
     ExpandMindMapPath {
         node_id: MindMapNodeId,
     },
+    LocateAnchorInMindMap {
+        anchor_id: AnchorId,
+    },
     CreateCardLink {
         source_id: CardId,
         target_id: CardId,
@@ -740,7 +763,9 @@ pub struct UiLocalState {
     pub space_dragged: bool,
     pub camera_focus_target: Option<egui::Vec2>,
     pub node_focus_pulse: Option<(MindMapNodeId, f64)>,
+    pub mindmap_node_pulse: Option<(MindMapNodeId, Instant)>,
     pub last_handled_focus_node: Option<MindMapNodeId>,
+    pub last_handled_sidebar_card_focus: Option<CardId>,
     pub pending_fit_to_view: bool,
     pub last_canvas_rect: Option<egui::Rect>,
     pub hovered_mindmap_node_id: Option<MindMapNodeId>,
@@ -818,7 +843,9 @@ impl Default for UiLocalState {
             space_dragged: false,
             camera_focus_target: None,
             node_focus_pulse: None,
+            mindmap_node_pulse: None,
             last_handled_focus_node: None,
+            last_handled_sidebar_card_focus: None,
             pending_fit_to_view: false,
             last_canvas_rect: None,
             hovered_mindmap_node_id: None,
@@ -1142,7 +1169,9 @@ pub fn compute_fit_to_view_camera(
     let avail_w = (canvas_size.x - 2.0 * safe_pad).max(1.0);
     let avail_h = (canvas_size.y - 2.0 * safe_pad).max(1.0);
 
-    let zoom = (avail_w / bbox_w).min(avail_h / bbox_h).clamp(0.25, 1.5);
+    let zoom = (avail_w / bbox_w)
+        .min(avail_h / bbox_h)
+        .clamp(gloss_graph::INFINITE_CANVAS_MIN_ZOOM, 1.5);
     let bbox_cx = (min_x + max_x) * 0.5;
     let bbox_cy = (min_y + max_y) * 0.5;
     let pan = egui::vec2(
@@ -1691,6 +1720,7 @@ mod tests {
             forest: &forest,
             link_index: &links,
             active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
             active_page_idx: 0,
             active_page_size_pt: Some([612.0, 792.0]),
             active_doc_page_sizes_pt: &page_sizes,
@@ -1708,6 +1738,7 @@ mod tests {
             selected_card_id: None,
             selected_node_id: None,
             focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
             can_undo: false,
             can_redo: false,
             backend_status: "hayro",

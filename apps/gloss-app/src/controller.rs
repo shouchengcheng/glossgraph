@@ -166,6 +166,7 @@ pub struct AppController {
     vault_dir_name: Option<String>,
     vault_dir_path: Option<String>,
     pub active_doc_id: Option<DocumentId>,
+    pub open_doc_tabs: Vec<DocumentId>,
     pub active_page_idx: u32,
     pub doc_page_metrics: HashMap<DocumentId, Vec<PageMetrics>>,
     pub doc_page_sizes_pt: HashMap<DocumentId, Vec<[f32; 2]>>,
@@ -181,6 +182,7 @@ pub struct AppController {
     pub selected_card_id: Option<CardId>,
     pub selected_node_id: Option<MindMapNodeId>,
     pub focus_mindmap_node_request: Option<MindMapNodeId>,
+    pub focus_sidebar_card_request: Option<CardId>,
     pub status_message: Option<String>,
     pub status_undoable: bool,
     pub open_requested_doc_ids: HashSet<DocumentId>,
@@ -286,6 +288,7 @@ impl AppController {
             vault_dir_name,
             vault_dir_path,
             active_doc_id: None,
+            open_doc_tabs: Vec::new(),
             active_page_idx: 0,
             doc_page_metrics: HashMap::new(),
             doc_page_sizes_pt: HashMap::new(),
@@ -301,6 +304,7 @@ impl AppController {
             selected_card_id: None,
             selected_node_id: None,
             focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
             status_message: None,
             status_undoable: false,
             open_requested_doc_ids: HashSet::new(),
@@ -332,6 +336,7 @@ impl AppController {
             .next()
             .cloned()
         {
+            controller.ensure_doc_in_tabs(first_doc.id);
             controller.active_doc_id = Some(first_doc.id);
             controller.active_page_idx = 0;
             controller.ensure_doc_open(first_doc.id);
@@ -447,6 +452,7 @@ impl AppController {
                         .insert(*doc_id, Path::new(new_path).exists());
                 }
                 DomainEvent::DocumentRemoved(doc_id) => {
+                    self.open_doc_tabs.retain(|&id| id != *doc_id);
                     self.doc_page_metrics.remove(doc_id);
                     self.doc_page_sizes_pt.remove(doc_id);
                     self.rendered_page_scales.retain(|&(d, _), _| d != *doc_id);
@@ -505,6 +511,7 @@ impl AppController {
                     anchor_id,
                     focus_rect,
                 } => {
+                    self.ensure_doc_in_tabs(*doc_id);
                     if self.active_doc_id != Some(*doc_id) {
                         self.cancel_all_page_renders();
                         self.desired_render_pages.clear();
@@ -522,7 +529,8 @@ impl AppController {
                     }
                     jump_target = Some((*doc_id, *page_idx));
                 }
-                DomainEvent::CardUpdated(_)
+                DomainEvent::DocumentMetadataUpdated { .. }
+                | DomainEvent::CardUpdated(_)
                 | DomainEvent::MindMapNodeMoved { .. }
                 | DomainEvent::MindMapNodeUpdated(_)
                 | DomainEvent::CardLinkCreated(_)
@@ -539,9 +547,14 @@ impl AppController {
             self.scroll_to_target = None;
             self.pending_page_texture = None;
             self.pending_page_textures.clear();
-            let next_doc_id = self.state.snapshot().documents.keys().next().copied();
+            let next_doc_id = self
+                .open_doc_tabs
+                .first()
+                .copied()
+                .or_else(|| self.state.snapshot().documents.keys().next().copied());
             self.active_doc_id = next_doc_id;
             if let Some(next_id) = next_doc_id {
+                self.ensure_doc_in_tabs(next_id);
                 self.request_active_page_render_or_open(next_id);
             }
         }
@@ -616,16 +629,57 @@ impl AppController {
                 if !self.state.snapshot().documents.contains_key(&doc_id) {
                     return Err(CoreError::DocumentNotFound(doc_id).into());
                 }
-                if self.active_doc_id != Some(doc_id) {
+                self.activate_document_tab(doc_id);
+            }
+            UiIntent::CloseDocumentTab(doc_id) => {
+                let closed_idx = self.open_doc_tabs.iter().position(|&id| id == doc_id);
+                if let Some(idx) = closed_idx {
+                    self.open_doc_tabs.remove(idx);
+                }
+
+                if self.active_doc_id == Some(doc_id) {
                     self.cancel_all_page_renders();
                     self.desired_render_pages.clear();
-                    self.active_doc_id = Some(doc_id);
+                    self.waiting_active_page_render = false;
+                }
+
+                let _ = self.docs.try_submit(DocRequest::CloseDocument { doc_id });
+
+                self.loaded_doc_ids.remove(&doc_id);
+                self.open_requested_doc_ids.remove(&doc_id);
+                self.doc_page_metrics.remove(&doc_id);
+                self.doc_page_sizes_pt.remove(&doc_id);
+                self.rendered_page_scales.retain(|&(d, _), _| d != doc_id);
+                self.pending_page_textures.retain(|t| t.doc_id != doc_id);
+                if self
+                    .pending_page_texture
+                    .as_ref()
+                    .is_some_and(|t| t.doc_id == doc_id)
+                {
+                    self.pending_page_texture = None;
+                }
+                if self
+                    .last_requested_render_key
+                    .is_some_and(|(d, _, _)| d == doc_id)
+                {
+                    self.last_requested_render_key = None;
+                }
+
+                if self.active_doc_id == Some(doc_id) {
+                    let next_doc_id = if self.open_doc_tabs.is_empty() {
+                        None
+                    } else {
+                        let next_idx = closed_idx.unwrap_or(0).min(self.open_doc_tabs.len() - 1);
+                        Some(self.open_doc_tabs[next_idx])
+                    };
+                    self.active_doc_id = next_doc_id;
                     self.active_page_idx = 0;
                     self.focused_anchor_id = None;
                     self.scroll_to_target = None;
                     self.pending_page_texture = None;
-                    self.pending_page_textures.clear();
-                    self.request_active_page_render_or_open(doc_id);
+                    if let Some(next_id) = next_doc_id {
+                        self.request_active_page_render_or_open(next_id);
+                    }
                 }
             }
             UiIntent::SetPage(page_idx) => {
@@ -1101,6 +1155,40 @@ impl AppController {
             UiIntent::ExpandMindMapPath { node_id } => {
                 self.dispatch_command(Command::ExpandMindMapPath { node_id })?;
             }
+            UiIntent::LocateAnchorInMindMap { anchor_id } => {
+                if let Some(card_id) = self.state.card_for_anchor(anchor_id).map(|c| c.id) {
+                    self.selected_card_id = Some(card_id);
+                    self.focused_anchor_id = Some(anchor_id);
+                    let target_node_id = self.state.nodes_for_card(card_id).first().map(|n| n.id);
+                    if let Some(node_id) = target_node_id {
+                        let events =
+                            self.dispatch_command(Command::ExpandMindMapPath { node_id })?;
+                        if !events.is_empty() {
+                            let sizes = self.estimate_mindmap_node_sizes();
+                            let positions = compute_forest_layout_with_sizes(
+                                self.state.snapshot(),
+                                &self.forest,
+                                &LayoutConfig::default(),
+                                &sizes,
+                            );
+                            if !positions.is_empty() {
+                                let _ = self.dispatch_command(Command::ApplyMindMapLayoutSilent {
+                                    positions,
+                                });
+                            }
+                        }
+                        self.selected_node_id = Some(node_id);
+                        self.focus_mindmap_node_request = Some(node_id);
+                    } else {
+                        self.selected_node_id = None;
+                        self.focus_sidebar_card_request = Some(card_id);
+                        self.set_status(
+                            "该摘录卡片已移出脑图，已在侧边栏卡片列表中为您定位",
+                            false,
+                        );
+                    }
+                }
+            }
             UiIntent::CreateCardLink {
                 source_id,
                 target_id,
@@ -1194,14 +1282,7 @@ impl AppController {
             .find(|doc| doc.file_path == path_str)
             .map(|doc| doc.id)
         {
-            self.active_doc_id = Some(existing_id);
-            self.active_page_idx = 0;
-            self.focused_anchor_id = None;
-            if self.loaded_doc_ids.contains(&existing_id) {
-                self.request_active_page_render();
-            } else {
-                self.ensure_doc_open(existing_id);
-            }
+            self.activate_document_tab(existing_id);
             return;
         }
 
@@ -1332,11 +1413,25 @@ impl AppController {
                             continue;
                         }
 
+                        let current_page_count = self
+                            .state
+                            .snapshot()
+                            .documents
+                            .get(&existing_id)
+                            .map_or(0, |d| d.page_count);
+                        if current_page_count != page_count {
+                            let _ = self.dispatch_command(Command::UpdateDocumentMetadata {
+                                doc_id: existing_id,
+                                page_count,
+                            });
+                        }
+
                         self.open_requested_doc_ids.insert(existing_id);
                         self.loaded_doc_ids.insert(existing_id);
                         self.doc_page_metrics.insert(existing_id, page_metrics);
                         self.doc_page_sizes_pt.insert(existing_id, page_sizes_pt);
                         if is_pending_import && self.active_doc_id != Some(existing_id) {
+                            self.ensure_doc_in_tabs(existing_id);
                             self.cancel_all_page_renders();
                             self.desired_render_pages.clear();
                             self.active_doc_id = Some(existing_id);
@@ -1346,10 +1441,12 @@ impl AppController {
                             self.pending_page_texture = None;
                             self.pending_page_textures.clear();
                         } else if self.active_doc_id.is_none() {
+                            self.ensure_doc_in_tabs(existing_id);
                             self.active_doc_id = Some(existing_id);
                             self.active_page_idx = 0;
                         }
                         if self.active_doc_id == Some(existing_id) {
+                            self.ensure_doc_in_tabs(existing_id);
                             let max_page = self
                                 .state
                                 .snapshot()
@@ -1391,6 +1488,7 @@ impl AppController {
                                         || !was_vault_discovered
                                         || self.active_doc_id.is_none()
                                     {
+                                        self.ensure_doc_in_tabs(new_doc_id);
                                         self.cancel_all_page_renders();
                                         self.desired_render_pages.clear();
                                         self.active_doc_id = Some(new_doc_id);
@@ -1689,23 +1787,38 @@ impl AppController {
                             continue;
                         }
 
-                        if !self
-                            .pending_vault_relative_paths
-                            .contains_key(&pdf.abs_path)
-                        {
-                            self.pending_vault_relative_paths
-                                .insert(pdf.abs_path.clone(), pdf.relative_path);
-                            if self
-                                .docs
-                                .try_submit(DocRequest::OpenDocument {
-                                    doc_id: None,
-                                    path: pdf.abs_path.clone(),
-                                })
-                                .is_ok()
-                            {
-                                self.pending_doc_tasks += 1;
-                            } else {
-                                self.pending_vault_relative_paths.remove(&pdf.abs_path);
+                        let is_pending_import = self
+                            .pending_open_imported_path
+                            .as_deref()
+                            .is_some_and(|pending| {
+                                self.paths_refer_to_same_doc(pending, &pdf.abs_path)
+                            });
+
+                        match self.dispatch_command(Command::RegisterDocument {
+                            doc_id: None,
+                            title: pdf.title,
+                            file_path: abs_str,
+                            relative_path: Some(pdf.relative_path),
+                            format: pdf.format,
+                            page_count: 0,
+                            fingerprint: pdf.fingerprint,
+                            now_ms: Self::now_ms(),
+                        }) {
+                            Ok(events) => {
+                                if let Some(new_doc_id) = events.iter().find_map(|ev| match ev {
+                                    DomainEvent::DocumentRegistered(doc) => Some(doc.id),
+                                    _ => None,
+                                }) {
+                                    matched_doc_ids.insert(new_doc_id);
+                                    self.doc_path_exists.insert(new_doc_id, true);
+                                    if is_pending_import {
+                                        self.pending_open_imported_path = None;
+                                        self.activate_document_tab(new_doc_id);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                self.set_status(format!("注册文档失败：{err}"), false);
                             }
                         }
                     }
@@ -1797,41 +1910,9 @@ impl AppController {
                             self.find_registered_doc_by_path(&target_path)
                         {
                             self.pending_open_imported_path = None;
-                            if self.active_doc_id != Some(existing_doc_id) {
-                                self.cancel_all_page_renders();
-                                self.desired_render_pages.clear();
-                                self.active_doc_id = Some(existing_doc_id);
-                                self.active_page_idx = 0;
-                                self.focused_anchor_id = None;
-                                self.scroll_to_target = None;
-                                self.pending_page_texture = None;
-                                self.pending_page_textures.clear();
-                                self.request_active_page_render_or_open(existing_doc_id);
-                            } else if !self.loaded_doc_ids.contains(&existing_doc_id) {
-                                self.ensure_doc_open(existing_doc_id);
-                            }
+                            self.activate_document_tab(existing_doc_id);
                         } else {
-                            self.pending_open_imported_path = Some(target_path.clone());
-                            if !self.pending_vault_relative_paths.contains_key(&target_path) {
-                                if let Some(rel) =
-                                    self.compute_relative_path_if_in_vault(&target_path)
-                                {
-                                    self.pending_vault_relative_paths
-                                        .insert(target_path.clone(), rel);
-                                }
-                                if self
-                                    .docs
-                                    .try_submit(DocRequest::OpenDocument {
-                                        doc_id: None,
-                                        path: target_path.clone(),
-                                    })
-                                    .is_ok()
-                                {
-                                    self.pending_doc_tasks += 1;
-                                } else {
-                                    self.pending_vault_relative_paths.remove(&target_path);
-                                }
-                            }
+                            self.pending_open_imported_path = Some(target_path);
                         }
                     }
 
@@ -1995,6 +2076,7 @@ impl AppController {
             forest: &self.forest,
             link_index: &self.link_index,
             active_doc_id: self.active_doc_id,
+            open_doc_tabs: &self.open_doc_tabs,
             active_page_idx: self.active_page_idx,
             active_page_size_pt,
             active_doc_page_sizes_pt,
@@ -2012,11 +2094,37 @@ impl AppController {
             selected_card_id: self.selected_card_id,
             selected_node_id: self.selected_node_id,
             focus_mindmap_node_request: self.focus_mindmap_node_request,
+            focus_sidebar_card_request: self.focus_sidebar_card_request,
             can_undo: self.state.can_undo(),
             can_redo: self.state.can_redo(),
             backend_status: self.docs.backend_status(),
             status_message: self.status_message.as_deref(),
             status_undoable: self.status_undoable,
+        }
+    }
+
+    fn ensure_doc_in_tabs(&mut self, doc_id: DocumentId) {
+        if !self.open_doc_tabs.contains(&doc_id) {
+            self.open_doc_tabs.push(doc_id);
+        }
+    }
+
+    fn activate_document_tab(&mut self, doc_id: DocumentId) {
+        self.ensure_doc_in_tabs(doc_id);
+        if self.active_doc_id != Some(doc_id) {
+            self.cancel_all_page_renders();
+            self.desired_render_pages.clear();
+            self.active_doc_id = Some(doc_id);
+            self.active_page_idx = 0;
+            self.focused_anchor_id = None;
+            self.scroll_to_target = None;
+            self.pending_page_texture = None;
+            self.pending_page_textures.clear();
+            self.request_active_page_render_or_open(doc_id);
+        } else if !self.loaded_doc_ids.contains(&doc_id) {
+            self.ensure_doc_open(doc_id);
+        } else {
+            self.request_active_page_render();
         }
     }
 

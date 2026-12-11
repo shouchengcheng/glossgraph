@@ -459,6 +459,7 @@ impl eframe::App for GlossDesktopApp {
             render_workspace_ui(ui, &vm, &mut self.local, &mut self.shaper)
         };
         self.controller.focus_mindmap_node_request = None;
+        self.controller.focus_sidebar_card_request = None;
         self.controller.scroll_to_target = None;
 
         for intent in intents {
@@ -467,6 +468,11 @@ impl eframe::App for GlossDesktopApp {
                 UiIntent::RequestOpenDocumentDialog => self.spawn_import_documents_dialog(&ctx),
                 UiIntent::RequestRelocateDocumentDialog { doc_id } => {
                     self.spawn_relocate_dir_dialog(&ctx, doc_id);
+                }
+                UiIntent::CloseDocumentTab(doc_id) => {
+                    self.page_textures.retain(|&(d, _), _| d != doc_id);
+                    self.controller
+                        .handle_intent(UiIntent::CloseDocumentTab(doc_id));
                 }
                 UiIntent::RemoveDocument {
                     doc_id,
@@ -514,8 +520,10 @@ impl eframe::App for GlossDesktopApp {
             || self.local.focus_pulse.is_some()
             || self.local.camera_focus_target.is_some()
             || self.local.node_focus_pulse.is_some()
+            || self.local.mindmap_node_pulse.is_some()
             || self.local.toast.current().is_some()
             || self.controller.focus_mindmap_node_request.is_some()
+            || self.controller.focus_sidebar_card_request.is_some()
             || self.controller.scroll_to_target.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(16));

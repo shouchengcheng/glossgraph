@@ -110,6 +110,10 @@ pub(crate) fn title_from_path(path: &Path) -> String {
 /// Recursively scans `vault_dir` for all supported document formats
 /// (`DocumentFormat::SUPPORTED_EXTENSIONS`, case-insensitive).
 ///
+/// This scan is **strictly lazy**: it only inspects directory entries, file extensions,
+/// file sizes, and the lightweight head/tail 64 KB `BLAKE3` fingerprint. It never opens
+/// or parses PDF, EPUB, Markdown, PlainText, or Image document contents.
+///
 /// Skips all hidden directories whose name starts with `.` (such as `.glossgraph/`
 /// and `.git/`) so internal metadata and trashed files are never rediscovered.
 /// Unreadable files or subdirectories are gracefully skipped, and results are
@@ -528,5 +532,27 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_vault_documents_is_strictly_lazy_and_does_not_parse_corrupt_pdf() {
+        let vault_dir = temp_test_dir("lazy-scan-corrupt");
+        let broken_pdf = vault_dir.join("broken.pdf");
+        let raw_bytes = b"not a valid pdf";
+        fs::write(&broken_pdf, raw_bytes).unwrap();
+
+        let discovered = scan_vault_documents(&vault_dir).unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].abs_path, broken_pdf);
+        assert_eq!(discovered[0].relative_path, "broken.pdf");
+        assert_eq!(discovered[0].title, "broken");
+        assert_eq!(discovered[0].format, DocumentFormat::Pdf);
+        assert_eq!(discovered[0].fingerprint.file_size, raw_bytes.len() as u64);
+        assert_eq!(
+            discovered[0].fingerprint,
+            compute_file_fingerprint(&broken_pdf).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&vault_dir);
     }
 }

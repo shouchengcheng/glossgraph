@@ -30,15 +30,15 @@ pub use view_model::{
     compute_mindmap_card_body_size, compute_mindmap_image_size, compute_mindmap_node_size,
     compute_mindmap_node_total_size, compute_mindmap_note_box_extra_height,
     compute_reader_page_layout, compute_visible_page_window, eval_cubic_bezier,
-    hit_test_marquee_nodes, node_focus_pulse_intensity, norm_rect_to_screen,
-    point_to_cubic_bezier_dist_sq, position_popover_outside_rect, screen_rect_to_norm,
-    screen_to_world, truncate_preview, world_to_screen, ActiveBatchDrag, ActiveNodeDrag,
-    ActiveRegionResize, AnchorPulse, CardPoolFilter, CardRegionTexture, ContinuousDocLayout,
-    InspectorTab, PageLayoutSlot, PageTextureView, PendingReaderSelection, ReaderPageLayout,
-    ReaderToolMode, RegionPreview, RegionResizeHandle, UiIntent, UiLocalState, UiViewModel,
-    ANCHOR_PULSE_DURATION_SECS, DEFAULT_PAGE_SIZE_PT, DEFAULT_SPLIT_RATIO, DIVIDER_DEBOUNCE_MS,
-    DIVIDER_HIT_WIDTH_PT, MAX_SPLIT_RATIO, MIN_READER_PAGE_WIDTH_PT, MIN_SPLIT_RATIO,
-    PAGE_VERTICAL_GAP_PT, READER_BOTTOM_PADDING_PT, READER_HORIZONTAL_MARGIN_PT,
+    hit_test_marquee_nodes, mindmap_node_pulse_intensity, node_focus_pulse_intensity,
+    norm_rect_to_screen, point_to_cubic_bezier_dist_sq, position_popover_outside_rect,
+    screen_rect_to_norm, screen_to_world, truncate_preview, world_to_screen, ActiveBatchDrag,
+    ActiveNodeDrag, ActiveRegionResize, AnchorPulse, CardPoolFilter, CardRegionTexture,
+    ContinuousDocLayout, InspectorTab, PageLayoutSlot, PageTextureView, PendingReaderSelection,
+    ReaderPageLayout, ReaderToolMode, RegionPreview, RegionResizeHandle, UiIntent, UiLocalState,
+    UiViewModel, ANCHOR_PULSE_DURATION_SECS, DEFAULT_PAGE_SIZE_PT, DEFAULT_SPLIT_RATIO,
+    DIVIDER_DEBOUNCE_MS, DIVIDER_HIT_WIDTH_PT, MAX_SPLIT_RATIO, MIN_READER_PAGE_WIDTH_PT,
+    MIN_SPLIT_RATIO, PAGE_VERTICAL_GAP_PT, READER_BOTTOM_PADDING_PT, READER_HORIZONTAL_MARGIN_PT,
     VIEWPORT_CLAMP_MARGIN,
 };
 
@@ -96,6 +96,15 @@ pub fn render_workspace_ui(
         {
             local.selected_node_ids.clear();
             local.selected_node_ids.insert(sel_id);
+        }
+    }
+
+    if vm.focus_sidebar_card_request != local.last_handled_sidebar_card_focus {
+        local.last_handled_sidebar_card_focus = vm.focus_sidebar_card_request;
+        if vm.focus_sidebar_card_request.is_some() {
+            local.inspector_open = true;
+            local.inspector_tab = InspectorTab::CardPool;
+            local.card_pool_filter = CardPoolFilter::All;
         }
     }
 
@@ -328,6 +337,108 @@ pub fn render_workspace_ui(
                 });
             });
         });
+
+    // Minimal Apple-HIG single-row open-document tab strip directly below the top bar
+    if !vm.open_doc_tabs.is_empty() {
+        egui::Panel::top("gloss_doc_tabs_bar")
+            .exact_size(theme::TOP_BAR_HEIGHT)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::SURFACE_SECONDARY)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(
+                        theme::SPACE_SM as i8,
+                        theme::SPACE_XS as i8,
+                    )),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("gloss_open_doc_tabs_scroll")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(theme::SPACE_XS, 0.0);
+                        ui.horizontal(|ui| {
+                            for &doc_id in vm.open_doc_tabs {
+                                let Some(doc) = vm.snapshot.documents.get(&doc_id) else {
+                                    continue;
+                                };
+                                let is_active = vm.active_doc_id == Some(doc_id);
+                                let tab_fill = if is_active {
+                                    theme::SURFACE_PRIMARY
+                                } else {
+                                    theme::TRANSPARENT
+                                };
+                                let tab_stroke = if is_active {
+                                    egui::Stroke::new(1.0, theme::BORDER_STRONG)
+                                } else {
+                                    egui::Stroke::new(1.0, theme::BORDER_SUBTLE)
+                                };
+                                let tab_resp = egui::Frame::NONE
+                                    .fill(tab_fill)
+                                    .corner_radius(theme::corner_sm())
+                                    .stroke(tab_stroke)
+                                    .inner_margin(egui::Margin::symmetric(theme::SPACE_SM as i8, 2))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing =
+                                            egui::vec2(theme::SPACE_XS, 0.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(doc.format.badge_label())
+                                                    .size(theme::FONT_CAPTION)
+                                                    .color(theme::ACCENT)
+                                                    .strong(),
+                                            );
+                                            let title_color = if is_active {
+                                                theme::TEXT_PRIMARY
+                                            } else {
+                                                theme::TEXT_SECONDARY
+                                            };
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new(truncate_preview(
+                                                            &doc.title, 18,
+                                                        ))
+                                                        .size(theme::FONT_CAPTION)
+                                                        .color(title_color),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text(doc.file_path.as_str())
+                                                .clicked()
+                                                && !is_active
+                                            {
+                                                intents.push(UiIntent::SelectDocument(doc_id));
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("×")
+                                                            .size(theme::FONT_CAPTION)
+                                                            .color(theme::TEXT_TERTIARY),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text("关闭标签并释放内存 (Ctrl+W)")
+                                                .clicked()
+                                            {
+                                                intents.push(UiIntent::CloseDocumentTab(doc_id));
+                                            }
+                                        });
+                                    });
+                                if is_active {
+                                    let r = tab_resp.response.rect;
+                                    ui.painter().hline(
+                                        r.min.x + theme::SPACE_XS..=r.max.x - theme::SPACE_XS,
+                                        r.max.y - 1.0,
+                                        egui::Stroke::new(2.0, theme::ACCENT),
+                                    );
+                                }
+                            }
+                        });
+                    });
+            });
+    }
 
     // Progressive-disclosure right drawer: ONLY rendered when inspector_open == true
     if local.inspector_open {
@@ -575,6 +686,7 @@ mod tests {
             forest: &empty_forest,
             link_index: &empty_links,
             active_doc_id: None,
+            open_doc_tabs: &[],
             active_page_idx: 0,
             active_page_size_pt: None,
             active_doc_page_sizes_pt: &[],
@@ -592,6 +704,7 @@ mod tests {
             selected_card_id: None,
             selected_node_id: None,
             focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
             can_undo: false,
             can_redo: false,
             backend_status: "纯Rust回退",
@@ -732,6 +845,7 @@ mod tests {
             forest: &forest,
             link_index: &links,
             active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
             active_page_idx: 0,
             active_page_size_pt: Some([595.0, 842.0]),
             active_doc_page_sizes_pt: &populated_page_sizes,
@@ -756,6 +870,7 @@ mod tests {
             selected_card_id: Some(card_b),
             selected_node_id: Some(node_a),
             focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
             can_undo: state.can_undo(),
             can_redo: state.can_redo(),
             backend_status: "PDFium 已激活",
@@ -942,6 +1057,7 @@ mod tests {
             forest: &forest,
             link_index: &links,
             active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
             active_page_idx: 0,
             active_page_size_pt: Some([595.0, 842.0]),
             active_doc_page_sizes_pt: &page_sizes,
@@ -959,6 +1075,7 @@ mod tests {
             selected_card_id: None,
             selected_node_id: None,
             focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
             can_undo: false,
             can_redo: false,
             backend_status: "hayro",
@@ -1137,6 +1254,7 @@ mod tests {
             forest: &forest,
             link_index: &links,
             active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
             active_page_idx: 0,
             active_page_size_pt: Some([595.0, 842.0]),
             active_doc_page_sizes_pt: &page_sizes,
@@ -1154,6 +1272,7 @@ mod tests {
             selected_card_id: Some(card_id),
             selected_node_id: Some(node_id),
             focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
             can_undo: true,
             can_redo: false,
             backend_status: "hayro",
@@ -1334,6 +1453,7 @@ mod tests {
             forest: &forest,
             link_index: &links,
             active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
             active_page_idx: 0,
             active_page_size_pt: Some([595.0, 842.0]),
             active_doc_page_sizes_pt: &page_sizes,
@@ -1351,6 +1471,7 @@ mod tests {
             selected_card_id: Some(reg_card_id),
             selected_node_id: Some(text_node_id),
             focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
             can_undo: true,
             can_redo: false,
             backend_status: "hayro",
@@ -1510,6 +1631,7 @@ mod tests {
             forest: &forest,
             link_index: &links,
             active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
             active_page_idx: 0,
             active_page_size_pt: Some([595.0, 842.0]),
             active_doc_page_sizes_pt: &page_sizes,
@@ -1527,6 +1649,7 @@ mod tests {
             selected_card_id: None,
             selected_node_id: None,
             focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
             can_undo: false,
             can_redo: false,
             backend_status: "hayro",

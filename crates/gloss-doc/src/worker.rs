@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -172,11 +172,34 @@ pub enum DocResponse {
     },
 }
 
+struct WorkerEnvelope {
+    req: DocRequest,
+    epoch: u64,
+}
+
+fn current_doc_epoch(doc_epochs: &Mutex<HashMap<DocumentId, u64>>, doc_id: DocumentId) -> u64 {
+    doc_epochs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&doc_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn bump_doc_epoch(doc_epochs: &Mutex<HashMap<DocumentId, u64>>, doc_id: DocumentId) -> u64 {
+    let mut guard = doc_epochs.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(doc_id).or_insert(0);
+    *entry = entry.wrapping_add(1);
+    *entry
+}
+
 /// Background document worker pool with bounded queue (`cap = 16`), cancellation, and LRU tile cache.
 pub struct DocWorkerPool {
-    req_tx: Option<Sender<DocRequest>>,
+    req_tx: Option<Sender<WorkerEnvelope>>,
     resp_rx: Receiver<DocResponse>,
     tile_cache: Arc<Mutex<TileCache>>,
+    doc_epochs: Arc<Mutex<HashMap<DocumentId, u64>>>,
+    open_doc_count: Arc<AtomicUsize>,
     backend_kind: BackendKind,
     backend_status: String,
     worker_handle: Option<JoinHandle<()>>,
@@ -187,6 +210,8 @@ impl std::fmt::Debug for DocWorkerPool {
         f.debug_struct("DocWorkerPool")
             .field("backend_kind", &self.backend_kind)
             .field("backend_status", &self.backend_status)
+            .field("open_doc_count", &self.open_document_count())
+            .field("cache_len", &self.cache_len())
             .field("cache_bytes", &self.cache_bytes())
             .finish()
     }
@@ -217,14 +242,26 @@ impl DocWorkerPool {
         let backend_status = engine.status_message().to_string();
         let tile_cache = Arc::new(Mutex::new(TileCache::new(max_cache_bytes)));
         let worker_cache = Arc::clone(&tile_cache);
+        let doc_epochs = Arc::new(Mutex::new(HashMap::new()));
+        let worker_epochs = Arc::clone(&doc_epochs);
+        let open_doc_count = Arc::new(AtomicUsize::new(0));
+        let worker_open_count = Arc::clone(&open_doc_count);
 
-        let (req_tx, req_rx) = bounded::<DocRequest>(RENDER_QUEUE_CAPACITY);
+        let (req_tx, req_rx) = bounded::<WorkerEnvelope>(RENDER_QUEUE_CAPACITY);
         let (resp_tx, resp_rx) = unbounded::<DocResponse>();
 
         let worker_handle = thread::Builder::new()
             .name("gloss-doc-worker".to_string())
             .spawn(move || {
-                run_worker_loop(req_rx, resp_tx, engine, worker_cache, blob_dir);
+                run_worker_loop(
+                    req_rx,
+                    resp_tx,
+                    engine,
+                    worker_cache,
+                    worker_epochs,
+                    worker_open_count,
+                    blob_dir,
+                );
             })
             .expect("failed to spawn gloss-doc worker thread");
 
@@ -232,6 +269,8 @@ impl DocWorkerPool {
             req_tx: Some(req_tx),
             resp_rx,
             tile_cache,
+            doc_epochs,
+            open_doc_count,
             backend_kind,
             backend_status,
             worker_handle: Some(worker_handle),
@@ -241,18 +280,36 @@ impl DocWorkerPool {
     /// Non-blocking submission to the bounded request queue (`cap = 16`).
     ///
     /// Pre-cancelled [`DocRequest::RenderPage`] requests are dropped cleanly without occupying
-    /// a queue slot. Returns [`DocError::QueueFull`] when the queue is at capacity.
+    /// a queue slot. Submitting [`DocRequest::CloseDocument`] advances that document's epoch so
+    /// any queued stale renders for the closed document are skipped cleanly.
+    /// Returns [`DocError::QueueFull`] when the queue is at capacity.
     pub fn try_submit(&self, req: DocRequest) -> Result<(), DocError> {
-        if let DocRequest::RenderPage { ref cancel, .. } = req {
-            if cancel.is_cancelled() {
-                return Ok(());
+        let (epoch, bumped_doc_id) = match &req {
+            DocRequest::RenderPage { doc_id, cancel, .. } => {
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                (current_doc_epoch(&self.doc_epochs, *doc_id), None)
             }
-        }
+            DocRequest::CloseDocument { doc_id } => {
+                let next_epoch = bump_doc_epoch(&self.doc_epochs, *doc_id);
+                (next_epoch, Some(*doc_id))
+            }
+            _ => (0, None),
+        };
 
         let tx = self.req_tx.as_ref().ok_or(DocError::DocumentNotLoaded)?;
-        match tx.try_send(req) {
+        match tx.try_send(WorkerEnvelope { req, epoch }) {
             Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err(DocError::QueueFull),
+            Err(TrySendError::Full(_)) => {
+                if let Some(doc_id) = bumped_doc_id {
+                    let mut guard = self.doc_epochs.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = guard.get_mut(&doc_id) {
+                        *entry = entry.wrapping_sub(1);
+                    }
+                }
+                Err(DocError::QueueFull)
+            }
             Err(TrySendError::Disconnected(_)) => Err(DocError::DocumentNotLoaded),
         }
     }
@@ -276,6 +333,21 @@ impl DocWorkerPool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .current_bytes()
+    }
+
+    /// Returns the number of rendered page tiles currently stored in the LRU cache.
+    #[must_use]
+    pub fn cache_len(&self) -> usize {
+        self.tile_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Returns the number of currently open document parser instances retained in RAM.
+    #[must_use]
+    pub fn open_document_count(&self) -> usize {
+        self.open_doc_count.load(Ordering::Acquire)
     }
 
     /// Returns the active [`BackendKind`] used by this worker pool.
@@ -310,21 +382,26 @@ fn zoom_to_thousandths(zoom: f32) -> u32 {
 }
 
 fn run_worker_loop(
-    req_rx: Receiver<DocRequest>,
+    req_rx: Receiver<WorkerEnvelope>,
     resp_tx: Sender<DocResponse>,
     engine: PdfEngine,
     tile_cache: Arc<Mutex<TileCache>>,
+    doc_epochs: Arc<Mutex<HashMap<DocumentId, u64>>>,
+    open_doc_count: Arc<AtomicUsize>,
     blob_dir: PathBuf,
 ) {
     let mut open_docs: HashMap<DocumentId, Box<dyn LoadedPdfDocument>> = HashMap::new();
 
-    while let Ok(req) = req_rx.recv() {
+    while let Ok(WorkerEnvelope { req, epoch }) = req_rx.recv() {
         match req {
             DocRequest::OpenDocument { doc_id, path } => {
                 let response =
                     match handle_open_document(doc_id, &path, &engine, &tile_cache, &mut open_docs)
                     {
-                        Ok(resp) => resp,
+                        Ok(resp) => {
+                            open_doc_count.store(open_docs.len(), Ordering::Release);
+                            resp
+                        }
                         Err(err) => DocResponse::RequestFailed {
                             context: format!("open_document({})", path.display()),
                             error: err.to_string(),
@@ -340,12 +417,19 @@ fn run_worker_loop(
                 zoom,
                 cancel,
             } => {
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled() || current_doc_epoch(&doc_epochs, doc_id) != epoch {
                     continue;
                 }
-                if let Some(response) =
-                    handle_render_page(doc_id, page_idx, zoom, &cancel, &tile_cache, &open_docs)
-                {
+                if let Some(response) = handle_render_page(
+                    doc_id,
+                    page_idx,
+                    zoom,
+                    &cancel,
+                    epoch,
+                    &doc_epochs,
+                    &tile_cache,
+                    &open_docs,
+                ) {
                     if resp_tx.send(response).is_err() {
                         break;
                     }
@@ -439,11 +523,14 @@ fn run_worker_loop(
                 }
             }
             DocRequest::CloseDocument { doc_id } => {
+                // Immediately drop the backend parser instance to release document RAM
+                // and evict every cached CPU tile belonging to this document.
                 open_docs.remove(&doc_id);
+                open_doc_count.store(open_docs.len(), Ordering::Release);
                 tile_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .invalidate_doc(doc_id);
+                    .evict_document(doc_id);
             }
             DocRequest::RelocateScan {
                 doc_id,
@@ -541,15 +628,18 @@ fn handle_open_document(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_render_page(
     doc_id: DocumentId,
     page_idx: u32,
     zoom: f32,
     cancel: &CancellationToken,
+    expected_epoch: u64,
+    doc_epochs: &Mutex<HashMap<DocumentId, u64>>,
     tile_cache: &Arc<Mutex<TileCache>>,
     open_docs: &HashMap<DocumentId, Box<dyn LoadedPdfDocument>>,
 ) -> Option<DocResponse> {
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || current_doc_epoch(doc_epochs, doc_id) != expected_epoch {
         return None;
     }
 
@@ -583,7 +673,7 @@ fn handle_render_page(
         });
     };
 
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || current_doc_epoch(doc_epochs, doc_id) != expected_epoch {
         return None;
     }
 
@@ -597,7 +687,7 @@ fn handle_render_page(
         }
     };
 
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || current_doc_epoch(doc_epochs, doc_id) != expected_epoch {
         return None;
     }
 
@@ -1213,6 +1303,206 @@ mod tests {
         }
 
         drop(pool);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_document_destroys_backend_and_evicts_all_cpu_tiles() {
+        let dir = temp_test_dir("close-destroy-evict");
+        let blob_dir = dir.join("blobs");
+        let docs_dir = dir.join("docs");
+        fs::create_dir_all(&docs_dir).unwrap();
+
+        let pdf_path = docs_dir.join("paper.pdf");
+        fs::write(&pdf_path, create_minimal_test_pdf(&["Page 1", "Page 2"])).unwrap();
+
+        // 1. Real Hayro PDF backend: open -> render -> close -> verify 0 tiles & DocumentNotLoaded.
+        let pool = DocWorkerPool::new(&blob_dir);
+        let doc_id = DocumentId::new();
+
+        pool.try_submit(DocRequest::OpenDocument {
+            doc_id: Some(doc_id),
+            path: pdf_path.clone(),
+        })
+        .unwrap();
+        assert!(matches!(
+            pool.recv_timeout(Duration::from_secs(2)),
+            Some(DocResponse::DocumentOpened { .. })
+        ));
+        assert_eq!(pool.open_document_count(), 1);
+
+        pool.try_submit(DocRequest::RenderPage {
+            doc_id,
+            page_idx: 0,
+            zoom: 1.0,
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+        assert!(matches!(
+            pool.recv_timeout(Duration::from_secs(2)),
+            Some(DocResponse::PageRendered {
+                cache_hit: false,
+                ..
+            })
+        ));
+        assert!(pool.cache_bytes() > 0);
+        assert_eq!(pool.cache_len(), 1);
+
+        // CloseDocument must immediately drop the backend parser instance and evict all CPU tiles.
+        pool.try_submit(DocRequest::CloseDocument { doc_id })
+            .unwrap();
+
+        // Subsequent RenderPage acts as a barrier and must fail with DocumentNotLoaded.
+        pool.try_submit(DocRequest::RenderPage {
+            doc_id,
+            page_idx: 0,
+            zoom: 1.0,
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+        match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+            DocResponse::RequestFailed { error, .. } => {
+                assert!(
+                    error.contains("not loaded"),
+                    "expected DocumentNotLoaded error after CloseDocument, got: {error}"
+                );
+            }
+            other => panic!("expected RequestFailed after CloseDocument, got: {other:?}"),
+        }
+        assert_eq!(pool.cache_bytes(), 0);
+        assert_eq!(pool.cache_len(), 0);
+        assert_eq!(pool.open_document_count(), 0);
+        drop(pool);
+
+        // 2. Drop-tracking mock backend: prove LoadedPdfDocument::drop is invoked and queued
+        //    stale RenderPage jobs submitted before CloseDocument are skipped cleanly.
+        struct DropTrackingDoc {
+            dropped: Arc<AtomicBool>,
+            render_calls: Arc<AtomicUsize>,
+        }
+        impl Drop for DropTrackingDoc {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+        impl LoadedPdfDocument for DropTrackingDoc {
+            fn page_count(&self) -> u32 {
+                2
+            }
+            fn page_metrics(&self, _page_idx: u32) -> Result<PageMetrics, DocError> {
+                Ok(PageMetrics {
+                    width_pt: 100.0,
+                    height_pt: 100.0,
+                })
+            }
+            fn render_page(&self, _page_idx: u32, _zoom: f32) -> Result<RenderedPage, DocError> {
+                self.render_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(RenderedPage {
+                    width: 64,
+                    height: 64,
+                    rgba: Arc::from(vec![0xAAu8; 64 * 64 * 4]),
+                })
+            }
+            fn extract_chars(&self, _page_idx: u32) -> Result<Vec<CharBox>, DocError> {
+                Ok(Vec::new())
+            }
+        }
+        struct DropTrackingBackend {
+            started_tx: mpsc::Sender<()>,
+            release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+            dropped: Arc<AtomicBool>,
+            render_calls: Arc<AtomicUsize>,
+        }
+        impl PdfBackend for DropTrackingBackend {
+            fn kind(&self) -> BackendKind {
+                BackendKind::Hayro
+            }
+            fn open_file(&self, _path: &Path) -> Result<Box<dyn LoadedPdfDocument>, DocError> {
+                let _ = self.started_tx.send(());
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                Ok(Box::new(DropTrackingDoc {
+                    dropped: Arc::clone(&self.dropped),
+                    render_calls: Arc::clone(&self.render_calls),
+                }))
+            }
+        }
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let render_calls = Arc::new(AtomicUsize::new(0));
+        let engine = PdfEngine::with_backend(
+            Box::new(DropTrackingBackend {
+                started_tx,
+                release_rx: Mutex::new(Some(release_rx)),
+                dropped: Arc::clone(&dropped),
+                render_calls: Arc::clone(&render_calls),
+            }),
+            "drop-tracking mock",
+        );
+        let mock_pool = DocWorkerPool::with_engine(&blob_dir, DEFAULT_TILE_CACHE_MAX_BYTES, engine);
+        let mock_doc_id = DocumentId::new();
+
+        mock_pool
+            .try_submit(DocRequest::OpenDocument {
+                doc_id: Some(mock_doc_id),
+                path: pdf_path,
+            })
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Queue a stale RenderPage behind OpenDocument, then queue CloseDocument before unblocking.
+        mock_pool
+            .try_submit(DocRequest::RenderPage {
+                doc_id: mock_doc_id,
+                page_idx: 0,
+                zoom: 1.0,
+                cancel: CancellationToken::new(),
+            })
+            .unwrap();
+        mock_pool
+            .try_submit(DocRequest::CloseDocument {
+                doc_id: mock_doc_id,
+            })
+            .unwrap();
+        mock_pool
+            .try_submit(DocRequest::RenderPage {
+                doc_id: mock_doc_id,
+                page_idx: 0,
+                zoom: 1.0,
+                cancel: CancellationToken::new(),
+            })
+            .unwrap();
+        let _ = release_tx.send(());
+
+        assert!(matches!(
+            mock_pool.recv_timeout(Duration::from_secs(2)),
+            Some(DocResponse::DocumentOpened { .. })
+        ));
+        // The stale RenderPage queued before CloseDocument is skipped (no PageRendered emitted);
+        // the next response is the post-CloseDocument RenderPage failing with DocumentNotLoaded.
+        match mock_pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+            DocResponse::RequestFailed { error, .. } => {
+                assert!(error.contains("not loaded"), "unexpected error: {error}");
+            }
+            other => panic!("expected RequestFailed after CloseDocument, got: {other:?}"),
+        }
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "CloseDocument must drop LoadedPdfDocument backend instance immediately"
+        );
+        assert_eq!(
+            render_calls.load(Ordering::Acquire),
+            0,
+            "stale RenderPage queued before CloseDocument must be skipped without rendering"
+        );
+        assert_eq!(mock_pool.cache_bytes(), 0);
+        assert_eq!(mock_pool.cache_len(), 0);
+        assert_eq!(mock_pool.open_document_count(), 0);
+
+        drop(mock_pool);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -814,6 +814,9 @@ impl WorkspaceState {
                 new_path,
                 new_relative_path,
             } => self.handle_relocate_document(doc_id, new_path, new_relative_path),
+            Command::UpdateDocumentMetadata { doc_id, page_count } => {
+                self.handle_update_document_metadata(doc_id, page_count)
+            }
             Command::RemoveDocument { doc_id } => self.handle_remove_document(doc_id),
             Command::CreateTextExcerpt {
                 doc_id,
@@ -1068,6 +1071,24 @@ impl WorkspaceState {
             doc_id,
             new_path,
             new_relative_path,
+        }])
+    }
+
+    fn handle_update_document_metadata(
+        &mut self,
+        doc_id: DocumentId,
+        page_count: u32,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        let Some(doc) = self.snapshot.documents.get_mut(&doc_id) else {
+            return Err(CoreError::DocumentNotFound(doc_id));
+        };
+        if doc.page_count == page_count {
+            return Ok(Vec::new());
+        }
+        doc.page_count = page_count;
+        Ok(vec![DomainEvent::DocumentMetadataUpdated {
+            doc_id,
+            page_count,
         }])
     }
 
@@ -5982,5 +6003,68 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn lazy_register_document_with_zero_pages_and_update_metadata_backfill() {
+        let mut state = WorkspaceState::new();
+        let doc_id = DocumentId::new();
+
+        // Lazy registration with page_count == 0 must succeed.
+        let reg_events = state
+            .apply(Command::RegisterDocument {
+                doc_id: Some(doc_id),
+                title: "Lazy Book".to_string(),
+                file_path: "/vault/lazy.pdf".to_string(),
+                relative_path: Some("lazy.pdf".to_string()),
+                format: DocumentFormat::Pdf,
+                page_count: 0,
+                fingerprint: sample_fingerprint(),
+                now_ms: 1_000,
+            })
+            .expect("lazy registration with page_count 0 should succeed");
+        assert_eq!(reg_events.len(), 1);
+        assert_eq!(state.snapshot().documents[&doc_id].page_count, 0);
+        assert!(!state.can_undo());
+
+        // Backfilling real page_count on first open updates snapshot and emits DocumentMetadataUpdated.
+        let update_events = state
+            .apply(Command::UpdateDocumentMetadata {
+                doc_id,
+                page_count: 12,
+            })
+            .expect("updating document metadata should succeed");
+        assert_eq!(
+            update_events,
+            vec![DomainEvent::DocumentMetadataUpdated {
+                doc_id,
+                page_count: 12,
+            }]
+        );
+        assert_eq!(state.snapshot().documents[&doc_id].page_count, 12);
+        assert!(
+            !state.can_undo(),
+            "metadata backfill must not push to undo stack"
+        );
+
+        // Re-applying the same page_count is idempotent.
+        let noop_events = state
+            .apply(Command::UpdateDocumentMetadata {
+                doc_id,
+                page_count: 12,
+            })
+            .expect("idempotent metadata update should succeed");
+        assert!(noop_events.is_empty());
+        assert_eq!(state.snapshot().documents[&doc_id].page_count, 12);
+
+        // Unknown document ID returns DocumentNotFound.
+        let missing_id = DocumentId::new();
+        assert_eq!(
+            state.apply(Command::UpdateDocumentMetadata {
+                doc_id: missing_id,
+                page_count: 5,
+            }),
+            Err(CoreError::DocumentNotFound(missing_id))
+        );
     }
 }

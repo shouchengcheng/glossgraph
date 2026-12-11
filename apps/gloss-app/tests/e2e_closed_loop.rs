@@ -1807,10 +1807,19 @@ fn e2e_delete_card_permanently_clears_db_region_anchor_and_disk_png_blob() {
     poll_until(
         &mut ctrl,
         Duration::from_secs(5),
-        "vault scan opens figure_paper.pdf",
+        "vault scan lazily registers figure_paper.pdf",
         |c| c.state.snapshot().documents.len() == 1 && !c.has_pending_background_work(),
     );
     let doc_id = *ctrl.state.snapshot().documents.keys().next().unwrap();
+
+    // Explicitly select the lazily scanned document so it opens on demand before cropping.
+    ctrl.handle_intent(UiIntent::SelectDocument(doc_id));
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "figure_paper.pdf opened on demand",
+        |c| c.doc_page_sizes_pt.contains_key(&doc_id),
+    );
 
     // Crop a region excerpt -> writes <vault>/.glossgraph/blobs/<hash>.png on disk.
     ctrl.handle_intent(UiIntent::CropRegionExcerpt {
@@ -2222,5 +2231,219 @@ fn e2e_multi_format_copy_import_dedup_rename_and_open_md_img_epub() {
     assert_eq!(
         reopened.state.snapshot().documents[&renamed_md_doc.id].format,
         DocumentFormat::Markdown
+    );
+}
+
+#[test]
+fn e2e_lazy_vault_scan_does_not_open_pdfs_and_close_tab_releases_memory() {
+    let temp = TempDirGuard::new("lazy-scan-close-tab");
+    let vault_dir = temp.path.join("LazyVault");
+    fs::create_dir_all(&vault_dir).unwrap();
+
+    let valid_pdf = vault_dir.join("valid.pdf");
+    let corrupt_pdf = vault_dir.join("corrupt.pdf");
+    fs::write(
+        &valid_pdf,
+        create_minimal_test_pdf(&["Lazy Valid Page One", "Lazy Valid Page Two"]),
+    )
+    .unwrap();
+    fs::write(&corrupt_pdf, b"not a valid pdf file at all").unwrap();
+
+    let mut ctrl = AppController::open_vault_with_debounce(&vault_dir, 25).unwrap();
+    ctrl.handle_intent(UiIntent::RefreshVaultFolder);
+
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "lazy vault scan registers both valid and corrupt PDFs without parsing",
+        |c| c.state.snapshot().documents.len() == 2 && !c.has_pending_background_work(),
+    );
+
+    // Both documents must be registered lazily with page_count == 0 and 0 open backend instances.
+    assert_eq!(
+        ctrl.docs.open_document_count(),
+        0,
+        "lazy vault scan must never open or parse PDFs eagerly"
+    );
+    assert!(ctrl.open_doc_tabs.is_empty());
+    assert!(ctrl.active_doc_id.is_none());
+
+    let valid_doc = ctrl
+        .state
+        .snapshot()
+        .documents
+        .values()
+        .find(|d| d.relative_path.as_deref() == Some("valid.pdf"))
+        .expect("valid.pdf must be lazily registered")
+        .clone();
+    let corrupt_doc = ctrl
+        .state
+        .snapshot()
+        .documents
+        .values()
+        .find(|d| d.relative_path.as_deref() == Some("corrupt.pdf"))
+        .expect("corrupt.pdf must be lazily registered")
+        .clone();
+    assert_eq!(valid_doc.page_count, 0);
+    assert_eq!(corrupt_doc.page_count, 0);
+
+    // Selecting valid.pdf opens it on demand, updates page_count to 2, populates open_doc_tabs and tile cache.
+    ctrl.handle_intent(UiIntent::SelectDocument(valid_doc.id));
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "valid.pdf opened on demand and page 0 rendered",
+        |c| {
+            c.state
+                .snapshot()
+                .documents
+                .get(&valid_doc.id)
+                .is_some_and(|d| d.page_count == 2)
+                && c.pending_page_texture
+                    .as_ref()
+                    .is_some_and(|t| t.doc_id == valid_doc.id)
+        },
+    );
+
+    assert_eq!(ctrl.open_doc_tabs, vec![valid_doc.id]);
+    assert_eq!(ctrl.active_doc_id, Some(valid_doc.id));
+    assert_eq!(ctrl.docs.open_document_count(), 1);
+    assert!(
+        ctrl.docs.cache_bytes() > 0,
+        "tile cache must be populated after rendering valid.pdf"
+    );
+
+    // Create an excerpt card so we can verify closing the tab preserves all DB cards/anchors/documents.
+    ctrl.handle_intent(UiIntent::ExtractTextExcerpt {
+        doc_id: valid_doc.id,
+        page_idx: 0,
+        selection_rect: NormRect::new(0.05, 0.03, 0.65, 0.12).unwrap(),
+        style: AnnotationStyle::Highlight {
+            color: AnnotationColor::Yellow,
+        },
+        add_to_mindmap: true,
+    });
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "text excerpt created on valid.pdf",
+        |c| c.state.snapshot().cards.len() == 1,
+    );
+
+    // Close the document tab -> destroys backend parser instance and evicts all tile cache bytes.
+    ctrl.handle_intent(UiIntent::CloseDocumentTab(valid_doc.id));
+    assert!(ctrl.open_doc_tabs.is_empty());
+    assert!(ctrl.active_doc_id.is_none());
+    assert!(!ctrl.doc_page_metrics.contains_key(&valid_doc.id));
+    assert!(!ctrl.doc_page_sizes_pt.contains_key(&valid_doc.id));
+
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "CloseDocumentTab releases backend parser and CPU tile cache",
+        |c| c.docs.open_document_count() == 0 && c.docs.cache_bytes() == 0,
+    );
+
+    // DB documents and cards remain completely intact (and page_count == 2 persisted to SQLite).
+    assert_eq!(ctrl.state.snapshot().documents.len(), 2);
+    assert_eq!(ctrl.state.snapshot().cards.len(), 1);
+    ctrl.flush_storage().unwrap();
+    let db_path = vault_dir.join(".glossgraph").join("glossgraph.db");
+    let reader = StorageEngine::open(&db_path).unwrap();
+    let persisted = reader.load_snapshot().unwrap();
+    assert_eq!(persisted.documents.len(), 2);
+    assert_eq!(persisted.documents[&valid_doc.id].page_count, 2);
+    assert_eq!(persisted.cards.len(), 1);
+}
+
+#[test]
+fn e2e_locate_anchor_in_mindmap_expands_collapsed_ancestors_and_handles_unmapped_card() {
+    let temp = TempDirGuard::new("locate-anchor-mindmap");
+    let data_dir = temp.path.join("workspace_data");
+    let pdf_path = temp.path.join("locate_test.pdf");
+    fs::write(
+        &pdf_path,
+        create_minimal_test_pdf(&["GlossGraph Locate Anchor Figure Page"]),
+    )
+    .unwrap();
+
+    let mut ctrl = AppController::open_with_debounce(&data_dir, 25).unwrap();
+    ctrl.open_pdf_path(&pdf_path);
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "open locate_test.pdf",
+        |c| c.state.snapshot().documents.len() == 1 && c.pending_page_texture.is_some(),
+    );
+    let doc_id = ctrl.active_doc_id.unwrap();
+    ctrl.pending_page_texture.take();
+
+    // 1. Create a parent node and a child region excerpt card nested under it.
+    ctrl.handle_intent(UiIntent::CreateStandaloneCard {
+        title_or_excerpt: "父级主题节点".to_owned(),
+        parent_node_id: None,
+    });
+    let parent_node_id = ctrl.selected_node_id.unwrap();
+
+    ctrl.handle_intent(UiIntent::CropRegionExcerpt {
+        doc_id,
+        page_idx: 0,
+        norm_rect: NormRect::new(0.10, 0.05, 0.40, 0.18).unwrap(),
+        caption: "子节点截图摘录".to_owned(),
+        add_to_mindmap: true,
+    });
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "child region excerpt created under parent",
+        |c| c.state.snapshot().cards.len() == 2 && c.state.snapshot().anchors.len() == 1,
+    );
+
+    let anchor_id = *ctrl.state.snapshot().anchors.keys().next().unwrap();
+    let card_id = ctrl.state.card_for_anchor(anchor_id).unwrap().id;
+    let child_node_id = ctrl.state.nodes_for_card(card_id)[0].id;
+    assert_eq!(
+        ctrl.state.snapshot().mindmap_nodes[&child_node_id].parent_id,
+        Some(parent_node_id)
+    );
+
+    // 2. Collapse parent node, then send UiIntent::LocateAnchorInMindMap { anchor_id }.
+    ctrl.handle_intent(UiIntent::ToggleMindMapNodeCollapse {
+        node_id: parent_node_id,
+    });
+    assert!(ctrl.state.snapshot().mindmap_nodes[&parent_node_id].collapsed);
+
+    ctrl.selected_node_id = None;
+    ctrl.focus_mindmap_node_request = None;
+    ctrl.focus_sidebar_card_request = None;
+
+    ctrl.handle_intent(UiIntent::LocateAnchorInMindMap { anchor_id });
+    assert!(
+        !ctrl.state.snapshot().mindmap_nodes[&parent_node_id].collapsed,
+        "LocateAnchorInMindMap must auto-expand collapsed ancestors"
+    );
+    assert_eq!(ctrl.selected_node_id, Some(child_node_id));
+    assert_eq!(ctrl.focus_mindmap_node_request, Some(child_node_id));
+    assert_eq!(ctrl.focus_sidebar_card_request, None);
+
+    // 3. Remove the child node from mindmap -> LocateAnchorInMindMap falls back to sidebar card + Chinese Toast.
+    ctrl.handle_intent(UiIntent::RemoveMindMapNode {
+        node_id: child_node_id,
+        reparent_children: true,
+    });
+    ctrl.focus_mindmap_node_request = None;
+    ctrl.focus_sidebar_card_request = None;
+    ctrl.status_message = None;
+
+    ctrl.handle_intent(UiIntent::LocateAnchorInMindMap { anchor_id });
+    assert_eq!(ctrl.selected_node_id, None);
+    assert_eq!(ctrl.focus_mindmap_node_request, None);
+    assert_eq!(ctrl.focus_sidebar_card_request, Some(card_id));
+    assert!(
+        ctrl.status_message
+            .as_deref()
+            .is_some_and(|s| s.contains("已移出脑图")),
+        "expected non-blocking Chinese Toast containing '已移出脑图', got {:?}",
+        ctrl.status_message
     );
 }

@@ -193,9 +193,9 @@ fn render_selected_region_popover(
     region_screen: egui::Rect,
     vm: &UiViewModel<'_>,
     intents: &mut Vec<UiIntent>,
-) {
+) -> bool {
     let Some(card) = vm.snapshot.cards.values().find(|c| c.has_anchor(anchor.id)) else {
-        return;
+        return false;
     };
 
     let active_color = match &anchor.payload {
@@ -211,14 +211,8 @@ fn render_selected_region_popover(
     let pos = position_popover_outside_rect(region_screen, est_size, bound, VIEWPORT_CLAMP_MARGIN);
     let safe_bound = clamp_to_viewport(bound, ctx.content_rect(), VIEWPORT_CLAMP_MARGIN);
 
-    let mapped_node_id = vm
-        .snapshot
-        .mindmap_nodes
-        .values()
-        .find(|n| n.card_id == card.id)
-        .map(|n| n.id);
-
-    egui::Area::new(area_id)
+    let mut interacted = false;
+    let area_resp = egui::Area::new(area_id)
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
         .constrain_to(safe_bound)
@@ -257,6 +251,7 @@ fn render_selected_region_popover(
                             ))
                             .clicked()
                         {
+                            interacted = true;
                             intents.push(UiIntent::SetCardsColor {
                                 card_ids: vec![card.id],
                                 color,
@@ -266,15 +261,15 @@ fn render_selected_region_popover(
 
                     ui.label(egui::RichText::new("·").color(theme::TEXT_TERTIARY));
 
-                    if let Some(node_id) = mapped_node_id {
-                        if ui
-                            .small_button("定位脑图")
-                            .on_hover_text("在脑图中居中高亮对应卡片节点")
-                            .clicked()
-                        {
-                            intents.push(UiIntent::ExpandMindMapPath { node_id });
-                            intents.push(UiIntent::SelectMindMapNode(node_id));
-                        }
+                    if ui
+                        .small_button("定位脑图")
+                        .on_hover_text("在脑图中居中高亮对应卡片节点")
+                        .clicked()
+                    {
+                        interacted = true;
+                        intents.push(UiIntent::LocateAnchorInMindMap {
+                            anchor_id: anchor.id,
+                        });
                     }
 
                     let del_btn = egui::Button::new(
@@ -288,11 +283,17 @@ fn render_selected_region_popover(
                         .on_hover_text("彻底删除卡片、脑图节点、文档锚点与双链（可 Ctrl+Z 撤销）")
                         .clicked()
                     {
+                        interacted = true;
                         intents.push(UiIntent::DeleteCardPermanently { card_id: card.id });
                     }
                 });
             });
         });
+
+    let pointer_in_area = ctx
+        .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
+        .is_some_and(|p| area_resp.response.rect.contains(p));
+    interacted || area_resp.response.hovered() || area_resp.response.clicked() || pointer_in_area
 }
 
 fn render_selection_popover(
@@ -303,7 +304,7 @@ fn render_selection_popover(
     selected_card_id: Option<gloss_core::CardId>,
     local: &mut UiLocalState,
     intents: &mut Vec<UiIntent>,
-) {
+) -> bool {
     let area_id = egui::Id::unique("reader_selection_popover");
     let bound = safe_pane_bound(pane_rect, ctx.content_rect());
     let est_size = ctx
@@ -315,6 +316,7 @@ fn render_selection_popover(
     let pos = position_popover_outside_rect(target_rect, est_size, bound, VIEWPORT_CLAMP_MARGIN);
     let safe_bound = clamp_to_viewport(bound, ctx.content_rect(), VIEWPORT_CLAMP_MARGIN);
 
+    let mut interacted = false;
     let area_resp = egui::Area::new(area_id)
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
@@ -353,18 +355,25 @@ fn render_selection_popover(
                             .on_hover_text(theme::annotation_color_name_zh(color))
                             .clicked()
                         {
+                            interacted = true;
                             local.annotation_color = color;
                         }
                     }
 
                     ui.add_space(theme::SPACE_XS);
-                    ui.checkbox(&mut local.auto_add_to_mindmap, "入脑图");
+                    if ui
+                        .checkbox(&mut local.auto_add_to_mindmap, "入脑图")
+                        .changed()
+                    {
+                        interacted = true;
+                    }
 
                     if ui
                         .small_button("×")
                         .on_hover_text("取消选区 (Esc)")
                         .clicked()
                     {
+                        interacted = true;
                         local.pending_reader_selection = None;
                     }
                 });
@@ -372,6 +381,7 @@ fn render_selection_popover(
                 // Row 2: Compact action buttons
                 ui.horizontal(|ui| {
                     if ui.small_button("高亮 (H)").clicked() {
+                        interacted = true;
                         intents.push(UiIntent::ExtractTextExcerpt {
                             doc_id: sel.doc_id,
                             page_idx: sel.page_idx,
@@ -384,6 +394,7 @@ fn render_selection_popover(
                         local.pending_reader_selection = None;
                     }
                     if ui.small_button("下划线 (U)").clicked() {
+                        interacted = true;
                         intents.push(UiIntent::ExtractTextExcerpt {
                             doc_id: sel.doc_id,
                             page_idx: sel.page_idx,
@@ -396,6 +407,7 @@ fn render_selection_popover(
                         local.pending_reader_selection = None;
                     }
                     if ui.small_button("截图 (R)").clicked() {
+                        interacted = true;
                         let caption = local.region_caption_draft.trim().to_owned();
                         intents.push(UiIntent::CropRegionExcerpt {
                             doc_id: sel.doc_id,
@@ -413,6 +425,7 @@ fn render_selection_popover(
                             .on_hover_text("将选区文本设为当前选中节点标题")
                             .clicked()
                         {
+                            interacted = true;
                             intents.push(UiIntent::ExtractTextAsNodeTitle {
                                 doc_id: sel.doc_id,
                                 page_idx: sel.page_idx,
@@ -425,11 +438,14 @@ fn render_selection_popover(
                 });
 
                 // Row 3: Slim optional region caption
-                ui.add(
+                let edit_resp = ui.add(
                     egui::TextEdit::singleline(&mut local.region_caption_draft)
                         .desired_width(216.0)
                         .hint_text("截图说明（可选）"),
                 );
+                if edit_resp.has_focus() || edit_resp.clicked() {
+                    interacted = true;
+                }
             });
         });
 
@@ -439,6 +455,11 @@ fn render_selection_popover(
             local.pending_reader_selection = None;
         }
     }
+
+    let pointer_in_area = ctx
+        .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
+        .is_some_and(|p| area_resp.response.rect.contains(p));
+    interacted || area_resp.response.hovered() || area_resp.response.clicked() || pointer_in_area
 }
 
 fn render_reader_micro_pill(
@@ -792,6 +813,7 @@ pub fn render_reader_pane(
 
     let mut any_anchor_hit = false;
     let mut any_resize_handle_hit = false;
+    let mut pending_blank_deselect = false;
 
     let mut scroll_area = egui::ScrollArea::both()
         .id_salt(("reader_page_scroll", doc.id))
@@ -1086,17 +1108,18 @@ pub fn render_reader_pane(
 
                 if response.clicked() && !handle_interacted {
                     if let Some(click_pos) = response.interact_pointer_pos() {
-                        if let Some(anchor_id) =
-                            hit_test_anchor(&page_anchors, canvas_rect, click_pos)
-                        {
-                            any_anchor_hit = true;
-                            local.selected_anchor_id = Some(anchor_id);
-                            local.pending_reader_selection = None;
-                            local.inspector_open = true;
-                            intents.push(UiIntent::SelectAnchor(anchor_id));
-                        } else {
-                            local.selected_anchor_id = None;
-                            local.pending_reader_selection = None;
+                        if !point_hits_popover(click_pos) {
+                            if let Some(anchor_id) =
+                                hit_test_anchor(&page_anchors, canvas_rect, click_pos)
+                            {
+                                any_anchor_hit = true;
+                                local.selected_anchor_id = Some(anchor_id);
+                                local.pending_reader_selection = None;
+                                local.inspector_open = true;
+                                intents.push(UiIntent::SelectAnchor(anchor_id));
+                            } else {
+                                pending_blank_deselect = true;
+                            }
                         }
                     }
                 }
@@ -1128,6 +1151,38 @@ pub fn render_reader_pane(
         })
         .inner;
 
+    // Render interactive popovers BEFORE any blank-click deselect so clicks inside the popover
+    // (「定位脑图」, color dots, 「彻底删除」) always run and are never swallowed.
+    let mut popover_interacted = false;
+    if let Some(sel) = local.pending_reader_selection {
+        popover_interacted |= render_selection_popover(
+            &ctx,
+            pane_rect,
+            sel,
+            pending_selection_screen_rect,
+            vm.selected_card_id,
+            local,
+            intents,
+        );
+    } else if local.active_region_resize.is_none() && local.selected_anchor_id.is_some() {
+        if let Some((focused_anchor, region_screen)) = focused_region_overlay {
+            popover_interacted |= render_selected_region_popover(
+                &ctx,
+                pane_rect,
+                focused_anchor,
+                region_screen,
+                vm,
+                intents,
+            );
+        }
+    }
+
+    let release_hits_popover = latest_pos_opt.is_some_and(point_hits_popover);
+    if pending_blank_deselect && !popover_interacted && !release_hits_popover {
+        local.selected_anchor_id = None;
+        local.pending_reader_selection = None;
+    }
+
     if primary_released {
         if let (Some(down_pos), Some(release_pos)) =
             (local.reader_pointer_down_pos.take(), latest_pos_opt)
@@ -1137,6 +1192,7 @@ pub fn render_reader_pane(
             if pane_rect.contains(release_pos)
                 && !any_anchor_hit
                 && !any_resize_handle_hit
+                && !popover_interacted
                 && !hit_popover
                 && displacement < BLANK_CLICK_MAX_DISPLACEMENT_PT
             {
@@ -1158,29 +1214,6 @@ pub fn render_reader_pane(
         local,
         intents,
     );
-
-    if let Some(sel) = local.pending_reader_selection {
-        render_selection_popover(
-            &ctx,
-            pane_rect,
-            sel,
-            pending_selection_screen_rect,
-            vm.selected_card_id,
-            local,
-            intents,
-        );
-    } else if local.active_region_resize.is_none() && local.selected_anchor_id.is_some() {
-        if let Some((focused_anchor, region_screen)) = focused_region_overlay {
-            render_selected_region_popover(
-                &ctx,
-                pane_rect,
-                focused_anchor,
-                region_screen,
-                vm,
-                intents,
-            );
-        }
-    }
 
     render_reader_micro_pill(&ctx, pane_rect, vm, doc.page_count, intents);
 }
@@ -1288,6 +1321,7 @@ mod tests {
             forest: &forest,
             link_index: &links,
             active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
             active_page_idx: 0,
             active_page_size_pt: Some([595.0, 842.0]),
             active_doc_page_sizes_pt: &page_sizes,
@@ -1305,6 +1339,7 @@ mod tests {
             selected_card_id: None,
             selected_node_id: None,
             focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
             can_undo: false,
             can_redo: false,
             backend_status: "hayro",
@@ -1390,6 +1425,181 @@ mod tests {
         assert!(
             local.pending_reader_selection.is_none(),
             "single-clicking blank reader space must clear pending_reader_selection"
+        );
+    }
+
+    #[test]
+    fn reader_popover_click_takes_priority_over_blank_click_and_emits_locate_anchor_in_mindmap() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let mut state = WorkspaceState::new();
+        let doc_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "定位脑图浮层测试".to_owned(),
+                file_path: "/tmp/locate.pdf".to_owned(),
+                relative_path: Some("locate.pdf".to_owned()),
+                format: DocumentFormat::Pdf,
+                page_count: 1,
+                fingerprint: DocumentFingerprint {
+                    file_size: 128,
+                    head_tail_blake3: "locate_hash".to_owned(),
+                },
+                now_ms: 1,
+            })
+            .unwrap();
+        let doc_id = match &doc_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+        // Intentionally create an unmapped card (`mindmap: None`) to verify 「定位脑图」 is ALWAYS
+        // shown and emits `LocateAnchorInMindMap` even when the card is not on the mind map.
+        let reg_ev = state
+            .apply(Command::CreateRegionExcerpt {
+                doc_id,
+                page_idx: 0,
+                norm_rect: NormRect::new(0.2, 0.3, 0.3, 0.15).unwrap(),
+                image_blob_hash: "blob_locate".to_owned(),
+                caption: "架构图".to_owned(),
+                note_markdown: String::new(),
+                mindmap: None,
+                now_ms: 2,
+            })
+            .unwrap();
+        let anchor_id = match &reg_ev[0] {
+            DomainEvent::AnchorCreated(a) => a.id,
+            _ => unreachable!(),
+        };
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let page_sizes = [[595.0, 842.0]];
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
+            active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &page_sizes,
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: Some(anchor_id),
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let mut local = UiLocalState::new();
+        local.selected_anchor_id = Some(anchor_id);
+
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(600.0, 800.0),
+        ));
+
+        // Warm-up frames so the popover area rect is laid out in egui memory
+        for step in 0..2 {
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect,
+                    time: Some(0.1 + step as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut intents = Vec::new();
+                    render_reader_pane(ui, &vm, &mut local, &mut intents);
+                },
+            );
+            out.drop_without_applying_deltas();
+        }
+
+        let popover_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("reader_selected_region_popover")))
+            .expect("selected region popover must be rendered");
+
+        // Probe across the popover horizontal strip to locate and click the 「定位脑图」 button
+        let mut emitted_locate = false;
+        let click_y = popover_rect.center().y;
+        for step in 0..16 {
+            let t = 0.35 + (step as f32) * 0.04;
+            let click_pos = egui::pos2(
+                popover_rect.min.x + popover_rect.width() * t.clamp(0.05, 0.95),
+                click_y,
+            );
+            let mut click_intents = Vec::new();
+            let press = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect,
+                    time: Some(0.3 + step as f64 * 0.1),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    render_reader_pane(ui, &vm, &mut local, &mut click_intents);
+                },
+            );
+            press.drop_without_applying_deltas();
+
+            let release = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect,
+                    time: Some(0.32 + step as f64 * 0.1),
+                    events: vec![egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    render_reader_pane(ui, &vm, &mut local, &mut click_intents);
+                },
+            );
+            release.drop_without_applying_deltas();
+
+            assert_eq!(
+                local.selected_anchor_id,
+                Some(anchor_id),
+                "clicking inside the popover must NEVER be swallowed by blank-click deselect"
+            );
+            if click_intents.contains(&UiIntent::LocateAnchorInMindMap { anchor_id }) {
+                emitted_locate = true;
+                break;
+            }
+        }
+
+        assert!(
+            emitted_locate,
+            "clicking 「定位脑图」 inside the popover must emit UiIntent::LocateAnchorInMindMap"
         );
     }
 }

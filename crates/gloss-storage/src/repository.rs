@@ -476,6 +476,11 @@ fn apply_single_event(
             )?;
             stmt.execute(params![new_path, new_relative_path, doc_id.to_string()])?;
         }
+        DomainEvent::DocumentMetadataUpdated { doc_id, page_count } => {
+            let mut stmt =
+                tx.prepare_cached("UPDATE documents SET page_count = ?1 WHERE id = ?2")?;
+            stmt.execute(params![i64::from(*page_count), doc_id.to_string()])?;
+        }
         DomainEvent::DocumentRemoved(doc_id) => {
             {
                 let mut select_stmt = tx.prepare_cached(

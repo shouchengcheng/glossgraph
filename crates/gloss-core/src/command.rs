@@ -38,6 +38,10 @@ pub enum Command {
         #[serde(default)]
         new_relative_path: Option<String>,
     },
+    UpdateDocumentMetadata {
+        doc_id: DocumentId,
+        page_count: u32,
+    },
     RemoveDocument {
         doc_id: DocumentId,
     },
@@ -187,6 +191,10 @@ pub enum DomainEvent {
         new_path: String,
         #[serde(default)]
         new_relative_path: Option<String>,
+    },
+    DocumentMetadataUpdated {
+        doc_id: DocumentId,
+        page_count: u32,
     },
     DocumentRemoved(DocumentId),
     AnchorCreated(Anchor),

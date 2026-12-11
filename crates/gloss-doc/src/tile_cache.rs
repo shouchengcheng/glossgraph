@@ -119,6 +119,11 @@ impl TileCache {
         self.current_bytes = self.current_bytes.saturating_sub(freed);
     }
 
+    /// Alias for [`Self::invalidate_doc`] that immediately evicts all cached tiles for `doc_id`.
+    pub fn evict_document(&mut self, doc_id: DocumentId) {
+        self.invalidate_doc(doc_id);
+    }
+
     /// Clears all entries from the cache.
     pub fn clear(&mut self) {
         self.lru.clear();

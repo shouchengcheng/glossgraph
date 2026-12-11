@@ -3,17 +3,23 @@
 //! Alt-drag link creation, inline title editing, and 60FPS smooth camera focus.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Instant;
 
 use gloss_core::{AnnotationColor, CardId, MindMapNodeId};
+use gloss_graph::{
+    compute_locate_node_plan, cubic_bezier_aabb_intersects_viewport,
+    rect_intersects_world_viewport, NodeSize, INFINITE_CANVAS_MAX_ZOOM, INFINITE_CANVAS_MIN_ZOOM,
+};
 
 use crate::markdown_view;
 use crate::theme;
 use crate::view_model::{
     clamp_to_viewport, compute_fit_to_view_camera, compute_mindmap_card_body_size,
-    compute_mindmap_image_size, compute_mindmap_node_size, compute_mindmap_note_box_extra_height,
-    eval_cubic_bezier, hit_test_marquee_nodes, node_focus_pulse_intensity,
-    point_to_cubic_bezier_dist_sq, screen_to_world, truncate_preview, world_to_screen,
-    ActiveBatchDrag, ActiveNodeDrag, UiIntent, UiLocalState, UiViewModel, VIEWPORT_CLAMP_MARGIN,
+    compute_mindmap_image_size, compute_mindmap_node_size, compute_mindmap_node_total_size,
+    compute_mindmap_note_box_extra_height, eval_cubic_bezier, hit_test_marquee_nodes,
+    mindmap_node_pulse_intensity, node_focus_pulse_intensity, point_to_cubic_bezier_dist_sq,
+    screen_to_world, truncate_preview, world_to_screen, ActiveBatchDrag, ActiveNodeDrag, UiIntent,
+    UiLocalState, UiViewModel, VIEWPORT_CLAMP_MARGIN,
 };
 
 /// World-space card width matching `gloss_graph::LayoutConfig::default().node_width`.
@@ -626,6 +632,55 @@ pub fn render_mindmap_pane(
 
     let ctx = canvas_ui.ctx().clone();
     let now_secs = ctx.input(|i| i.time);
+    let now_instant = Instant::now();
+
+    // Handle external locate-node request BEFORE hoist scoping so exiting hoist takes effect
+    // immediately on this frame and centers the target node with zoom restoration + pulse halo.
+    if vm.focus_mindmap_node_request != local.last_handled_focus_node {
+        local.last_handled_focus_node = vm.focus_mindmap_node_request;
+        if let Some(target_id) = vm.focus_mindmap_node_request {
+            if let Some(node) = vm.snapshot.mindmap_nodes.get(&target_id) {
+                let (w, h) = match vm.snapshot.cards.get(&node.card_id) {
+                    Some(card) => {
+                        let region_size_px = vm
+                            .card_region_textures
+                            .get(&node.card_id)
+                            .map(|t| t.size_px);
+                        let card_note_collapsed =
+                            local.hidden_note_card_ids.contains(&node.card_id);
+                        compute_mindmap_node_total_size(
+                            card,
+                            region_size_px,
+                            local.show_node_notes,
+                            card_note_collapsed,
+                        )
+                    }
+                    None => (NODE_WIDTH, NODE_HEIGHT),
+                };
+                if let Some(plan) = compute_locate_node_plan(
+                    vm.snapshot,
+                    vm.forest,
+                    target_id,
+                    local.hoist_root_node_id,
+                    NodeSize::new(w, h),
+                    canvas_rect.width(),
+                    canvas_rect.height(),
+                    local.canvas_zoom,
+                ) {
+                    if plan.should_exit_hoist {
+                        local.hoist_root_node_id = None;
+                    }
+                    local.canvas_zoom = plan.target_zoom;
+                    local.pan_offset = egui::vec2(plan.target_pan_x, plan.target_pan_y);
+                    local.camera_focus_target = None;
+                    local.mindmap_node_pulse = Some((target_id, now_instant));
+                    local.node_focus_pulse = Some((target_id, now_secs));
+                    local.selected_node_ids.clear();
+                    local.selected_node_ids.insert(target_id);
+                }
+            }
+        }
+    }
 
     // Scoped visibility for Hoist mode
     let active_hoist = local
@@ -656,25 +711,6 @@ pub fn render_mindmap_pane(
         local.pending_fit_to_view = false;
     }
 
-    // Handle external smooth focus request (e.g. clicking PDF anchor -> expand & locate)
-    if vm.focus_mindmap_node_request != local.last_handled_focus_node {
-        local.last_handled_focus_node = vm.focus_mindmap_node_request;
-        if let Some(target_id) = vm.focus_mindmap_node_request {
-            if let Some(node) = vm.snapshot.mindmap_nodes.get(&target_id) {
-                let z = if local.canvas_zoom.is_finite() && local.canvas_zoom > 1.0e-4 {
-                    local.canvas_zoom
-                } else {
-                    1.0
-                };
-                local.camera_focus_target =
-                    Some(center_pan_for_node(canvas_rect, node.x, node.y, z));
-                local.node_focus_pulse = Some((target_id, now_secs));
-                local.selected_node_ids.clear();
-                local.selected_node_ids.insert(target_id);
-            }
-        }
-    }
-
     // Smooth 60FPS camera focus interpolation
     if let Some(target_pan) = local.camera_focus_target {
         let diff = target_pan - local.pan_offset;
@@ -687,10 +723,15 @@ pub fn render_mindmap_pane(
         }
     }
 
-    // Expire completed node focus pulse
+    // Expire completed node focus pulses
     if let Some((pulse_id, _)) = local.node_focus_pulse {
         if node_focus_pulse_intensity(local.node_focus_pulse, pulse_id, now_secs) <= 0.0 {
             local.node_focus_pulse = None;
+        }
+    }
+    if let Some((pulse_id, _)) = local.mindmap_node_pulse {
+        if mindmap_node_pulse_intensity(local.mindmap_node_pulse, pulse_id, now_instant) <= 0.0 {
+            local.mindmap_node_pulse = None;
         }
     }
 
@@ -698,25 +739,32 @@ pub fn render_mindmap_pane(
     painter.rect_filled(canvas_rect, 0.0, theme::SURFACE_CANVAS);
 
     let safe_zoom = if local.canvas_zoom.is_finite() && local.canvas_zoom > 1.0e-4 {
-        local.canvas_zoom
+        local
+            .canvas_zoom
+            .clamp(INFINITE_CANVAS_MIN_ZOOM, INFINITE_CANVAS_MAX_ZOOM)
     } else {
         1.0
     };
 
-    // Subtle 8pt-aligned spatial reference grid
-    let grid_step = (theme::SPACE_2XL * safe_zoom).max(theme::SPACE_LG);
-    let offset_x = local.pan_offset.x.rem_euclid(grid_step);
-    let offset_y = local.pan_offset.y.rem_euclid(grid_step);
-    let grid_stroke = egui::Stroke::new(1.0, theme::GRID_HAIRLINE);
-    let mut gx = canvas_rect.min.x + offset_x;
-    while gx < canvas_rect.max.x {
-        painter.vline(gx, canvas_rect.y_range(), grid_stroke);
-        gx += grid_step;
+    // Subtle procedural screen-space modulo dot grid (zero extra VRAM, adaptive step at low zoom)
+    let mut dot_step = theme::SPACE_2XL * safe_zoom;
+    while dot_step < 14.0 {
+        dot_step *= 2.0;
     }
+    while dot_step > 64.0 {
+        dot_step *= 0.5;
+    }
+    let offset_x = local.pan_offset.x.rem_euclid(dot_step);
+    let offset_y = local.pan_offset.y.rem_euclid(dot_step);
+    let dot_radius = (1.15 * safe_zoom.sqrt()).clamp(0.9, 1.8);
     let mut gy = canvas_rect.min.y + offset_y;
     while gy < canvas_rect.max.y {
-        painter.hline(canvas_rect.x_range(), gy, grid_stroke);
-        gy += grid_step;
+        let mut gx = canvas_rect.min.x + offset_x;
+        while gx < canvas_rect.max.x {
+            painter.circle_filled(egui::pos2(gx, gy), dot_radius, theme::BORDER_SUBTLE);
+            gx += dot_step;
+        }
+        gy += dot_step;
     }
 
     let pointer_in_canvas = canvas_ui.rect_contains_pointer(canvas_rect);
@@ -757,7 +805,8 @@ pub fn render_mindmap_pane(
         if let Some(factor) = zoom_factor {
             let cursor = hover_pos.unwrap_or_else(|| canvas_rect.center());
             let old_zoom = safe_zoom;
-            let new_zoom = (old_zoom * factor).clamp(0.25, 3.0);
+            let new_zoom =
+                (old_zoom * factor).clamp(INFINITE_CANVAS_MIN_ZOOM, INFINITE_CANVAS_MAX_ZOOM);
             let (wx, wy) = screen_to_world(canvas_rect.min, local.pan_offset, old_zoom, cursor);
             local.canvas_zoom = new_zoom;
             local.pan_offset = cursor - canvas_rect.min - egui::vec2(wx, wy) * new_zoom;
@@ -798,11 +847,15 @@ pub fn render_mindmap_pane(
     }
 
     let zoom = if local.canvas_zoom.is_finite() && local.canvas_zoom > 1.0e-4 {
-        local.canvas_zoom
+        local
+            .canvas_zoom
+            .clamp(INFINITE_CANVAS_MIN_ZOOM, INFINITE_CANVAS_MAX_ZOOM)
     } else {
         1.0
     };
     let origin = canvas_rect.min;
+    let (vp_min_x, vp_min_y) = screen_to_world(origin, local.pan_offset, zoom, canvas_rect.min);
+    let (vp_max_x, vp_max_y) = screen_to_world(origin, local.pan_offset, zoom, canvas_rect.max);
 
     // Plain Left-Drag on empty canvas -> Marquee Multi-Selection
     if !space_held && no_node_drag {
@@ -889,17 +942,21 @@ pub fn render_mindmap_pane(
 
         let (parent_w, parent_h) = node_world_size(vm, parent.card_id);
         let (_, child_h) = node_world_size(vm, child.card_id);
-        let p_start = world_to_screen(
-            origin,
-            local.pan_offset,
-            zoom,
-            px + parent_w,
-            py + parent_h * 0.5,
-        );
-        let p_end = world_to_screen(origin, local.pan_offset, zoom, cx, cy + child_h * 0.5);
-        let handle_dx = ((p_end.x - p_start.x).abs() * 0.5).max(theme::SPACE_2XL * zoom);
-        let c1 = egui::pos2(p_start.x + handle_dx, p_start.y);
-        let c2 = egui::pos2(p_end.x - handle_dx, p_end.y);
+        let w_start = (px + parent_w, py + parent_h * 0.5);
+        let w_end = (cx, cy + child_h * 0.5);
+        let w_handle_dx = ((w_end.0 - w_start.0).abs() * 0.5).max(theme::SPACE_2XL);
+        let w_c1 = (w_start.0 + w_handle_dx, w_start.1);
+        let w_c2 = (w_end.0 - w_handle_dx, w_end.1);
+        if !cubic_bezier_aabb_intersects_viewport(
+            w_start, w_c1, w_c2, w_end, vp_min_x, vp_min_y, vp_max_x, vp_max_y,
+        ) {
+            continue;
+        }
+
+        let p_start = world_to_screen(origin, local.pan_offset, zoom, w_start.0, w_start.1);
+        let p_end = world_to_screen(origin, local.pan_offset, zoom, w_end.0, w_end.1);
+        let c1 = world_to_screen(origin, local.pan_offset, zoom, w_c1.0, w_c1.1);
+        let c2 = world_to_screen(origin, local.pan_offset, zoom, w_c2.0, w_c2.1);
 
         canvas_ui
             .painter()
@@ -983,6 +1040,15 @@ pub fn render_mindmap_pane(
                 dy + dst_h * 0.5,
             );
             let pts = link_bezier_points(p_start, p_end, zoom);
+            let w_p0 = screen_to_world(origin, local.pan_offset, zoom, pts[0]);
+            let w_p1 = screen_to_world(origin, local.pan_offset, zoom, pts[1]);
+            let w_p2 = screen_to_world(origin, local.pan_offset, zoom, pts[2]);
+            let w_p3 = screen_to_world(origin, local.pan_offset, zoom, pts[3]);
+            if !cubic_bezier_aabb_intersects_viewport(
+                w_p0, w_p1, w_p2, w_p3, vp_min_x, vp_min_y, vp_max_x, vp_max_y,
+            ) {
+                continue;
+            }
             let sampled = sample_cubic_bezier(pts, LINK_BEZIER_SAMPLES);
             canvas_ui.painter().extend(egui::Shape::dashed_line(
                 &sampled,
@@ -1090,13 +1156,26 @@ pub fn render_mindmap_pane(
             local.active_batch_drag.as_ref(),
         );
         let (nw, nh) = node_world_size(vm, node.card_id);
+        let extra_note_h = card.map_or(0.0, |c| {
+            let collapsed = local.hidden_note_card_ids.contains(&node.card_id);
+            compute_mindmap_note_box_extra_height(c, nw, local.show_node_notes, collapsed)
+        });
+        if !rect_intersects_world_viewport(
+            wx,
+            wy,
+            nw,
+            nh + extra_note_h,
+            vp_min_x,
+            vp_min_y,
+            vp_max_x,
+            vp_max_y,
+        ) {
+            continue;
+        }
+
         let min_screen = world_to_screen(origin, local.pan_offset, zoom, wx, wy);
         let node_size = egui::vec2(nw * zoom, nh * zoom);
         let node_rect = egui::Rect::from_min_size(min_screen, node_size);
-
-        if !node_rect.intersects(canvas_rect) {
-            continue;
-        }
 
         let is_selected =
             vm.selected_node_id == Some(node.id) || local.selected_node_ids.contains(&node.id);
@@ -1122,8 +1201,11 @@ pub fn render_mindmap_pane(
             frame_hovered_node = Some(node.id);
         }
 
-        // Node focus pulse glow
-        let pulse = node_focus_pulse_intensity(local.node_focus_pulse, node.id, now_secs);
+        // Node focus pulse glow (1200ms decaying halo)
+        let pulse =
+            mindmap_node_pulse_intensity(local.mindmap_node_pulse, node.id, now_instant).max(
+                node_focus_pulse_intensity(local.node_focus_pulse, node.id, now_secs),
+            );
         if pulse > 0.0 {
             ctx.request_repaint();
             let halo_expand = theme::SPACE_XS + (1.0 - pulse) * theme::SPACE_SM;
@@ -1836,4 +1918,173 @@ pub fn render_mindmap_pane(
     }
 
     render_canvas_bottom_pill(&ctx, canvas_rect, vm, local, intents);
+}
+
+#[cfg(test)]
+mod tests {
+    use gloss_core::{Command, DomainEvent, MindMapInsertSpec, WorkspaceState};
+    use gloss_graph::{ForestIndex, LinkIndex, LOCATE_NODE_RESTORE_ZOOM};
+
+    use super::*;
+
+    #[test]
+    fn infinite_canvas_locate_node_centers_exits_hoist_restores_zoom_and_pulses() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let mut state = WorkspaceState::new();
+        let ev_root = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "根节点".to_owned(),
+                note_markdown: String::new(),
+                tags: Vec::new(),
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: None,
+                    x: 0.0,
+                    y: 0.0,
+                }),
+                now_ms: 1,
+            })
+            .unwrap();
+        let root_id = match &ev_root[1] {
+            DomainEvent::MindMapNodeCreated(n) => n.id,
+            _ => unreachable!(),
+        };
+
+        let ev_branch_a = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "分支A".to_owned(),
+                note_markdown: String::new(),
+                tags: Vec::new(),
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: Some(root_id),
+                    x: 320.0,
+                    y: -200.0,
+                }),
+                now_ms: 2,
+            })
+            .unwrap();
+        let branch_a_id = match &ev_branch_a[1] {
+            DomainEvent::MindMapNodeCreated(n) => n.id,
+            _ => unreachable!(),
+        };
+
+        // Far-off node in unbounded negative/positive world space
+        let ev_target = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "远处目标节点".to_owned(),
+                note_markdown: String::new(),
+                tags: Vec::new(),
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: Some(root_id),
+                    x: -2400.0,
+                    y: 1850.0,
+                }),
+                now_ms: 3,
+            })
+            .unwrap();
+        let target_card_id = match &ev_target[0] {
+            DomainEvent::CardCreated(c) => c.id,
+            _ => unreachable!(),
+        };
+        let target_id = match &ev_target[1] {
+            DomainEvent::MindMapNodeCreated(n) => n.id,
+            _ => unreachable!(),
+        };
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = HashMap::new();
+        let empty_doc_exists = HashMap::new();
+        let empty_page_tex = HashMap::new();
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: None,
+            open_doc_tabs: &[],
+            active_page_idx: 0,
+            active_page_size_pt: None,
+            active_doc_page_sizes_pt: &[],
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: Some(target_card_id),
+            selected_node_id: Some(target_id),
+            focus_mindmap_node_request: Some(target_id),
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let mut local = UiLocalState::new();
+        // Start hoisted on unrelated branch_a and zoomed way out to 0.35 (< 0.8)
+        local.hoist_root_node_id = Some(branch_a_id);
+        local.canvas_zoom = 0.35;
+
+        let canvas_w = 800.0;
+        let canvas_h = 600.0;
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(canvas_w, canvas_h),
+        ));
+        let mut intents = Vec::new();
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ui| {
+                render_mindmap_pane(ui, &vm, &mut local, &mut intents);
+            },
+        );
+        out.drop_without_applying_deltas();
+
+        assert!(
+            local.hoist_root_node_id.is_none(),
+            "locating a node outside the hoisted branch must automatically exit hoist mode"
+        );
+        assert!(
+            (local.canvas_zoom - LOCATE_NODE_RESTORE_ZOOM).abs() < 1e-5,
+            "zoom < 0.8 must be restored to 1.0, got {}",
+            local.canvas_zoom
+        );
+        assert!(
+            local
+                .mindmap_node_pulse
+                .is_some_and(|(id, _)| id == target_id),
+            "locating a node must trigger mindmap_node_pulse for target_id"
+        );
+
+        // Verify the target node's world center projects directly to canvas center
+        let target_card = state.snapshot().cards.get(&target_card_id).unwrap();
+        let (w, h) =
+            compute_mindmap_node_total_size(target_card, None, local.show_node_notes, false);
+        let projected_center = world_to_screen(
+            egui::pos2(0.0, 0.0),
+            local.pan_offset,
+            local.canvas_zoom,
+            -2400.0 + w * 0.5,
+            1850.0 + h * 0.5,
+        );
+        assert!(
+            (projected_center.x - canvas_w * 0.5).abs() < 1.0
+                && (projected_center.y - canvas_h * 0.5).abs() < 1.0,
+            "target node must be centered in canvas ({}, {}), got {projected_center:?}",
+            canvas_w * 0.5,
+            canvas_h * 0.5
+        );
+    }
 }

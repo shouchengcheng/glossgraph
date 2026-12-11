@@ -2319,3 +2319,68 @@ fn upgrades_v3_sqlite_file_on_disk_to_v4_preserving_and_backfilling_format() {
         assert_eq!(reloaded.documents[&doc_id].format, expected_format);
     }
 }
+
+#[test]
+fn lazy_document_zero_pages_and_metadata_update_persists_across_reopen() {
+    let dir = TempDbDir::new("lazy_doc_metadata");
+    let db_path = dir.path("workspace.db");
+
+    let mut state = WorkspaceState::new();
+    let reg_events = state
+        .apply(Command::RegisterDocument {
+            doc_id: None,
+            title: "Lazy Book".to_string(),
+            file_path: "/vault/lazy_book.pdf".to_string(),
+            relative_path: Some("lazy_book.pdf".to_string()),
+            format: DocumentFormat::Pdf,
+            page_count: 0,
+            fingerprint: sample_fingerprint("lazy_book"),
+            now_ms: 1_000,
+        })
+        .unwrap();
+    let doc_id = match &reg_events[0] {
+        DomainEvent::DocumentRegistered(doc) => {
+            assert_eq!(doc.page_count, 0);
+            doc.id
+        }
+        other => panic!("unexpected event: {other:?}"),
+    };
+
+    {
+        let mut engine = StorageEngine::open(&db_path).unwrap();
+        engine.apply_events_sync(&reg_events).unwrap();
+    }
+
+    // Reopen after initial lazy registration and verify page_count == 0 persisted cleanly.
+    {
+        let reopened = StorageEngine::open(&db_path).unwrap();
+        let loaded = reopened.load_snapshot().unwrap();
+        assert_eq!(&loaded, state.snapshot());
+        assert_eq!(loaded.documents[&doc_id].page_count, 0);
+    }
+
+    // Update document metadata once PDF is lazily opened and verify persistence across reopen.
+    let update_events = state
+        .apply(Command::UpdateDocumentMetadata {
+            doc_id,
+            page_count: 42,
+        })
+        .unwrap();
+    assert_eq!(
+        update_events,
+        vec![DomainEvent::DocumentMetadataUpdated {
+            doc_id,
+            page_count: 42,
+        }]
+    );
+
+    {
+        let mut engine = StorageEngine::open(&db_path).unwrap();
+        engine.apply_events_sync(&update_events).unwrap();
+    }
+
+    let reopened = StorageEngine::open(&db_path).unwrap();
+    let loaded = reopened.load_snapshot().unwrap();
+    assert_eq!(&loaded, state.snapshot());
+    assert_eq!(loaded.documents[&doc_id].page_count, 42);
+}

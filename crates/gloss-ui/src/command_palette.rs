@@ -1,6 +1,6 @@
 //! Centered floating Cmd/Ctrl+K Command Palette & in-memory card/backlink quick launcher.
 
-use gloss_core::{Card, Document, WorkspaceSnapshot};
+use gloss_core::{fuzzy_match_query, Card, Document, WorkspaceSnapshot};
 
 use crate::theme;
 use crate::view_model::{
@@ -12,6 +12,9 @@ pub const MAX_PALETTE_DOCUMENTS: usize = 12;
 
 /// Maximum number of card entries displayed concurrently inside the Command Palette.
 pub const MAX_PALETTE_CARDS: usize = 12;
+
+/// Maximum fraction of viewport height the Command Palette is allowed to occupy.
+pub const COMMAND_PALETTE_MAX_HEIGHT_RATIO: f32 = 0.60;
 
 /// Built-in workspace command action inside the Command Palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,12 +29,31 @@ pub enum BuiltinPaletteAction {
 }
 
 /// Metadata for a filtered built-in command entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuiltinPaletteCommand {
     pub action: BuiltinPaletteAction,
     pub label: &'static str,
     pub shortcut_hint: &'static str,
     pub enabled: bool,
+    pub score: u32,
+    pub label_indices: Vec<u32>,
+}
+
+/// Fuzzy-matched document entry with relevance score and matched `char` indices into `doc.title`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchedPaletteDocument<'a> {
+    pub doc: &'a Document,
+    pub score: u32,
+    pub title_indices: Vec<u32>,
+}
+
+/// Fuzzy-matched card entry with relevance score and matched `char` indices into its display label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchedPaletteCard<'a> {
+    pub card: &'a Card,
+    pub score: u32,
+    pub display_label: String,
+    pub label_indices: Vec<u32>,
 }
 
 const ALL_BUILTIN_COMMANDS: &[(BuiltinPaletteAction, &str, &str)] = &[
@@ -52,89 +74,299 @@ const ALL_BUILTIN_COMMANDS: &[(BuiltinPaletteAction, &str, &str)] = &[
     (BuiltinPaletteAction::Redo, "重做", "Ctrl+Shift+Z"),
 ];
 
-/// Filters built-in Chinese workspace commands by case-insensitive substring match.
+/// Builds an [`egui::text::LayoutJob`] that highlights characters at `matched_char_indices`
+/// using `theme::ACCENT` and renders all other characters with `base_color`.
+#[must_use]
+pub fn build_highlighted_layout_job(
+    text: &str,
+    matched_char_indices: &[u32],
+    suffix: Option<&str>,
+    base_color: egui::Color32,
+    font_size: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let normal_fmt = egui::TextFormat::simple(egui::FontId::proportional(font_size), base_color);
+    let highlight_fmt =
+        egui::TextFormat::simple(egui::FontId::proportional(font_size), theme::ACCENT);
+
+    let mut run = String::new();
+    let mut run_highlighted = false;
+    let mut match_cursor = 0usize;
+
+    for (char_idx, ch) in text.chars().enumerate() {
+        while match_cursor < matched_char_indices.len()
+            && (matched_char_indices[match_cursor] as usize) < char_idx
+        {
+            match_cursor += 1;
+        }
+        let is_hit = match_cursor < matched_char_indices.len()
+            && (matched_char_indices[match_cursor] as usize) == char_idx;
+
+        if run.is_empty() {
+            run_highlighted = is_hit;
+        } else if is_hit != run_highlighted {
+            job.append(
+                &run,
+                0.0,
+                if run_highlighted {
+                    highlight_fmt.clone()
+                } else {
+                    normal_fmt.clone()
+                },
+            );
+            run.clear();
+            run_highlighted = is_hit;
+        }
+        run.push(ch);
+    }
+
+    if !run.is_empty() {
+        job.append(
+            &run,
+            0.0,
+            if run_highlighted {
+                highlight_fmt
+            } else {
+                normal_fmt
+            },
+        );
+    }
+
+    if let Some(extra) = suffix {
+        if !extra.is_empty() {
+            job.append(
+                extra,
+                0.0,
+                egui::TextFormat::simple(
+                    egui::FontId::proportional(font_size),
+                    theme::TEXT_SECONDARY,
+                ),
+            );
+        }
+    }
+
+    job
+}
+
+/// Computes `(desired_palette_height, max_scroll_height)` dynamically from visible section count
+/// and total result items, strictly capped at `viewport_height * 0.60`.
+#[must_use]
+pub fn compute_command_palette_heights(
+    viewport_height: f32,
+    visible_sections: usize,
+    total_items: usize,
+) -> (f32, f32) {
+    let safe_vh = if viewport_height.is_finite() && viewport_height > 0.0 {
+        viewport_height
+    } else {
+        600.0
+    };
+    let cap_total_h = (safe_vh * COMMAND_PALETTE_MAX_HEIGHT_RATIO).max(1.0);
+    let max_scroll_h = (safe_vh * COMMAND_PALETTE_MAX_HEIGHT_RATIO - 96.0).max(96.0);
+    let header_chrome_h = 72.0;
+    let desired_list_h = if total_items == 0 {
+        32.0
+    } else {
+        (visible_sections as f32) * 22.0
+            + (total_items as f32) * 28.0
+            + (visible_sections.saturating_sub(1) as f32) * theme::SPACE_XS
+    };
+    let desired_total_h = (header_chrome_h + desired_list_h).min(cap_total_h);
+    (desired_total_h, max_scroll_h)
+}
+
+/// Filters and ranks built-in Chinese workspace commands using pure-Rust fuzzy matching.
 #[must_use]
 pub fn filter_builtin_commands(
     query: &str,
     can_undo: bool,
     can_redo: bool,
 ) -> Vec<BuiltinPaletteCommand> {
-    let q = query.trim().to_lowercase();
-    ALL_BUILTIN_COMMANDS
+    let mut ranked: Vec<(usize, BuiltinPaletteCommand)> = ALL_BUILTIN_COMMANDS
         .iter()
-        .filter_map(|&(action, label, shortcut_hint)| {
-            if !q.is_empty()
-                && !label.to_lowercase().contains(&q)
-                && !shortcut_hint.to_lowercase().contains(&q)
-            {
-                return None;
-            }
+        .enumerate()
+        .filter_map(|(orig_idx, &(action, label, shortcut_hint))| {
+            let label_match = fuzzy_match_query(query, label);
+            let hint_match = if shortcut_hint.is_empty() {
+                None
+            } else {
+                fuzzy_match_query(query, shortcut_hint)
+            };
+            let best_score = match (&label_match, &hint_match) {
+                (Some(a), Some(b)) => a.score.max(b.score),
+                (Some(a), None) => a.score,
+                (None, Some(b)) => b.score,
+                (None, None) => return None,
+            };
             let enabled = match action {
                 BuiltinPaletteAction::Undo => can_undo,
                 BuiltinPaletteAction::Redo => can_redo,
                 _ => true,
             };
-            Some(BuiltinPaletteCommand {
-                action,
-                label,
-                shortcut_hint,
-                enabled,
-            })
+            Some((
+                orig_idx,
+                BuiltinPaletteCommand {
+                    action,
+                    label,
+                    shortcut_hint,
+                    enabled,
+                    score: best_score,
+                    label_indices: label_match.map(|m| m.indices).unwrap_or_default(),
+                },
+            ))
         })
-        .collect()
+        .collect();
+
+    ranked.sort_by(|a, b| b.1.score.cmp(&a.1.score).then_with(|| a.0.cmp(&b.0)));
+    ranked.into_iter().map(|(_, cmd)| cmd).collect()
 }
 
-/// Filters indexed workspace documents in `snapshot` by title, relative path, file path, or format badge.
+/// Filters and ranks indexed workspace documents using pure-Rust fuzzy matching, returning
+/// relevance scores and matched character indices for `doc.title`.
+#[must_use]
+pub fn filter_palette_documents_fuzzy<'a>(
+    snapshot: &'a WorkspaceSnapshot,
+    query: &str,
+    limit: usize,
+) -> Vec<MatchedPaletteDocument<'a>> {
+    let mut docs: Vec<MatchedPaletteDocument<'a>> = snapshot
+        .documents
+        .values()
+        .filter_map(|doc| {
+            let title_match = fuzzy_match_query(query, &doc.title);
+            let rel_match = doc
+                .relative_path
+                .as_deref()
+                .and_then(|p| fuzzy_match_query(query, p));
+            let path_match = fuzzy_match_query(query, &doc.file_path);
+            let badge_match = fuzzy_match_query(query, doc.format.badge_label());
+
+            let best_score = [
+                title_match.as_ref().map(|m| {
+                    if m.score > 0 {
+                        m.score.saturating_add(32)
+                    } else {
+                        0
+                    }
+                }),
+                rel_match.as_ref().map(|m| m.score),
+                path_match.as_ref().map(|m| m.score),
+                badge_match.as_ref().map(|m| m.score),
+            ]
+            .into_iter()
+            .flatten()
+            .max()?;
+
+            Some(MatchedPaletteDocument {
+                doc,
+                score: best_score,
+                title_indices: title_match.map(|m| m.indices).unwrap_or_default(),
+            })
+        })
+        .collect();
+
+    docs.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.doc.title.cmp(&b.doc.title))
+            .then_with(|| a.doc.id.cmp(&b.doc.id))
+    });
+    docs.truncate(limit);
+    docs
+}
+
+/// Filters indexed workspace documents in `snapshot` by fuzzy match on title, path, or format badge.
 #[must_use]
 pub fn filter_palette_documents<'a>(
     snapshot: &'a WorkspaceSnapshot,
     query: &str,
     limit: usize,
 ) -> Vec<&'a Document> {
-    let q = query.trim().to_lowercase();
-    let mut docs: Vec<&Document> = snapshot
-        .documents
-        .values()
-        .filter(|doc| {
-            if q.is_empty() {
-                return true;
-            }
-            doc.title.to_lowercase().contains(&q)
-                || doc
-                    .relative_path
-                    .as_deref()
-                    .is_some_and(|p| p.to_lowercase().contains(&q))
-                || doc.file_path.to_lowercase().contains(&q)
-                || doc.format.badge_label().to_lowercase().contains(&q)
-        })
-        .collect();
-    docs.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));
-    docs.truncate(limit);
-    docs
+    filter_palette_documents_fuzzy(snapshot, query, limit)
+        .into_iter()
+        .map(|m| m.doc)
+        .collect()
 }
 
-/// Filters in-memory cards in `snapshot` by excerpt, Markdown note, or tags (no disk/FTS5 I/O).
+fn format_card_palette_label(card: &Card) -> String {
+    match card.custom_title_trimmed() {
+        Some(custom) => format!("{} {}", card.seq_label(), truncate_preview(custom, 24)),
+        None => {
+            let excerpt = truncate_preview(&card.excerpt_text, 24);
+            if excerpt.is_empty() {
+                card.display_label()
+            } else {
+                format!("{} {}", card.seq_label(), excerpt)
+            }
+        }
+    }
+}
+
+/// Filters and ranks in-memory cards using pure-Rust fuzzy matching across sequence label,
+/// display label, excerpt, Markdown note, and tags (zero disk/FTS5 I/O).
+#[must_use]
+pub fn filter_palette_cards_fuzzy<'a>(
+    snapshot: &'a WorkspaceSnapshot,
+    query: &str,
+    limit: usize,
+) -> Vec<MatchedPaletteCard<'a>> {
+    let mut cards: Vec<MatchedPaletteCard<'a>> = snapshot
+        .cards
+        .values()
+        .filter_map(|card| {
+            let display_label = format_card_palette_label(card);
+            let display_match = fuzzy_match_query(query, &display_label);
+            let seq_match = fuzzy_match_query(query, &card.seq_label());
+            let raw_display_match = fuzzy_match_query(query, &card.display_label());
+            let excerpt_match = fuzzy_match_query(query, &card.excerpt_text);
+            let note_match = fuzzy_match_query(query, &card.note_markdown);
+            let best_tag_score = card
+                .tags
+                .iter()
+                .filter_map(|t| fuzzy_match_query(query, t).map(|m| m.score))
+                .max();
+
+            let best_score = [
+                display_match.as_ref().map(|m| m.score),
+                seq_match.as_ref().map(|m| m.score),
+                raw_display_match.as_ref().map(|m| m.score),
+                excerpt_match.as_ref().map(|m| m.score),
+                note_match.as_ref().map(|m| m.score),
+                best_tag_score,
+            ]
+            .into_iter()
+            .flatten()
+            .max()?;
+
+            Some(MatchedPaletteCard {
+                card,
+                score: best_score,
+                display_label,
+                label_indices: display_match.map(|m| m.indices).unwrap_or_default(),
+            })
+        })
+        .collect();
+
+    cards.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.card.updated_at_ms.cmp(&a.card.updated_at_ms))
+            .then_with(|| a.card.id.cmp(&b.card.id))
+    });
+    cards.truncate(limit);
+    cards
+}
+
+/// Filters in-memory cards in `snapshot` by fuzzy match (no disk/FTS5 I/O).
 #[must_use]
 pub fn filter_palette_cards<'a>(
     snapshot: &'a WorkspaceSnapshot,
     query: &str,
     limit: usize,
 ) -> Vec<&'a Card> {
-    let q = query.trim().to_lowercase();
-    snapshot
-        .cards
-        .values()
-        .filter(|card| {
-            if q.is_empty() {
-                return true;
-            }
-            card.display_label().to_lowercase().contains(&q)
-                || card.seq_label().to_lowercase().contains(&q)
-                || card.excerpt_text.to_lowercase().contains(&q)
-                || card.note_markdown.to_lowercase().contains(&q)
-                || card.tags.iter().any(|t| t.to_lowercase().contains(&q))
-        })
-        .take(limit)
+    filter_palette_cards_fuzzy(snapshot, query, limit)
+        .into_iter()
+        .map(|m| m.card)
         .collect()
 }
 
@@ -188,14 +420,18 @@ pub fn render_command_palette(
         return;
     }
 
-    let documents = filter_palette_documents(
+    let documents = filter_palette_documents_fuzzy(
         vm.snapshot,
         &local.command_palette_query,
         MAX_PALETTE_DOCUMENTS,
     );
-    let cards = filter_palette_cards(vm.snapshot, &local.command_palette_query, MAX_PALETTE_CARDS);
+    let cards =
+        filter_palette_cards_fuzzy(vm.snapshot, &local.command_palette_query, MAX_PALETTE_CARDS);
     let commands = filter_builtin_commands(&local.command_palette_query, vm.can_undo, vm.can_redo);
     let total_items = documents.len() + cards.len() + commands.len();
+    let visible_sections = usize::from(!documents.is_empty())
+        + usize::from(!cards.is_empty())
+        + usize::from(!commands.is_empty());
 
     if total_items == 0 {
         local.command_palette_selected_idx = 0;
@@ -246,12 +482,12 @@ pub fn render_command_palette(
     if enter_pressed && total_items > 0 {
         let idx = local.command_palette_selected_idx;
         if idx < documents.len() {
-            let doc = documents[idx];
+            let doc = documents[idx].doc;
             intents.push(UiIntent::SelectDocument(doc.id));
             local.command_palette_open = false;
             return;
         } else if idx < documents.len() + cards.len() {
-            let card = cards[idx - documents.len()];
+            let card = cards[idx - documents.len()].card;
             if shift_held {
                 if let Some(source_id) = vm.selected_card_id.filter(|&sid| sid != card.id) {
                     intents.push(UiIntent::CreateCardLink {
@@ -266,7 +502,7 @@ pub fn render_command_palette(
             select_card_from_palette(card, vm, local, intents);
             return;
         } else {
-            let cmd = commands[idx - documents.len() - cards.len()];
+            let cmd = &commands[idx - documents.len() - cards.len()];
             if cmd.enabled {
                 execute_builtin_action(cmd.action, local, intents);
                 return;
@@ -277,15 +513,14 @@ pub fn render_command_palette(
     let viewport = ctx.content_rect();
     let palette_w = (viewport.width() - theme::SPACE_XL).clamp(280.0, theme::COMMAND_PALETTE_WIDTH);
     let area_id = egui::Id::unique("gloss_command_palette");
-    let est_h = ctx
-        .memory(|m| m.area_rect(area_id))
-        .map_or(360.0, |r| r.height());
+    let (desired_h, max_scroll_h) =
+        compute_command_palette_heights(viewport.height(), visible_sections, total_items);
     let desired = egui::Rect::from_min_size(
         egui::pos2(
             viewport.center().x - palette_w * 0.5,
             viewport.min.y + theme::COMMAND_PALETTE_TOP_OFFSET,
         ),
-        egui::vec2(palette_w, est_h),
+        egui::vec2(palette_w, desired_h),
     );
     let clamped = clamp_to_viewport(desired, viewport, VIEWPORT_CLAMP_MARGIN);
     let safe_viewport = clamp_to_viewport(viewport, viewport, VIEWPORT_CLAMP_MARGIN);
@@ -319,7 +554,6 @@ pub fn render_command_palette(
                     ui.add_space(theme::SPACE_XS);
                     ui.add(egui::Separator::default().horizontal());
 
-                    let max_scroll_h = (safe_viewport.height() - 120.0).clamp(120.0, 320.0);
                     egui::ScrollArea::vertical()
                         .id_salt("gloss_command_palette_scroll")
                         .max_height(max_scroll_h)
@@ -330,7 +564,8 @@ pub fn render_command_palette(
                                     .size(theme::FONT_CAPTION)
                                     .color(theme::TEXT_TERTIARY),
                             );
-                            for (offset, doc) in documents.iter().enumerate() {
+                            for (offset, entry) in documents.iter().enumerate() {
+                                let doc = entry.doc;
                                 let is_selected = local.command_palette_selected_idx == offset;
                                 let path_ok = vm
                                     .doc_path_exists
@@ -355,20 +590,26 @@ pub fn render_command_palette(
                                             );
                                         });
 
-                                    let row_label = match doc
+                                    let (title_text, suffix_opt) = match doc
                                         .relative_path
                                         .as_deref()
                                         .filter(|p| !p.trim().is_empty())
                                     {
-                                        Some(rel) => format!(
-                                            "{}  ·  {}",
+                                        Some(rel) => (
                                             truncate_preview(&doc.title, 22),
-                                            truncate_preview(rel, 20)
+                                            Some(format!("  ·  {}", truncate_preview(rel, 20))),
                                         ),
-                                        None => truncate_preview(&doc.title, 32),
+                                        None => (truncate_preview(&doc.title, 32), None),
                                     };
+                                    let row_job = build_highlighted_layout_job(
+                                        &title_text,
+                                        &entry.title_indices,
+                                        suffix_opt.as_deref(),
+                                        theme::TEXT_PRIMARY,
+                                        theme::FONT_BODY,
+                                    );
                                     if ui
-                                        .add(egui::Button::selectable(is_selected, row_label))
+                                        .add(egui::Button::selectable(is_selected, row_job))
                                         .clicked()
                                     {
                                         intents.push(UiIntent::SelectDocument(doc.id));
@@ -393,30 +634,23 @@ pub fn render_command_palette(
                                     .size(theme::FONT_CAPTION)
                                     .color(theme::TEXT_TERTIARY),
                             );
-                            for (offset, card) in cards.iter().enumerate() {
+                            for (offset, entry) in cards.iter().enumerate() {
+                                let card = entry.card;
                                 let idx = documents.len() + offset;
                                 let is_selected = local.command_palette_selected_idx == idx;
                                 let in_deg = vm.link_index.in_degree(card.id);
-                                let title = match card.custom_title_trimmed() {
-                                    Some(custom) => format!(
-                                        "{} {}",
-                                        card.seq_label(),
-                                        truncate_preview(custom, 24)
-                                    ),
-                                    None => {
-                                        let excerpt = truncate_preview(&card.excerpt_text, 24);
-                                        if excerpt.is_empty() {
-                                            card.display_label()
-                                        } else {
-                                            format!("{} {}", card.seq_label(), excerpt)
-                                        }
-                                    }
-                                };
+                                let suffix = format!("  ·  {in_deg} 反链");
+                                let row_job = build_highlighted_layout_job(
+                                    &entry.display_label,
+                                    &entry.label_indices,
+                                    Some(&suffix),
+                                    theme::TEXT_PRIMARY,
+                                    theme::FONT_BODY,
+                                );
 
                                 ui.horizontal(|ui| {
-                                    let row_label = format!("{title}  ·  {in_deg} 反链");
                                     if ui
-                                        .add(egui::Button::selectable(is_selected, row_label))
+                                        .add(egui::Button::selectable(is_selected, row_job))
                                         .clicked()
                                     {
                                         select_card_from_palette(card, vm, local, intents);
@@ -452,14 +686,21 @@ pub fn render_command_palette(
                             for (offset, cmd) in commands.iter().enumerate() {
                                 let idx = documents.len() + cards.len() + offset;
                                 let is_selected = local.command_palette_selected_idx == idx;
-                                let label = if cmd.shortcut_hint.is_empty() {
-                                    cmd.label.to_owned()
+                                let suffix = if cmd.shortcut_hint.is_empty() {
+                                    None
                                 } else {
-                                    format!("{}   [{}]", cmd.label, cmd.shortcut_hint)
+                                    Some(format!("   [{}]", cmd.shortcut_hint))
                                 };
+                                let row_job = build_highlighted_layout_job(
+                                    cmd.label,
+                                    &cmd.label_indices,
+                                    suffix.as_deref(),
+                                    theme::TEXT_PRIMARY,
+                                    theme::FONT_BODY,
+                                );
                                 let resp = ui.add_enabled(
                                     cmd.enabled,
-                                    egui::Button::selectable(is_selected, label),
+                                    egui::Button::selectable(is_selected, row_job),
                                 );
                                 if resp.clicked() {
                                     execute_builtin_action(cmd.action, local, intents);
@@ -589,6 +830,7 @@ mod tests {
             forest: &forest,
             link_index: &links,
             active_doc_id: None,
+            open_doc_tabs: &[],
             active_page_idx: 0,
             active_page_size_pt: None,
             active_doc_page_sizes_pt: &[],
@@ -606,6 +848,7 @@ mod tests {
             selected_card_id: Some(card_a),
             selected_node_id: None,
             focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
             can_undo: false,
             can_redo: false,
             backend_status: "纯Rust回退",
@@ -714,6 +957,7 @@ mod tests {
             forest: &forest,
             link_index: &links,
             active_doc_id: None,
+            open_doc_tabs: &[],
             active_page_idx: 0,
             active_page_size_pt: None,
             active_doc_page_sizes_pt: &[],
@@ -731,6 +975,7 @@ mod tests {
             selected_card_id: None,
             selected_node_id: None,
             focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
             can_undo: false,
             can_redo: false,
             backend_status: "hayro",
@@ -769,6 +1014,169 @@ mod tests {
         assert!(
             intents.contains(&UiIntent::SelectDocument(epub_doc_id)),
             "pressing Enter on a document must emit SelectDocument, got {intents:?}"
+        );
+    }
+
+    #[test]
+    fn command_palette_fuzzy_matches_sorts_by_score_and_caps_height_at_60_percent_viewport() {
+        use gloss_core::{DocumentFingerprint, DocumentFormat};
+
+        let mut state = WorkspaceState::new();
+        let loose_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "p---x---d---y---f 参考手册".to_owned(),
+                file_path: "/vault/loose.pdf".to_owned(),
+                relative_path: Some("loose.pdf".to_owned()),
+                format: DocumentFormat::Pdf,
+                page_count: 10,
+                fingerprint: DocumentFingerprint {
+                    file_size: 100,
+                    head_tail_blake3: "h1".to_owned(),
+                },
+                now_ms: 1,
+            })
+            .unwrap();
+        let loose_doc_id = match &loose_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+        let exact_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "PDF 精读指南".to_owned(),
+                file_path: "/vault/pdf_guide.pdf".to_owned(),
+                relative_path: Some("pdf_guide.pdf".to_owned()),
+                format: DocumentFormat::Pdf,
+                page_count: 12,
+                fingerprint: DocumentFingerprint {
+                    file_size: 200,
+                    head_tail_blake3: "h2".to_owned(),
+                },
+                now_ms: 2,
+            })
+            .unwrap();
+        let exact_doc_id = match &exact_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+
+        // Add many cards so total results easily exceed compact viewport height
+        for i in 0..12 {
+            let _ = state
+                .apply(Command::CreateStandaloneCard {
+                    title_or_excerpt: format!("系统架构设计卡片 {i}"),
+                    note_markdown: "分布式共识与存储".to_owned(),
+                    tags: vec!["架构".to_owned()],
+                    mindmap: None,
+                    now_ms: 10 + i,
+                })
+                .unwrap();
+        }
+
+        // Tight match ("PDF 精读指南") must outrank loose skip-char match ("p---x---d---y---f")
+        let doc_hits =
+            filter_palette_documents_fuzzy(state.snapshot(), "pdf", MAX_PALETTE_DOCUMENTS);
+        assert_eq!(doc_hits.len(), 2);
+        assert_eq!(doc_hits[0].doc.id, exact_doc_id);
+        assert_eq!(doc_hits[1].doc.id, loose_doc_id);
+        assert!(doc_hits[0].score > doc_hits[1].score);
+        assert_eq!(doc_hits[0].title_indices, vec![0, 1, 2]);
+
+        // Skip-char CJK fuzzy match on cards and built-in commands
+        let cjk_cards = filter_palette_cards_fuzzy(state.snapshot(), "架卡", MAX_PALETTE_CARDS);
+        assert!(!cjk_cards.is_empty());
+        assert!(!cjk_cards[0].label_indices.is_empty());
+
+        let fuzzy_cmds = filter_builtin_commands("脑排", true, true);
+        assert_eq!(fuzzy_cmds.len(), 1);
+        assert_eq!(fuzzy_cmds[0].action, BuiltinPaletteAction::AutoLayout);
+        assert!(!fuzzy_cmds[0].label_indices.is_empty());
+
+        // Highlighted LayoutJob must paint matched runs using theme::ACCENT
+        let job = build_highlighted_layout_job(
+            "PDF 精读指南",
+            &doc_hits[0].title_indices,
+            Some("  ·  pdf_guide.pdf"),
+            theme::TEXT_PRIMARY,
+            theme::FONT_BODY,
+        );
+        assert!(
+            job.sections.iter().any(|s| s.format.color == theme::ACCENT),
+            "matched characters must be highlighted with theme::ACCENT"
+        );
+
+        // Dynamic height must strictly cap at 60% of viewport height
+        let compact_viewport_h = 500.0;
+        let (desired_h, max_scroll_h) = compute_command_palette_heights(compact_viewport_h, 3, 25);
+        assert!(
+            desired_h <= compact_viewport_h * COMMAND_PALETTE_MAX_HEIGHT_RATIO + 1e-4,
+            "desired palette height {desired_h} must not exceed 60% of viewport ({})",
+            compact_viewport_h * COMMAND_PALETTE_MAX_HEIGHT_RATIO
+        );
+        assert!((max_scroll_h - (compact_viewport_h * 0.60 - 96.0)).abs() < 1e-4);
+
+        // Render in headless egui context and verify rendered area stays within 60% viewport cap
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(exact_doc_id),
+            open_doc_tabs: &[exact_doc_id],
+            active_page_idx: 0,
+            active_page_size_pt: None,
+            active_doc_page_sizes_pt: &[],
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: true,
+            can_redo: true,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+        let mut local = UiLocalState::new();
+        local.command_palette_open = true;
+        let mut intents = Vec::new();
+        let out = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1000.0, compact_viewport_h),
+                )),
+                ..Default::default()
+            },
+            |ctx| render_command_palette(ctx, &vm, &mut local, &mut intents),
+        );
+        out.drop_without_applying_deltas();
+
+        let area_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("gloss_command_palette")))
+            .expect("command palette area must be recorded in egui memory");
+        assert!(
+            area_rect.height() <= compact_viewport_h * COMMAND_PALETTE_MAX_HEIGHT_RATIO + 2.0,
+            "rendered palette height {} must be capped near 60% of viewport ({})",
+            area_rect.height(),
+            compact_viewport_h * COMMAND_PALETTE_MAX_HEIGHT_RATIO
         );
     }
 }
