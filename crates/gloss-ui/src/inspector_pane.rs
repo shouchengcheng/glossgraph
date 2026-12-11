@@ -19,11 +19,14 @@ fn render_format_badge(ui: &mut egui::Ui, badge: &str) {
         .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
         .inner_margin(egui::Margin::symmetric(theme::SPACE_XS as i8, 1))
         .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(badge)
-                    .size(theme::FONT_CAPTION)
-                    .color(theme::ACCENT)
-                    .strong(),
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(badge)
+                        .size(theme::FONT_CAPTION)
+                        .color(theme::ACCENT)
+                        .strong(),
+                )
+                .selectable(false),
             );
         });
 }
@@ -78,88 +81,130 @@ fn render_documents_tab(
                 let path_ok = vm.doc_path_exists.get(&doc.id).copied().unwrap_or(true);
                 let (_, card_count) = count_document_associations(vm.snapshot, doc.id);
 
-                let frame = if is_active {
-                    theme::card_group_frame().stroke(egui::Stroke::new(1.5, theme::ACCENT))
-                } else {
-                    theme::card_group_frame()
-                };
-
-                frame.show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        render_format_badge(ui, doc.format.badge_label());
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(truncate_preview(&doc.title, 18))
-                                        .size(theme::FONT_BODY)
-                                        .color(theme::TEXT_PRIMARY)
-                                        .strong(),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text(format!("打开文档：{}", doc.file_path))
-                            .clicked()
-                            && !is_active
+                let inner = ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt(("inspector_doc_card", doc.id))
+                        .sense(egui::Sense::click()),
+                    |ui| {
+                        let mut prepared = theme::card_group_frame().begin(ui);
+                        let mut delete_hovered = false;
+                        let mut delete_clicked = false;
                         {
-                            intents.push(UiIntent::SelectDocument(doc.id));
-                        }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let del_btn = egui::Button::new(
-                                egui::RichText::new("删除")
-                                    .size(theme::FONT_CAPTION)
-                                    .color(theme::STATUS_DANGER),
-                            )
-                            .small();
-                            if ui
-                                .add(del_btn)
-                                .on_hover_text("移除文档记录（可选将原文件移入回收目录）")
-                                .clicked()
-                            {
-                                local.doc_library_open = true;
-                                local.pending_delete_doc_id = Some(doc.id);
-                                local.delete_doc_move_to_trash = false;
-                            }
-                            if is_active {
-                                ui.label(
-                                    egui::RichText::new("当前")
-                                        .size(theme::FONT_CAPTION)
-                                        .color(theme::ACCENT),
+                            let ui = &mut prepared.content_ui;
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                render_format_badge(ui, doc.format.badge_label());
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(truncate_preview(&doc.title, 18))
+                                            .size(theme::FONT_BODY)
+                                            .color(theme::TEXT_PRIMARY)
+                                            .strong(),
+                                    )
+                                    .selectable(false),
                                 );
-                            }
-                        });
-                    });
 
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} 页 · {} 张卡片",
-                                doc.page_count, card_count
-                            ))
-                            .size(theme::FONT_CAPTION)
-                            .color(theme::TEXT_SECONDARY),
-                        );
-                        if !path_ok {
-                            ui.label(
-                                egui::RichText::new("缺失")
-                                    .size(theme::FONT_CAPTION)
-                                    .color(theme::STATUS_WARNING),
-                            );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let del_btn = egui::Button::new(
+                                            egui::RichText::new("删除")
+                                                .size(theme::FONT_CAPTION)
+                                                .color(theme::STATUS_DANGER),
+                                        )
+                                        .small();
+                                        let del_resp = ui.add(del_btn).on_hover_text(
+                                            "移除文档记录（可选将原文件移入回收目录）",
+                                        );
+                                        delete_hovered = del_resp.hovered();
+                                        if del_resp.clicked() {
+                                            delete_clicked = true;
+                                            local.doc_library_open = true;
+                                            local.pending_delete_doc_id = Some(doc.id);
+                                            local.delete_doc_move_to_trash = false;
+                                        }
+                                        if is_active {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new("当前")
+                                                        .size(theme::FONT_CAPTION)
+                                                        .color(theme::ACCENT),
+                                                )
+                                                .selectable(false),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "{} 页 · {} 张卡片",
+                                            doc.page_count, card_count
+                                        ))
+                                        .size(theme::FONT_CAPTION)
+                                        .color(theme::TEXT_SECONDARY),
+                                    )
+                                    .selectable(false),
+                                );
+                                if !path_ok {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new("缺失")
+                                                .size(theme::FONT_CAPTION)
+                                                .color(theme::STATUS_WARNING),
+                                        )
+                                        .selectable(false),
+                                    );
+                                }
+                                if let Some(rel) = doc
+                                    .relative_path
+                                    .as_deref()
+                                    .filter(|p| !p.trim().is_empty())
+                                {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(truncate_preview(rel, 24))
+                                                .size(theme::FONT_CAPTION)
+                                                .color(theme::TEXT_TERTIARY),
+                                        )
+                                        .selectable(false),
+                                    );
+                                }
+                            });
                         }
-                        if let Some(rel) = doc
-                            .relative_path
-                            .as_deref()
-                            .filter(|p| !p.trim().is_empty())
-                        {
-                            ui.label(
-                                egui::RichText::new(truncate_preview(rel, 24))
-                                    .size(theme::FONT_CAPTION)
-                                    .color(theme::TEXT_TERTIARY),
-                            );
+
+                        let card_rect =
+                            prepared.content_ui.min_rect() + prepared.frame.inner_margin;
+                        let card_hovered = ui.rect_contains_pointer(card_rect) && !delete_hovered;
+                        if card_hovered {
+                            prepared.frame.fill = theme::SURFACE_SECONDARY;
+                            prepared.frame.stroke = if is_active {
+                                egui::Stroke::new(1.5, theme::ACCENT)
+                            } else {
+                                egui::Stroke::new(1.0, theme::BORDER_STRONG)
+                            };
+                        } else if is_active {
+                            prepared.frame.stroke = egui::Stroke::new(1.5, theme::ACCENT);
                         }
-                    });
-                });
+                        prepared.end(ui);
+                        (delete_hovered, delete_clicked)
+                    },
+                );
+
+                let (delete_hovered, delete_clicked) = inner.inner;
+                let card_resp = inner.response;
+                if card_resp.hovered() && !delete_hovered {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    card_resp
+                        .clone()
+                        .on_hover_text(format!("打开文档：{}", doc.file_path));
+                }
+                if card_resp.clicked() && !delete_clicked && !delete_hovered && !is_active {
+                    intents.push(UiIntent::SelectDocument(doc.id));
+                }
                 ui.add_space(theme::SPACE_XS);
             }
         });
@@ -266,108 +311,157 @@ fn render_card_pool_tab(
                     .color
                     .map_or(theme::BORDER_STRONG, theme::annotation_stroke_color);
 
-                let frame = if is_selected {
-                    theme::card_group_frame().stroke(egui::Stroke::new(1.5, theme::ACCENT))
-                } else {
-                    theme::card_group_frame()
-                };
-
-                frame.show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let (dot_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(theme::SPACE_SM, theme::SPACE_SM),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter()
-                            .circle_filled(dot_rect.center(), theme::SPACE_XS, dot_color);
-
-                        let title = card_list_label(card, 20);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(title)
-                                        .size(theme::FONT_BODY)
-                                        .color(theme::TEXT_PRIMARY),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text("查看卡片详情")
-                            .clicked()
+                let inner = ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt(("inspector_card_pool_card", card.id))
+                        .sense(egui::Sense::click()),
+                    |ui| {
+                        let mut prepared = theme::card_group_frame().begin(ui);
+                        let mut action_hovered = false;
+                        let mut action_clicked = false;
                         {
-                            intents.push(UiIntent::SelectCard(card.id));
-                            local.inspector_tab = InspectorTab::Details;
-                        }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if on_map {
-                                ui.label(
-                                    egui::RichText::new("已入图")
-                                        .size(theme::FONT_CAPTION)
-                                        .color(theme::STATUS_SUCCESS),
+                            let ui = &mut prepared.content_ui;
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let (dot_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(theme::SPACE_SM, theme::SPACE_SM),
+                                    egui::Sense::empty(),
                                 );
-                            } else {
-                                ui.label(
-                                    egui::RichText::new("未入图")
-                                        .size(theme::FONT_CAPTION)
-                                        .color(theme::TEXT_TERTIARY),
+                                ui.painter().circle_filled(
+                                    dot_rect.center(),
+                                    theme::SPACE_XS,
+                                    dot_color,
+                                );
+
+                                let title = card_list_label(card, 20);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(title)
+                                            .size(theme::FONT_BODY)
+                                            .color(theme::TEXT_PRIMARY),
+                                    )
+                                    .selectable(false),
+                                );
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if on_map {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new("已入图")
+                                                        .size(theme::FONT_CAPTION)
+                                                        .color(theme::STATUS_SUCCESS),
+                                                )
+                                                .selectable(false),
+                                            );
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new("未入图")
+                                                        .size(theme::FONT_CAPTION)
+                                                        .color(theme::TEXT_TERTIARY),
+                                                )
+                                                .selectable(false),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+
+                            if let Some(region_tex) = vm.card_region_textures.get(&card.id) {
+                                ui.add_space(theme::SPACE_XS);
+                                let tex = egui::load::SizedTexture::new(
+                                    region_tex.texture_id,
+                                    egui::vec2(
+                                        region_tex.size_px[0].max(1) as f32,
+                                        region_tex.size_px[1].max(1) as f32,
+                                    ),
+                                );
+                                let max_w = ui.available_width().clamp(48.0, 120.0);
+                                ui.add(
+                                    egui::Image::from_texture(tex)
+                                        .max_size(egui::vec2(max_w, 56.0))
+                                        .corner_radius(theme::corner_sm()),
+                                );
+                            } else if card
+                                .anchor_id
+                                .and_then(|aid| vm.snapshot.anchors.get(&aid))
+                                .is_some_and(|a| matches!(a.payload, AnchorPayload::Region { .. }))
+                            {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new("区域截图卡片")
+                                            .size(theme::FONT_CAPTION)
+                                            .color(theme::TEXT_TERTIARY),
+                                    )
+                                    .selectable(false),
                                 );
                             }
-                        });
-                    });
 
-                    if let Some(region_tex) = vm.card_region_textures.get(&card.id) {
-                        ui.add_space(theme::SPACE_XS);
-                        let tex = egui::load::SizedTexture::new(
-                            region_tex.texture_id,
-                            egui::vec2(
-                                region_tex.size_px[0].max(1) as f32,
-                                region_tex.size_px[1].max(1) as f32,
-                            ),
-                        );
-                        let max_w = ui.available_width().clamp(48.0, 120.0);
-                        ui.add(
-                            egui::Image::from_texture(tex)
-                                .max_size(egui::vec2(max_w, 56.0))
-                                .corner_radius(theme::corner_sm()),
-                        );
-                    } else if card
-                        .anchor_id
-                        .and_then(|aid| vm.snapshot.anchors.get(&aid))
-                        .is_some_and(|a| matches!(a.payload, AnchorPayload::Region { .. }))
-                    {
-                        ui.label(
-                            egui::RichText::new("区域截图卡片")
-                                .size(theme::FONT_CAPTION)
-                                .color(theme::TEXT_TERTIARY),
-                        );
-                    }
-
-                    ui.add_space(theme::SPACE_XS);
-                    ui.horizontal(|ui| {
-                        if !on_map && ui.small_button("加入脑图").clicked() {
-                            intents.push(UiIntent::AddCardToMindMap {
-                                card_id: card.id,
-                                parent_id: vm.selected_node_id,
+                            ui.add_space(theme::SPACE_XS);
+                            ui.horizontal(|ui| {
+                                if !on_map {
+                                    let add_resp = ui.small_button("加入脑图");
+                                    if add_resp.hovered() {
+                                        action_hovered = true;
+                                    }
+                                    if add_resp.clicked() {
+                                        action_clicked = true;
+                                        intents.push(UiIntent::AddCardToMindMap {
+                                            card_id: card.id,
+                                            parent_id: vm.selected_node_id,
+                                        });
+                                    }
+                                }
+                                let del_btn = egui::Button::new(
+                                    egui::RichText::new("彻底删除")
+                                        .size(theme::FONT_CAPTION)
+                                        .color(theme::STATUS_DANGER),
+                                )
+                                .small();
+                                let del_resp = ui.add(del_btn).on_hover_text(
+                                    "彻底删除卡片、脑图节点、PDF 锚点与双链（可 Ctrl+Z 撤销）",
+                                );
+                                if del_resp.hovered() {
+                                    action_hovered = true;
+                                }
+                                if del_resp.clicked() {
+                                    action_clicked = true;
+                                    intents
+                                        .push(UiIntent::DeleteCardPermanently { card_id: card.id });
+                                }
                             });
                         }
-                        let del_btn = egui::Button::new(
-                            egui::RichText::new("彻底删除")
-                                .size(theme::FONT_CAPTION)
-                                .color(theme::STATUS_DANGER),
-                        )
-                        .small();
-                        if ui
-                            .add(del_btn)
-                            .on_hover_text(
-                                "彻底删除卡片、脑图节点、PDF 锚点与双链（可 Ctrl+Z 撤销）",
-                            )
-                            .clicked()
-                        {
-                            intents.push(UiIntent::DeleteCardPermanently { card_id: card.id });
+
+                        let card_rect =
+                            prepared.content_ui.min_rect() + prepared.frame.inner_margin;
+                        let card_hovered = ui.rect_contains_pointer(card_rect) && !action_hovered;
+                        if card_hovered {
+                            prepared.frame.fill = theme::SURFACE_SECONDARY;
+                            prepared.frame.stroke = if is_selected {
+                                egui::Stroke::new(1.5, theme::ACCENT)
+                            } else {
+                                egui::Stroke::new(1.0, theme::BORDER_STRONG)
+                            };
+                        } else if is_selected {
+                            prepared.frame.stroke = egui::Stroke::new(1.5, theme::ACCENT);
                         }
-                    });
-                });
+                        prepared.end(ui);
+                        (action_hovered, action_clicked)
+                    },
+                );
+
+                let (action_hovered, action_clicked) = inner.inner;
+                let card_resp = inner.response;
+                if card_resp.hovered() && !action_hovered {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    card_resp.clone().on_hover_text("查看卡片详情");
+                }
+                if card_resp.clicked() && !action_clicked && !action_hovered {
+                    intents.push(UiIntent::SelectCard(card.id));
+                    local.inspector_tab = InspectorTab::Details;
+                }
                 ui.add_space(theme::SPACE_XS);
             }
         });
@@ -989,4 +1083,411 @@ pub fn render_inspector_pane(
                 intents.push(UiIntent::DeleteCardPermanently { card_id: card.id });
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use gloss_core::{Command, DocumentFingerprint, DocumentFormat, DomainEvent, WorkspaceState};
+    use gloss_graph::{ForestIndex, LinkIndex};
+
+    use super::*;
+
+    fn collect_card_rects_and_text_centers(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> (Vec<egui::Rect>, Vec<(String, egui::Pos2)>) {
+        fn walk(
+            shape: &egui::Shape,
+            cards: &mut Vec<egui::Rect>,
+            texts: &mut Vec<(String, egui::Pos2)>,
+        ) {
+            match shape {
+                egui::Shape::Rect(r) => {
+                    if r.corner_radius == theme::corner_md()
+                        && r.fill == theme::SURFACE_ELEVATED
+                        && r.rect.width() > 150.0
+                    {
+                        cards.push(r.rect);
+                    }
+                }
+                egui::Shape::Text(t) => {
+                    let center = t.pos + t.galley.size() * 0.5;
+                    texts.push((t.galley.text().to_owned(), center));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, cards, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut cards = Vec::new();
+        let mut texts = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut cards, &mut texts);
+        }
+        cards.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+        (cards, texts)
+    }
+
+    fn simulate_click(
+        ctx: &egui::Context,
+        screen_rect: egui::Rect,
+        pos: egui::Pos2,
+        t_start: f64,
+        vm: &UiViewModel<'_>,
+        local: &mut UiLocalState,
+        shaper: &mut TextShaper,
+    ) -> Vec<UiIntent> {
+        let mut intents = Vec::new();
+        for (step, (pressed, t)) in [
+            (None, t_start),
+            (Some(true), t_start + 0.02),
+            (Some(false), t_start + 0.04),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let events = match pressed {
+                None => vec![egui::Event::PointerMoved(pos)],
+                Some(is_down) => {
+                    if step == 1 {
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed: is_down,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ]
+                    } else {
+                        vec![egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: is_down,
+                            modifiers: egui::Modifiers::NONE,
+                        }]
+                    }
+                }
+            };
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_inspector_pane(ui, vm, local, shaper, &mut intents);
+                    });
+                },
+            );
+            out.drop_without_applying_deltas();
+        }
+        intents
+    }
+
+    #[test]
+    fn documents_tab_full_card_click_switches_document_and_delete_button_is_isolated() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        theme::apply_theme(&ctx);
+
+        let mut state = WorkspaceState::new();
+        let ev1 = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "Alpha 文档".to_owned(),
+                file_path: "/tmp/alpha.pdf".to_owned(),
+                relative_path: Some("alpha.pdf".to_owned()),
+                format: DocumentFormat::Pdf,
+                page_count: 10,
+                fingerprint: DocumentFingerprint {
+                    file_size: 1024,
+                    head_tail_blake3: "alpha_hash".to_owned(),
+                },
+                now_ms: 1,
+            })
+            .unwrap();
+        let doc1_id = match &ev1[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+
+        let ev2 = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "Beta 文档".to_owned(),
+                file_path: "/tmp/beta.pdf".to_owned(),
+                relative_path: Some("sub/beta.pdf".to_owned()),
+                format: DocumentFormat::Pdf,
+                page_count: 24,
+                fingerprint: DocumentFingerprint {
+                    file_size: 2048,
+                    head_tail_blake3: "beta_hash".to_owned(),
+                },
+                now_ms: 2,
+            })
+            .unwrap();
+        let doc2_id = match &ev2[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_page_tex = HashMap::new();
+        let empty_region_tex = HashMap::new();
+        let empty_doc_exists = HashMap::new();
+        let open_tabs = [doc1_id];
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc1_id),
+            open_doc_tabs: &open_tabs,
+            active_page_idx: 0,
+            active_page_size_pt: None,
+            active_doc_page_sizes_pt: &[],
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let screen_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(360.0, 600.0));
+        let mut local = UiLocalState::new();
+        local.inspector_tab = InspectorTab::Documents;
+        let mut shaper = TextShaper::new();
+
+        // Warm-up frame to measure exact rendered card and button positions
+        let mut warm_intents = Vec::new();
+        let warm_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_inspector_pane(ui, &vm, &mut local, &mut shaper, &mut warm_intents);
+                });
+            },
+        );
+        let (card_rects, texts) = collect_card_rects_and_text_centers(&warm_out.shapes);
+        warm_out.drop_without_applying_deltas();
+        assert_eq!(card_rects.len(), 2, "expected 2 document cards");
+        let doc2_rect = card_rects[1];
+
+        // 1. Click on bottom-left metadata area (page count / blank padding, NOT the title)
+        let metadata_click_pos = egui::pos2(doc2_rect.min.x + 18.0, doc2_rect.max.y - 10.0);
+        let click_intents = simulate_click(
+            &ctx,
+            screen_rect,
+            metadata_click_pos,
+            0.2,
+            &vm,
+            &mut local,
+            &mut shaper,
+        );
+        assert!(
+            click_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::SelectDocument(id) if *id == doc2_id)),
+            "clicking bottom-left metadata area of inactive doc card must emit SelectDocument(doc2_id), got: {click_intents:?}"
+        );
+        assert_eq!(
+            local.pending_delete_doc_id, None,
+            "clicking card body must not open delete confirmation"
+        );
+
+        // 2. Click on the "删除" button inside doc2 card -> must ONLY open delete confirmation
+        let delete_btn_pos = texts
+            .iter()
+            .find(|(text, pos)| text == "删除" && doc2_rect.contains(*pos))
+            .map(|(_, pos)| *pos)
+            .expect("must find 删除 button inside doc2 card");
+        let delete_intents = simulate_click(
+            &ctx,
+            screen_rect,
+            delete_btn_pos,
+            0.5,
+            &vm,
+            &mut local,
+            &mut shaper,
+        );
+        assert_eq!(
+            local.pending_delete_doc_id,
+            Some(doc2_id),
+            "clicking 删除 button must set pending_delete_doc_id"
+        );
+        assert!(
+            !delete_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::SelectDocument(_))),
+            "clicking 删除 button must NEVER emit SelectDocument, got: {delete_intents:?}"
+        );
+    }
+
+    #[test]
+    fn card_pool_tab_full_card_click_opens_details_and_action_buttons_are_isolated() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        theme::apply_theme(&ctx);
+
+        let mut state = WorkspaceState::new();
+        let card_ev = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "卡片池整卡点击测试摘录".to_owned(),
+                note_markdown: String::new(),
+                tags: Vec::new(),
+                mindmap: None,
+                now_ms: 10,
+            })
+            .unwrap();
+        let card_id = match &card_ev[0] {
+            DomainEvent::CardCreated(c) => c.id,
+            _ => unreachable!(),
+        };
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_page_tex = HashMap::new();
+        let empty_region_tex = HashMap::new();
+        let empty_doc_exists = HashMap::new();
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: None,
+            open_doc_tabs: &[],
+            active_page_idx: 0,
+            active_page_size_pt: None,
+            active_doc_page_sizes_pt: &[],
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let screen_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(360.0, 600.0));
+        let mut local = UiLocalState::new();
+        local.inspector_tab = InspectorTab::CardPool;
+        let mut shaper = TextShaper::new();
+
+        // Warm-up frame
+        let mut warm_intents = Vec::new();
+        let warm_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_inspector_pane(ui, &vm, &mut local, &mut shaper, &mut warm_intents);
+                });
+            },
+        );
+        let (card_rects, texts) = collect_card_rects_and_text_centers(&warm_out.shapes);
+        warm_out.drop_without_applying_deltas();
+        assert_eq!(card_rects.len(), 1, "expected 1 card in card pool");
+        let card_rect = card_rects[0];
+
+        // 1. Click on the bottom-right blank body area (outside the title and outside action buttons)
+        let body_click_pos = egui::pos2(card_rect.max.x - 16.0, card_rect.max.y - 12.0);
+        let click_intents = simulate_click(
+            &ctx,
+            screen_rect,
+            body_click_pos,
+            0.2,
+            &vm,
+            &mut local,
+            &mut shaper,
+        );
+        assert!(
+            click_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::SelectCard(id) if *id == card_id)),
+            "clicking card body outside title must emit SelectCard(card_id), got: {click_intents:?}"
+        );
+        assert_eq!(
+            local.inspector_tab,
+            InspectorTab::Details,
+            "clicking card body must switch inspector_tab to Details"
+        );
+
+        // Switch back to CardPool tab to test "彻底删除" isolation
+        local.inspector_tab = InspectorTab::CardPool;
+        let del_btn_pos = texts
+            .iter()
+            .find(|(text, pos)| text == "彻底删除" && card_rect.contains(*pos))
+            .map(|(_, pos)| *pos)
+            .expect("must find 彻底删除 button inside card pool card");
+
+        let delete_intents = simulate_click(
+            &ctx,
+            screen_rect,
+            del_btn_pos,
+            0.5,
+            &vm,
+            &mut local,
+            &mut shaper,
+        );
+        assert!(
+            delete_intents.iter().any(|i| matches!(
+                i,
+                UiIntent::DeleteCardPermanently { card_id: cid } if *cid == card_id
+            )),
+            "clicking 彻底删除 must emit DeleteCardPermanently, got: {delete_intents:?}"
+        );
+        assert!(
+            !delete_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::SelectCard(_))),
+            "clicking 彻底删除 must NEVER emit SelectCard, got: {delete_intents:?}"
+        );
+        assert_eq!(
+            local.inspector_tab,
+            InspectorTab::CardPool,
+            "clicking 彻底删除 must not switch away from CardPool tab"
+        );
+    }
 }
