@@ -19,6 +19,7 @@ pub const SPACE_XL: f32 = 24.0;
 pub const SPACE_2XL: f32 = 32.0;
 
 pub const TOP_BAR_HEIGHT: f32 = 32.0;
+pub const INSPECTOR_WIDTH: f32 = 340.0;
 pub const POPOVER_OFFSET_Y: f32 = 12.0;
 pub const COMMAND_PALETTE_WIDTH: f32 = 480.0;
 pub const COMMAND_PALETTE_TOP_OFFSET: f32 = 64.0;

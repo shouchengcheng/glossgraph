@@ -12,6 +12,16 @@ use crate::view_model::{
     truncate_preview, CardPoolFilter, InspectorTab, UiIntent, UiLocalState, UiViewModel,
 };
 
+/// Computes the safe inner content width for a `theme::card_group_frame()` inside `ui`,
+/// deducting horizontal inner margin, worst-case active stroke (both sides), and safety slack
+/// so the frame can never create a width-growth feedback loop with its parent `ScrollArea`/`Panel`.
+fn card_frame_inner_width(ui: &egui::Ui, frame: &egui::Frame) -> f32 {
+    let outer_w = ui.available_width().max(120.0);
+    let margin_x = f32::from(frame.inner_margin.left) + f32::from(frame.inner_margin.right);
+    let stroke_and_slack = (frame.stroke.width.max(1.5) * 2.0) + 2.0;
+    (outer_w - margin_x - stroke_and_slack).max(80.0)
+}
+
 fn render_format_badge(ui: &mut egui::Ui, badge: &str) {
     egui::Frame::NONE
         .fill(theme::SURFACE_SECONDARY)
@@ -86,24 +96,17 @@ fn render_documents_tab(
                         .id_salt(("inspector_doc_card", doc.id))
                         .sense(egui::Sense::click()),
                     |ui| {
-                        let mut prepared = theme::card_group_frame().begin(ui);
+                        let frame = theme::card_group_frame();
+                        let inner_w = card_frame_inner_width(ui, &frame);
+                        let mut prepared = frame.begin(ui);
                         let mut delete_hovered = false;
                         let mut delete_clicked = false;
                         {
                             let ui = &mut prepared.content_ui;
-                            ui.set_width(ui.available_width());
+                            ui.set_max_width(inner_w);
+                            ui.set_width(inner_w);
                             ui.horizontal(|ui| {
                                 render_format_badge(ui, doc.format.badge_label());
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(truncate_preview(&doc.title, 18))
-                                            .size(theme::FONT_BODY)
-                                            .color(theme::TEXT_PRIMARY)
-                                            .strong(),
-                                    )
-                                    .selectable(false),
-                                );
-
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -133,11 +136,28 @@ fn render_documents_tab(
                                                 .selectable(false),
                                             );
                                         }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(truncate_preview(
+                                                            &doc.title, 18,
+                                                        ))
+                                                        .size(theme::FONT_BODY)
+                                                        .color(theme::TEXT_PRIMARY)
+                                                        .strong(),
+                                                    )
+                                                    .truncate()
+                                                    .selectable(false),
+                                                );
+                                            },
+                                        );
                                     },
                                 );
                             });
 
-                            ui.horizontal_wrapped(|ui| {
+                            ui.horizontal(|ui| {
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(format!(
@@ -147,6 +167,7 @@ fn render_documents_tab(
                                         .size(theme::FONT_CAPTION)
                                         .color(theme::TEXT_SECONDARY),
                                     )
+                                    .truncate()
                                     .selectable(false),
                                 );
                                 if !path_ok {
@@ -170,6 +191,7 @@ fn render_documents_tab(
                                                 .size(theme::FONT_CAPTION)
                                                 .color(theme::TEXT_TERTIARY),
                                         )
+                                        .truncate()
                                         .selectable(false),
                                     );
                                 }
@@ -316,12 +338,15 @@ fn render_card_pool_tab(
                         .id_salt(("inspector_card_pool_card", card.id))
                         .sense(egui::Sense::click()),
                     |ui| {
-                        let mut prepared = theme::card_group_frame().begin(ui);
+                        let frame = theme::card_group_frame();
+                        let inner_w = card_frame_inner_width(ui, &frame);
+                        let mut prepared = frame.begin(ui);
                         let mut action_hovered = false;
                         let mut action_clicked = false;
                         {
                             let ui = &mut prepared.content_ui;
-                            ui.set_width(ui.available_width());
+                            ui.set_max_width(inner_w);
+                            ui.set_width(inner_w);
                             ui.horizontal(|ui| {
                                 let (dot_rect, _) = ui.allocate_exact_size(
                                     egui::vec2(theme::SPACE_SM, theme::SPACE_SM),
@@ -331,16 +356,6 @@ fn render_card_pool_tab(
                                     dot_rect.center(),
                                     theme::SPACE_XS,
                                     dot_color,
-                                );
-
-                                let title = card_list_label(card, 20);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(title)
-                                            .size(theme::FONT_BODY)
-                                            .color(theme::TEXT_PRIMARY),
-                                    )
-                                    .selectable(false),
                                 );
 
                                 ui.with_layout(
@@ -365,6 +380,21 @@ fn render_card_pool_tab(
                                                 .selectable(false),
                                             );
                                         }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                let title = card_list_label(card, 20);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(title)
+                                                            .size(theme::FONT_BODY)
+                                                            .color(theme::TEXT_PRIMARY),
+                                                    )
+                                                    .truncate()
+                                                    .selectable(false),
+                                                );
+                                            },
+                                        );
                                     },
                                 );
                             });
@@ -378,7 +408,7 @@ fn render_card_pool_tab(
                                         region_tex.size_px[1].max(1) as f32,
                                     ),
                                 );
-                                let max_w = ui.available_width().clamp(48.0, 120.0);
+                                let max_w = inner_w.clamp(48.0, 120.0);
                                 ui.add(
                                     egui::Image::from_texture(tex)
                                         .max_size(egui::vec2(max_w, 56.0))
@@ -576,10 +606,11 @@ pub fn render_inspector_pane(
             );
             egui::ScrollArea::vertical()
                 .id_salt("inspector_card_list_empty")
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for card in vm.snapshot.cards.values() {
                         let label = card_list_label(card, 24);
-                        if ui.button(label).clicked() {
+                        if ui.add(egui::Button::new(label).truncate()).clicked() {
                             intents.push(UiIntent::SelectCard(card.id));
                         }
                     }
@@ -593,8 +624,11 @@ pub fn render_inspector_pane(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             // Explicit title (if set) + read-only source excerpt snapshot
-            theme::card_group_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            let excerpt_frame = theme::card_group_frame();
+            let excerpt_inner_w = card_frame_inner_width(ui, &excerpt_frame);
+            excerpt_frame.show(ui, |ui| {
+                ui.set_max_width(excerpt_inner_w);
+                ui.set_width(excerpt_inner_w);
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(card.seq_label())
@@ -603,11 +637,14 @@ pub fn render_inspector_pane(
                             .strong(),
                     );
                     if let Some(title) = card.custom_title_trimmed() {
-                        ui.label(
-                            egui::RichText::new(title)
-                                .size(theme::FONT_SUBHEAD)
-                                .color(theme::TEXT_PRIMARY)
-                                .strong(),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(title)
+                                    .size(theme::FONT_SUBHEAD)
+                                    .color(theme::TEXT_PRIMARY)
+                                    .strong(),
+                            )
+                            .truncate(),
                         );
                     }
                 });
@@ -645,21 +682,34 @@ pub fn render_inspector_pane(
                     .get(&anchor.doc_id)
                     .map_or("未知文档", |d| d.title.as_str());
 
-                theme::card_group_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "来源：{} · 第 {} 页",
-                                truncate_preview(doc_title, 18),
-                                anchor.page_idx + 1
-                            ))
-                            .size(theme::FONT_BODY)
-                            .color(theme::TEXT_SECONDARY),
-                        );
-                        if ui.button("回溯原文").clicked() {
-                            intents.push(UiIntent::JumpToCardSource { card_id: card.id });
-                        }
+                let anchor_frame = theme::card_group_frame();
+                let anchor_inner_w = card_frame_inner_width(ui, &anchor_frame);
+                anchor_frame.show(ui, |ui| {
+                    ui.set_max_width(anchor_inner_w);
+                    ui.set_width(anchor_inner_w);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("回溯原文").clicked() {
+                                intents.push(UiIntent::JumpToCardSource { card_id: card.id });
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "来源：{} · 第 {} 页",
+                                                truncate_preview(doc_title, 18),
+                                                anchor.page_idx + 1
+                                            ))
+                                            .size(theme::FONT_BODY)
+                                            .color(theme::TEXT_SECONDARY),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                        });
                     });
 
                     if let AnchorPayload::Region {
@@ -681,20 +731,23 @@ pub fn render_inspector_pane(
                                 texture_id,
                                 egui::vec2(size_px[0].max(1) as f32, size_px[1].max(1) as f32),
                             );
-                            let max_w = ui.available_width().max(64.0);
+                            let max_w = anchor_inner_w.max(64.0);
                             ui.add(
                                 egui::Image::from_texture(tex)
                                     .max_size(egui::vec2(max_w, 180.0))
                                     .corner_radius(theme::corner_sm()),
                             );
                         } else {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "区域截图（{}）",
-                                    truncate_preview(image_blob_hash, 16)
-                                ))
-                                .size(theme::FONT_CAPTION)
-                                .color(theme::TEXT_TERTIARY),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "区域截图（{}）",
+                                        truncate_preview(image_blob_hash, 16)
+                                    ))
+                                    .size(theme::FONT_CAPTION)
+                                    .color(theme::TEXT_TERTIARY),
+                                )
+                                .truncate(),
                             );
                         }
                     }
@@ -711,8 +764,11 @@ pub fn render_inspector_pane(
             let all_anchors = card.all_anchor_ids();
             if all_anchors.len() > 1 {
                 ui.add_space(theme::SPACE_XS);
-                theme::card_group_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                let anchors_frame = theme::card_group_frame();
+                let anchors_inner_w = card_frame_inner_width(ui, &anchors_frame);
+                anchors_frame.show(ui, |ui| {
+                    ui.set_max_width(anchors_inner_w);
+                    ui.set_width(anchors_inner_w);
                     ui.label(
                         egui::RichText::new(format!("已合并 {} 处原文锚点", all_anchors.len()))
                             .size(theme::FONT_CAPTION)
@@ -792,12 +848,12 @@ pub fn render_inspector_pane(
             });
             ui.add_space(theme::SPACE_XS);
 
-            let wrap_width = ui.available_width().max(120.0);
+            let wrap_width = (ui.available_width() - 4.0).max(120.0);
             if local.inspector_note_editing {
                 let edit_resp = ui.add(
                     egui::TextEdit::multiline(&mut local.note_draft)
                         .desired_rows(5)
-                        .desired_width(f32::INFINITY)
+                        .desired_width(wrap_width)
                         .hint_text("在此输入 Markdown 批注…"),
                 );
                 if local.inspector_note_just_opened {
@@ -847,8 +903,11 @@ pub fn render_inspector_pane(
                     local.inspector_note_just_opened = false;
                 }
             } else {
-                let preview_frame = theme::card_group_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                let preview_card_frame = theme::card_group_frame();
+                let preview_inner_w = card_frame_inner_width(ui, &preview_card_frame);
+                let preview_frame = preview_card_frame.show(ui, |ui| {
+                    ui.set_max_width(preview_inner_w);
+                    ui.set_width(preview_inner_w);
                     if local.note_draft.trim().is_empty() {
                         ui.label(
                             egui::RichText::new("点击此处或「编辑」输入 Markdown 批注…")
@@ -858,7 +917,7 @@ pub fn render_inspector_pane(
                     } else {
                         let cached = local
                             .markdown_cache
-                            .get_or_parse(&local.note_draft, wrap_width);
+                            .get_or_parse(&local.note_draft, preview_inner_w);
                         markdown_view::render_markdown_blocks(ui, &cached, theme::FONT_BODY);
                     }
                 });
@@ -948,12 +1007,19 @@ pub fn render_inspector_pane(
                         _ => format!("→ {target_title}"),
                     };
                     ui.horizontal(|ui| {
-                        if ui.button(display).clicked() {
-                            intents.push(UiIntent::SelectCard(link.target_id));
-                        }
-                        if ui.small_button("×").on_hover_text("删除链接").clicked() {
-                            intents.push(UiIntent::RemoveCardLink { link_id: link.id });
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").on_hover_text("删除链接").clicked() {
+                                intents.push(UiIntent::RemoveCardLink { link_id: link.id });
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(egui::Button::new(display).truncate()).clicked() {
+                                        intents.push(UiIntent::SelectCard(link.target_id));
+                                    }
+                                },
+                            );
+                        });
                     });
                 }
             }
@@ -986,12 +1052,19 @@ pub fn render_inspector_pane(
                         _ => format!("{source_title} →"),
                     };
                     ui.horizontal(|ui| {
-                        if ui.button(display).clicked() {
-                            intents.push(UiIntent::SelectCard(link.source_id));
-                        }
-                        if ui.small_button("×").on_hover_text("删除链接").clicked() {
-                            intents.push(UiIntent::RemoveCardLink { link_id: link.id });
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").on_hover_text("删除链接").clicked() {
+                                intents.push(UiIntent::RemoveCardLink { link_id: link.id });
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(egui::Button::new(display).truncate()).clicked() {
+                                        intents.push(UiIntent::SelectCard(link.source_id));
+                                    }
+                                },
+                            );
+                        });
                     });
                 }
             }
@@ -1005,8 +1078,11 @@ pub fn render_inspector_pane(
                 local.link_target_card_id = None;
             }
 
-            theme::card_group_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            let new_link_frame = theme::card_group_frame();
+            let new_link_inner_w = card_frame_inner_width(ui, &new_link_frame);
+            new_link_frame.show(ui, |ui| {
+                ui.set_max_width(new_link_inner_w);
+                ui.set_width(new_link_inner_w);
                 ui.label(
                     egui::RichText::new("新建链接")
                         .size(theme::FONT_CAPTION)
@@ -1018,7 +1094,7 @@ pub fn render_inspector_pane(
                     .map_or_else(|| "选择目标卡片…".to_owned(), |c| card_list_label(c, 22));
                 egui::ComboBox::from_id_salt(("inspector_link_target", card.id))
                     .selected_text(target_preview)
-                    .width(ui.available_width().max(120.0))
+                    .width(new_link_inner_w.max(120.0))
                     .show_ui(ui, |ui| {
                         for candidate in vm.snapshot.cards.values() {
                             if candidate.id == card.id {
@@ -1036,7 +1112,7 @@ pub fn render_inspector_pane(
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut local.link_label_draft)
-                            .desired_width((ui.available_width() - 88.0).max(64.0))
+                            .desired_width((new_link_inner_w - 88.0).max(64.0))
                             .hint_text("关系说明（可选）"),
                     );
                     let can_add = local

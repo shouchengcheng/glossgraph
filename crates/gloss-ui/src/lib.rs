@@ -443,9 +443,10 @@ pub fn render_workspace_ui(
     // Progressive-disclosure right drawer: ONLY rendered when inspector_open == true
     if local.inspector_open {
         egui::Panel::right("gloss_inspector_pane")
-            .resizable(true)
-            .default_size(340.0)
-            .min_size(240.0)
+            .resizable(false)
+            .exact_size(theme::INSPECTOR_WIDTH)
+            .min_size(theme::INSPECTOR_WIDTH)
+            .max_size(theme::INSPECTOR_WIDTH)
             .frame(
                 egui::Frame::NONE
                     .fill(theme::SURFACE_PRIMARY)
@@ -453,6 +454,9 @@ pub fn render_workspace_ui(
                     .inner_margin(egui::Margin::same(theme::SPACE_MD as i8)),
             )
             .show(ui, |ui| {
+                let inner_max_w = (theme::INSPECTOR_WIDTH - 2.0 * theme::SPACE_MD - 2.0).max(160.0);
+                ui.set_min_width(inner_max_w);
+                ui.set_max_width(inner_max_w);
                 inspector_pane::render_inspector_pane(ui, vm, local, shaper, &mut intents);
             });
     }
@@ -1792,5 +1796,262 @@ mod tests {
             "double-clicking divider must reset split_ratio to 0.50, got {}",
             local.split_ratio
         );
+    }
+
+    #[test]
+    fn inspector_panel_width_stays_strictly_fixed_across_frames_and_tab_switches() {
+        fn find_inspector_panel_rect(
+            shapes: &[egui::epaint::ClippedShape],
+            viewport_w: f32,
+        ) -> Option<egui::Rect> {
+            fn walk(shape: &egui::Shape, viewport_w: f32, out: &mut Option<egui::Rect>) {
+                match shape {
+                    egui::Shape::Rect(r) => {
+                        if r.fill == theme::SURFACE_PRIMARY
+                            && (r.rect.max.x - viewport_w).abs() <= 2.0
+                            && r.rect.height() > 500.0
+                        {
+                            *out = Some(r.rect);
+                        }
+                    }
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, viewport_w, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut found = None;
+            for clipped in shapes {
+                walk(&clipped.shape, viewport_w, &mut found);
+            }
+            found
+        }
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        apply_theme(&ctx);
+
+        let mut state = WorkspaceState::new();
+        let mut forest = ForestIndex::new();
+        let mut links = LinkIndex::new();
+
+        let doc1_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "超长学术论文标题_分布式一致性算法与多副本状态机形式化验证深度精读笔记_2026完整修订版".to_owned(),
+                file_path: "/vault/research/2026/distributed_systems/consensus/raft_paxos_formal_verification_complete_edition_v3.pdf".to_owned(),
+                relative_path: Some(
+                    "research/2026/distributed_systems/consensus/raft_paxos_formal_verification_complete_edition_v3.pdf".to_owned(),
+                ),
+                format: gloss_core::DocumentFormat::Pdf,
+                page_count: 128,
+                fingerprint: DocumentFingerprint {
+                    file_size: 8_388_608,
+                    head_tail_blake3: "long_doc_1_hash".to_owned(),
+                },
+                now_ms: 100,
+            })
+            .unwrap();
+        let doc1_id = match &doc1_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+
+        let doc2_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "ExtremelyLongContinuousUnbrokenDocumentTitleWithoutAnySpacesOrBreaksToStressHorizontalOverflowInInspectorPanel_Final_v99".to_owned(),
+                file_path: "/vault/archive/deeply/nested/folder/structure/level_1/level_2/level_3/level_4/very_long_filename_without_spaces.pdf".to_owned(),
+                relative_path: Some(
+                    "archive/deeply/nested/folder/structure/level_1/level_2/level_3/level_4/very_long_filename_without_spaces.pdf".to_owned(),
+                ),
+                format: gloss_core::DocumentFormat::Markdown,
+                page_count: 42,
+                fingerprint: DocumentFingerprint {
+                    file_size: 4096,
+                    head_tail_blake3: "long_doc_2_hash".to_owned(),
+                },
+                now_ms: 110,
+            })
+            .unwrap();
+        let doc2_id = match &doc2_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+
+        let card1_ev = state
+            .apply(Command::CreateTextExcerpt {
+                doc_id: doc1_id,
+                page_idx: 3,
+                char_start: 0,
+                char_end: 80,
+                quad_points: vec![NormQuad::from_rect(
+                    NormRect::new(0.1, 0.2, 0.6, 0.08).unwrap(),
+                )],
+                style: AnnotationStyle::Highlight {
+                    color: AnnotationColor::Yellow,
+                },
+                excerpt_text: "这是一段非常长的学术摘录内容，包含超长连续英文标识SuperLongUnbrokenIdentifierToken_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ以及多句中文论述以验证检查器宽度锁定。".to_owned(),
+                note_markdown: "# 批注标题\n\n这里包含长段落批注与 `inline_code_with_very_long_unbroken_identifier_name_for_layout_stress_test`。\n\n- 要点一：验证面板不会逐帧向左膨胀\n- 要点二：验证三个标签页切换保持恒定宽度".to_owned(),
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: None,
+                    x: 0.0,
+                    y: 0.0,
+                }),
+                now_ms: 200,
+            })
+            .unwrap();
+        for ev in &card1_ev {
+            forest.apply_event(ev, state.snapshot());
+            links.apply_event(ev);
+        }
+        let card1_id = match &card1_ev[1] {
+            DomainEvent::CardCreated(c) => c.id,
+            _ => unreachable!(),
+        };
+
+        let card2_ev = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "另一张超长标题卡片_用于测试卡片池与正反链按钮截断行为_SuperLongCardTitleWithoutSpaces_9876543210".to_owned(),
+                note_markdown: "关联卡片批注内容".to_owned(),
+                tags: vec!["分布式".to_owned(), "形式化验证".to_owned()],
+                mindmap: None,
+                now_ms: 210,
+            })
+            .unwrap();
+        for ev in &card2_ev {
+            forest.apply_event(ev, state.snapshot());
+            links.apply_event(ev);
+        }
+        let card2_id = match &card2_ev[0] {
+            DomainEvent::CardCreated(c) => c.id,
+            _ => unreachable!(),
+        };
+
+        let link_ev = state
+            .apply(Command::CreateCardLink {
+                source_id: card1_id,
+                target_id: card2_id,
+                label: Some("超长双链关系说明标签_引申佐证".to_owned()),
+                now_ms: 220,
+            })
+            .unwrap();
+        for ev in &link_ev {
+            forest.apply_event(ev, state.snapshot());
+            links.apply_event(ev);
+        }
+
+        let viewport_w = 1280.0_f32;
+        let viewport_h = 800.0_f32;
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(viewport_w, viewport_h),
+        ));
+        let mut local = UiLocalState::new();
+        local.inspector_open = true;
+        let mut shaper = TextShaper::new();
+
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let open_tabs = [doc1_id, doc2_id];
+        let tabs_cycle = [
+            InspectorTab::Documents,
+            InspectorTab::CardPool,
+            InspectorTab::Details,
+        ];
+
+        let mut baseline_min_x: Option<f32> = None;
+
+        for frame in 0..30usize {
+            local.inspector_tab = tabs_cycle[frame % tabs_cycle.len()];
+            let active_doc_id = if (frame / 3) % 2 == 0 {
+                Some(doc1_id)
+            } else {
+                Some(doc2_id)
+            };
+            let selected_card_id = if frame % 2 == 0 {
+                Some(card1_id)
+            } else {
+                Some(card2_id)
+            };
+            let vm = UiViewModel {
+                snapshot: state.snapshot(),
+                forest: &forest,
+                link_index: &links,
+                active_doc_id,
+                open_doc_tabs: &open_tabs,
+                active_page_idx: 0,
+                active_page_size_pt: Some([595.0, 842.0]),
+                active_doc_page_sizes_pt: &[[595.0, 842.0]],
+                fit_to_width: true,
+                zoom: 1.0,
+                active_page_texture: None,
+                active_page_textures: &empty_page_tex,
+                region_preview: None,
+                card_region_textures: &empty_region_tex,
+                doc_path_exists: &empty_doc_exists,
+                vault_dir_name: Some("test_vault"),
+                vault_dir_path: Some("/vault"),
+                scroll_to_target: None,
+                focused_anchor_id: None,
+                selected_card_id,
+                selected_node_id: None,
+                focus_mindmap_node_request: None,
+                focus_sidebar_card_request: None,
+                can_undo: false,
+                can_redo: false,
+                backend_status: "hayro",
+                status_message: None,
+                status_undoable: false,
+            };
+
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect,
+                    time: Some(0.1 * (frame as f64 + 1.0)),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_workspace_ui(ui, &vm, &mut local, &mut shaper);
+                },
+            );
+            let panel_rect = find_inspector_panel_rect(&out.shapes, viewport_w);
+            out.drop_without_applying_deltas();
+
+            if frame > 0 {
+                let rect = panel_rect.unwrap_or_else(|| {
+                    panic!("frame {frame}: expected gloss_inspector_pane rect in rendered shapes")
+                });
+                let expected_min_x = viewport_w - theme::INSPECTOR_WIDTH;
+                assert!(
+                    (rect.width() - theme::INSPECTOR_WIDTH).abs() <= 1.0,
+                    "frame {frame} (tab {:?}): inspector panel width drifted to {} (expected {})",
+                    local.inspector_tab,
+                    rect.width(),
+                    theme::INSPECTOR_WIDTH
+                );
+                assert!(
+                    (rect.min.x - expected_min_x).abs() <= 1.0,
+                    "frame {frame} (tab {:?}): inspector panel min.x drifted to {} (expected {})",
+                    local.inspector_tab,
+                    rect.min.x,
+                    expected_min_x
+                );
+                if let Some(base_x) = baseline_min_x {
+                    assert!(
+                        (rect.min.x - base_x).abs() <= 0.5,
+                        "frame {frame} (tab {:?}): inspector panel left edge drifted from baseline {} to {}",
+                        local.inspector_tab,
+                        base_x,
+                        rect.min.x
+                    );
+                } else {
+                    baseline_min_x = Some(rect.min.x);
+                }
+            }
+        }
     }
 }
