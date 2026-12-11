@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender, TrySendError};
 use gloss_core::{
-    AnchorId, AnnotationStyle, DocumentFingerprint, DocumentId, MindMapInsertSpec, NormRect,
+    AnchorId, AnnotationStyle, DocumentFingerprint, DocumentFormat, DocumentId, MindMapInsertSpec,
+    NormRect,
 };
 
 use crate::backend::{BackendKind, LoadedPdfDocument, PageMetrics, PdfEngine};
@@ -17,7 +18,8 @@ use crate::coords::{extract_text_selection, TextSelectionResult};
 use crate::crop::crop_rgba_to_png_blob;
 use crate::error::DocError;
 use crate::fingerprint::{
-    compute_file_fingerprint, find_relocated_file, scan_vault_pdfs, title_from_path, DiscoveredPdf,
+    compute_file_fingerprint, find_relocated_file, import_document_to_vault, scan_vault_documents,
+    title_from_path, DiscoveredDocument, ImportOutcome,
 };
 use crate::tile_cache::{RenderedTile, TileCache, TileKey, DEFAULT_TILE_CACHE_MAX_BYTES};
 
@@ -99,6 +101,10 @@ pub enum DocRequest {
     ScanVaultFolder {
         vault_dir: PathBuf,
     },
+    ImportDocumentsToVault {
+        sources: Vec<PathBuf>,
+        vault_dir: PathBuf,
+    },
 }
 
 /// Asynchronous responses emitted by [`DocWorkerPool`].
@@ -108,6 +114,7 @@ pub enum DocResponse {
         doc_id: Option<DocumentId>,
         path: PathBuf,
         title: String,
+        format: DocumentFormat,
         page_count: u32,
         page_metrics: Vec<PageMetrics>,
         fingerprint: DocumentFingerprint,
@@ -152,7 +159,12 @@ pub enum DocResponse {
     },
     VaultFolderScanned {
         vault_dir: PathBuf,
-        pdfs: Vec<DiscoveredPdf>,
+        pdfs: Vec<DiscoveredDocument>,
+    },
+    DocumentsImported {
+        vault_dir: PathBuf,
+        imported: Vec<ImportOutcome>,
+        errors: Vec<String>,
     },
     RequestFailed {
         context: String,
@@ -453,12 +465,30 @@ fn run_worker_loop(
                 }
             }
             DocRequest::ScanVaultFolder { vault_dir } => {
-                let response = match scan_vault_pdfs(&vault_dir) {
+                let response = match scan_vault_documents(&vault_dir) {
                     Ok(pdfs) => DocResponse::VaultFolderScanned { vault_dir, pdfs },
                     Err(err) => DocResponse::RequestFailed {
                         context: format!("scan_vault_folder({})", vault_dir.display()),
                         error: err.to_string(),
                     },
+                };
+                if resp_tx.send(response).is_err() {
+                    break;
+                }
+            }
+            DocRequest::ImportDocumentsToVault { sources, vault_dir } => {
+                let mut imported = Vec::new();
+                let mut errors = Vec::new();
+                for source in sources {
+                    match import_document_to_vault(&source, &vault_dir) {
+                        Ok(outcome) => imported.push(outcome),
+                        Err(err) => errors.push(format!("{}: {err}", source.display())),
+                    }
+                }
+                let response = DocResponse::DocumentsImported {
+                    vault_dir,
+                    imported,
+                    errors,
                 };
                 if resp_tx.send(response).is_err() {
                     break;
@@ -476,10 +506,11 @@ fn handle_open_document(
     open_docs: &mut HashMap<DocumentId, Box<dyn LoadedPdfDocument>>,
 ) -> Result<DocResponse, DocError> {
     let loaded = engine.open_file(path)?;
+    let format = loaded.format();
     let page_count = loaded.page_count();
     if page_count == 0 {
         return Err(DocError::InvalidPdf(format!(
-            "PDF '{}' contains 0 pages",
+            "document '{}' contains 0 pages",
             path.display()
         )));
     }
@@ -502,6 +533,7 @@ fn handle_open_document(
         doc_id: Some(resolved_id),
         path: path.to_path_buf(),
         title,
+        format,
         page_count,
         page_metrics,
         fingerprint,
@@ -876,6 +908,7 @@ mod tests {
             DocResponse::DocumentOpened {
                 doc_id: opened_id,
                 title,
+                format,
                 page_count,
                 page_metrics,
                 fingerprint,
@@ -884,6 +917,7 @@ mod tests {
             } => {
                 assert_eq!(opened_id, Some(doc_id));
                 assert_eq!(title, "paper");
+                assert_eq!(format, DocumentFormat::Pdf);
                 assert_eq!(page_count, 1);
                 assert_eq!(page_metrics.len(), 1);
                 assert!((page_metrics[0].width_pt - 612.0).abs() < 1e-3);

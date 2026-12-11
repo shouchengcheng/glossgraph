@@ -1,11 +1,14 @@
 //! Centered floating Cmd/Ctrl+K Command Palette & in-memory card/backlink quick launcher.
 
-use gloss_core::{Card, WorkspaceSnapshot};
+use gloss_core::{Card, Document, WorkspaceSnapshot};
 
 use crate::theme;
 use crate::view_model::{
     clamp_to_viewport, truncate_preview, UiIntent, UiLocalState, UiViewModel, VIEWPORT_CLAMP_MARGIN,
 };
+
+/// Maximum number of document entries displayed concurrently inside the Command Palette.
+pub const MAX_PALETTE_DOCUMENTS: usize = 12;
 
 /// Maximum number of card entries displayed concurrently inside the Command Palette.
 pub const MAX_PALETTE_CARDS: usize = 12;
@@ -32,7 +35,7 @@ pub struct BuiltinPaletteCommand {
 }
 
 const ALL_BUILTIN_COMMANDS: &[(BuiltinPaletteAction, &str, &str)] = &[
-    (BuiltinPaletteAction::OpenPdf, "打开 PDF 文档", "Ctrl+O"),
+    (BuiltinPaletteAction::OpenPdf, "导入文档", "Ctrl+O"),
     (BuiltinPaletteAction::AutoLayout, "脑图自动排版", ""),
     (
         BuiltinPaletteAction::ToggleInspector,
@@ -79,6 +82,35 @@ pub fn filter_builtin_commands(
             })
         })
         .collect()
+}
+
+/// Filters indexed workspace documents in `snapshot` by title, relative path, file path, or format badge.
+#[must_use]
+pub fn filter_palette_documents<'a>(
+    snapshot: &'a WorkspaceSnapshot,
+    query: &str,
+    limit: usize,
+) -> Vec<&'a Document> {
+    let q = query.trim().to_lowercase();
+    let mut docs: Vec<&Document> = snapshot
+        .documents
+        .values()
+        .filter(|doc| {
+            if q.is_empty() {
+                return true;
+            }
+            doc.title.to_lowercase().contains(&q)
+                || doc
+                    .relative_path
+                    .as_deref()
+                    .is_some_and(|p| p.to_lowercase().contains(&q))
+                || doc.file_path.to_lowercase().contains(&q)
+                || doc.format.badge_label().to_lowercase().contains(&q)
+        })
+        .collect();
+    docs.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));
+    docs.truncate(limit);
+    docs
 }
 
 /// Filters in-memory cards in `snapshot` by excerpt, Markdown note, or tags (no disk/FTS5 I/O).
@@ -156,9 +188,14 @@ pub fn render_command_palette(
         return;
     }
 
-    let commands = filter_builtin_commands(&local.command_palette_query, vm.can_undo, vm.can_redo);
+    let documents = filter_palette_documents(
+        vm.snapshot,
+        &local.command_palette_query,
+        MAX_PALETTE_DOCUMENTS,
+    );
     let cards = filter_palette_cards(vm.snapshot, &local.command_palette_query, MAX_PALETTE_CARDS);
-    let total_items = commands.len() + cards.len();
+    let commands = filter_builtin_commands(&local.command_palette_query, vm.can_undo, vm.can_redo);
+    let total_items = documents.len() + cards.len() + commands.len();
 
     if total_items == 0 {
         local.command_palette_selected_idx = 0;
@@ -208,14 +245,13 @@ pub fn render_command_palette(
 
     if enter_pressed && total_items > 0 {
         let idx = local.command_palette_selected_idx;
-        if idx < commands.len() {
-            let cmd = commands[idx];
-            if cmd.enabled {
-                execute_builtin_action(cmd.action, local, intents);
-                return;
-            }
-        } else {
-            let card = cards[idx - commands.len()];
+        if idx < documents.len() {
+            let doc = documents[idx];
+            intents.push(UiIntent::SelectDocument(doc.id));
+            local.command_palette_open = false;
+            return;
+        } else if idx < documents.len() + cards.len() {
+            let card = cards[idx - documents.len()];
             if shift_held {
                 if let Some(source_id) = vm.selected_card_id.filter(|&sid| sid != card.id) {
                     intents.push(UiIntent::CreateCardLink {
@@ -229,6 +265,12 @@ pub fn render_command_palette(
             }
             select_card_from_palette(card, vm, local, intents);
             return;
+        } else {
+            let cmd = commands[idx - documents.len() - cards.len()];
+            if cmd.enabled {
+                execute_builtin_action(cmd.action, local, intents);
+                return;
+            }
         }
     }
 
@@ -264,7 +306,7 @@ pub fn render_command_palette(
                             .id(input_id)
                             .desired_width(f32::INFINITY)
                             .hint_text(
-                                "搜索卡片、快速建双链或执行命令…（Enter 跳转 / Shift+Enter 链接当前卡片）",
+                                "搜索文档、卡片或执行命令…（Enter 打开/跳转 · Shift+Enter 链接当前卡片）",
                             ),
                     );
                     if !search_resp.has_focus() {
@@ -282,38 +324,77 @@ pub fn render_command_palette(
                         .id_salt("gloss_command_palette_scroll")
                         .max_height(max_scroll_h)
                         .show(ui, |ui| {
-                        if !commands.is_empty() {
+                        if !documents.is_empty() {
                             ui.label(
-                                egui::RichText::new("工作区命令")
+                                egui::RichText::new("文档")
                                     .size(theme::FONT_CAPTION)
                                     .color(theme::TEXT_TERTIARY),
                             );
-                            for (idx, cmd) in commands.iter().enumerate() {
-                                let is_selected = local.command_palette_selected_idx == idx;
-                                let label = if cmd.shortcut_hint.is_empty() {
-                                    cmd.label.to_owned()
-                                } else {
-                                    format!("{}   [{}]", cmd.label, cmd.shortcut_hint)
-                                };
-                                let resp = ui.add_enabled(
-                                    cmd.enabled,
-                                    egui::Button::selectable(is_selected, label),
-                                );
-                                if resp.clicked() {
-                                    execute_builtin_action(cmd.action, local, intents);
-                                }
+                            for (offset, doc) in documents.iter().enumerate() {
+                                let is_selected = local.command_palette_selected_idx == offset;
+                                let path_ok = vm
+                                    .doc_path_exists
+                                    .get(&doc.id)
+                                    .copied()
+                                    .unwrap_or(true);
+                                ui.horizontal(|ui| {
+                                    egui::Frame::NONE
+                                        .fill(theme::SURFACE_SECONDARY)
+                                        .corner_radius(theme::corner_sm())
+                                        .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
+                                        .inner_margin(egui::Margin::symmetric(
+                                            theme::SPACE_XS as i8,
+                                            1,
+                                        ))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(doc.format.badge_label())
+                                                    .size(theme::FONT_CAPTION)
+                                                    .color(theme::ACCENT)
+                                                    .strong(),
+                                            );
+                                        });
+
+                                    let row_label = match doc
+                                        .relative_path
+                                        .as_deref()
+                                        .filter(|p| !p.trim().is_empty())
+                                    {
+                                        Some(rel) => format!(
+                                            "{}  ·  {}",
+                                            truncate_preview(&doc.title, 22),
+                                            truncate_preview(rel, 20)
+                                        ),
+                                        None => truncate_preview(&doc.title, 32),
+                                    };
+                                    if ui
+                                        .add(egui::Button::selectable(is_selected, row_label))
+                                        .clicked()
+                                    {
+                                        intents.push(UiIntent::SelectDocument(doc.id));
+                                        local.command_palette_open = false;
+                                    }
+
+                                    if !path_ok {
+                                        ui.label(
+                                            egui::RichText::new("缺失")
+                                                .size(theme::FONT_CAPTION)
+                                                .color(theme::STATUS_WARNING),
+                                        );
+                                    }
+                                });
                             }
                             ui.add_space(theme::SPACE_XS);
                         }
 
                         if !cards.is_empty() {
                             ui.label(
-                                egui::RichText::new("卡片与双向链接")
+                                egui::RichText::new("卡片")
                                     .size(theme::FONT_CAPTION)
                                     .color(theme::TEXT_TERTIARY),
                             );
                             for (offset, card) in cards.iter().enumerate() {
-                                let idx = commands.len() + offset;
+                                let idx = documents.len() + offset;
                                 let is_selected = local.command_palette_selected_idx == idx;
                                 let in_deg = vm.link_index.in_degree(card.id);
                                 let title = match card.custom_title_trimmed() {
@@ -359,11 +440,36 @@ pub fn render_command_palette(
                                     }
                                 });
                             }
+                            ui.add_space(theme::SPACE_XS);
                         }
 
-                        if commands.is_empty() && cards.is_empty() {
+                        if !commands.is_empty() {
                             ui.label(
-                                egui::RichText::new("未找到匹配的命令或卡片")
+                                egui::RichText::new("命令")
+                                    .size(theme::FONT_CAPTION)
+                                    .color(theme::TEXT_TERTIARY),
+                            );
+                            for (offset, cmd) in commands.iter().enumerate() {
+                                let idx = documents.len() + cards.len() + offset;
+                                let is_selected = local.command_palette_selected_idx == idx;
+                                let label = if cmd.shortcut_hint.is_empty() {
+                                    cmd.label.to_owned()
+                                } else {
+                                    format!("{}   [{}]", cmd.label, cmd.shortcut_hint)
+                                };
+                                let resp = ui.add_enabled(
+                                    cmd.enabled,
+                                    egui::Button::selectable(is_selected, label),
+                                );
+                                if resp.clicked() {
+                                    execute_builtin_action(cmd.action, local, intents);
+                                }
+                            }
+                        }
+
+                        if documents.is_empty() && cards.is_empty() && commands.is_empty() {
+                            ui.label(
+                                egui::RichText::new("未找到匹配的文档、卡片或命令")
                                     .size(theme::FONT_BODY)
                                     .color(theme::TEXT_SECONDARY),
                             );
@@ -537,5 +643,132 @@ mod tests {
             target_id: card_b,
             label: None,
         }));
+    }
+
+    #[test]
+    fn command_palette_indexes_documents_with_format_badges_and_opens_on_enter() {
+        use gloss_core::{DocumentFingerprint, DocumentFormat};
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let mut state = WorkspaceState::new();
+        let md_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "架构设计笔记".to_owned(),
+                file_path: "/vault/notes/arch.md".to_owned(),
+                relative_path: Some("notes/arch.md".to_owned()),
+                format: DocumentFormat::Markdown,
+                page_count: 3,
+                fingerprint: DocumentFingerprint {
+                    file_size: 512,
+                    head_tail_blake3: "md_hash".to_owned(),
+                },
+                now_ms: 1,
+            })
+            .unwrap();
+        let md_doc_id = match &md_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+        let epub_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "系统精读电子书".to_owned(),
+                file_path: "/vault/books/sys.epub".to_owned(),
+                relative_path: Some("books/sys.epub".to_owned()),
+                format: DocumentFormat::Epub,
+                page_count: 18,
+                fingerprint: DocumentFingerprint {
+                    file_size: 4096,
+                    head_tail_blake3: "epub_hash".to_owned(),
+                },
+                now_ms: 2,
+            })
+            .unwrap();
+        let epub_doc_id = match &epub_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+
+        // Filter by format badge label ("EPUB") and by relative path ("notes/arch")
+        let epub_hits = filter_palette_documents(state.snapshot(), "epub", MAX_PALETTE_DOCUMENTS);
+        assert_eq!(epub_hits.len(), 1);
+        assert_eq!(epub_hits[0].id, epub_doc_id);
+        assert_eq!(epub_hits[0].format.badge_label(), "EPUB");
+
+        let md_hits =
+            filter_palette_documents(state.snapshot(), "notes/arch", MAX_PALETTE_DOCUMENTS);
+        assert_eq!(md_hits.len(), 1);
+        assert_eq!(md_hits[0].id, md_doc_id);
+        assert_eq!(md_hits[0].format.badge_label(), "MD");
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: None,
+            active_page_idx: 0,
+            active_page_size_pt: None,
+            active_doc_page_sizes_pt: &[],
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: Some("vault"),
+            vault_dir_path: Some("/vault"),
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let mut local = UiLocalState::new();
+        local.command_palette_open = true;
+        local.command_palette_query = "EPUB".to_owned();
+
+        let mut intents = Vec::new();
+        let out = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| render_command_palette(ctx, &vm, &mut local, &mut intents),
+        );
+        out.drop_without_applying_deltas();
+
+        assert!(
+            !local.command_palette_open,
+            "pressing Enter on a document must close the palette"
+        );
+        assert!(
+            intents.contains(&UiIntent::SelectDocument(epub_doc_id)),
+            "pressing Enter on a document must emit SelectDocument, got {intents:?}"
+        );
     }
 }

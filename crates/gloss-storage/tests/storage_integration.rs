@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use gloss_core::{
     AnchorId, AnchorPayload, AnnotationColor, AnnotationStyle, Card, CardId, CardLink, Command,
-    DocumentFingerprint, DocumentId, DomainEvent, LinkId, MindMapInsertSpec, MindMapNodeId,
-    NormQuad, NormRect, WorkspaceState,
+    DocumentFingerprint, DocumentFormat, DocumentId, DomainEvent, LinkId, MindMapInsertSpec,
+    MindMapNodeId, NormQuad, NormRect, WorkspaceState,
 };
 use gloss_storage::{
     StorageEngine, StorageError, StorageWriterHandle, CURRENT_SCHEMA_VERSION, DEFAULT_DEBOUNCE_MS,
@@ -60,12 +60,12 @@ fn temp_file_db_configures_wal_foreign_keys_and_creates_parent_dirs() {
     assert_eq!(engine.journal_mode().unwrap(), "wal");
     assert!(engine.foreign_keys_enabled().unwrap());
     assert_eq!(engine.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 3);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 4);
 
     let mem = StorageEngine::open_in_memory().unwrap();
     assert_eq!(mem.journal_mode().unwrap(), "memory");
     assert!(mem.foreign_keys_enabled().unwrap());
-    assert_eq!(mem.schema_version().unwrap(), 3);
+    assert_eq!(mem.schema_version().unwrap(), 4);
 }
 
 #[test]
@@ -80,6 +80,7 @@ fn reopening_existing_db_preserves_data_and_idempotent_migrations() {
             title: "Rustonomicon".to_string(),
             file_path: "/books/rustonomicon.pdf".to_string(),
             relative_path: Some("rustonomicon.pdf".to_string()),
+            format: DocumentFormat::Pdf,
             page_count: 120,
             fingerprint: sample_fingerprint("nomicon"),
             now_ms: 1_000,
@@ -109,7 +110,7 @@ fn reopening_existing_db_preserves_data_and_idempotent_migrations() {
     let reopened = StorageEngine::open(&db_path).unwrap();
     assert_eq!(reopened.journal_mode().unwrap(), "wal");
     assert!(reopened.foreign_keys_enabled().unwrap());
-    assert_eq!(reopened.schema_version().unwrap(), 3);
+    assert_eq!(reopened.schema_version().unwrap(), 4);
 
     let loaded = reopened.load_snapshot().unwrap();
     assert_eq!(&loaded, state.snapshot());
@@ -131,6 +132,7 @@ fn full_workspace_round_trip_with_all_entities_and_undo_redo_matches_snapshot() 
             title: "DDIA".to_string(),
             file_path: "/old/ddia.pdf".to_string(),
             relative_path: Some("old/ddia.pdf".to_string()),
+            format: DocumentFormat::Pdf,
             page_count: 50,
             fingerprint: sample_fingerprint("ddia"),
             now_ms: 1_000,
@@ -148,6 +150,7 @@ fn full_workspace_round_trip_with_all_entities_and_undo_redo_matches_snapshot() 
             title: "SICP".to_string(),
             file_path: "/books/sicp.pdf".to_string(),
             relative_path: Some("books/sicp.pdf".to_string()),
+            format: DocumentFormat::Pdf,
             page_count: 400,
             fingerprint: sample_fingerprint("sicp"),
             now_ms: 1_100,
@@ -457,6 +460,7 @@ fn debounce_coalescing_commits_once_and_persists_final_position() {
             title: "Book".to_string(),
             file_path: "/books/book.pdf".to_string(),
             relative_path: None,
+            format: DocumentFormat::Pdf,
             page_count: 5,
             fingerprint: sample_fingerprint("book"),
             now_ms: 100,
@@ -628,6 +632,7 @@ fn structural_event_flushes_pending_moves_in_single_transaction_and_jump_is_noop
             title: "Paper".to_string(),
             file_path: "/paper.pdf".to_string(),
             relative_path: None,
+            format: DocumentFormat::Pdf,
             page_count: 3,
             fingerprint: sample_fingerprint("paper"),
             now_ms: 10,
@@ -962,14 +967,15 @@ fn upgrades_v1_sqlite_file_on_disk_to_v2_preserving_all_rows() {
         .unwrap();
     }
 
-    // Open with StorageEngine: should seamlessly migrate v1 -> v2 -> v3 in place.
+    // Open with StorageEngine: should seamlessly migrate v1 -> v2 -> v3 -> v4 in place.
     let engine = StorageEngine::open(&db_path).unwrap();
-    assert_eq!(engine.schema_version().unwrap(), 3);
+    assert_eq!(engine.schema_version().unwrap(), 4);
     assert_eq!(engine.journal_mode().unwrap(), "wal");
     assert!(engine.foreign_keys_enabled().unwrap());
 
     let snap = engine.load_snapshot().unwrap();
     assert_eq!(snap.documents.len(), 1);
+    assert_eq!(snap.documents[&doc_id].format, DocumentFormat::Pdf);
     assert_eq!(snap.anchors.len(), 1);
     assert_eq!(snap.cards.len(), 2);
     assert_eq!(snap.mindmap_nodes.len(), 1);
@@ -999,9 +1005,9 @@ fn upgrades_v1_sqlite_file_on_disk_to_v2_preserving_all_rows() {
 
     drop(engine);
 
-    // Reopening the upgraded v3 DB is idempotent.
+    // Reopening the upgraded v4 DB is idempotent.
     let reopened = StorageEngine::open(&db_path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 3);
+    assert_eq!(reopened.schema_version().unwrap(), 4);
     assert_eq!(reopened.load_snapshot().unwrap(), snap);
 }
 
@@ -1021,6 +1027,7 @@ fn round_trip_v2_mindmap_interactions_and_atomic_undo_matches_snapshot() {
             title: "MarginNote Study".to_string(),
             file_path: "/docs/study.pdf".to_string(),
             relative_path: Some("study.pdf".to_string()),
+            format: DocumentFormat::Pdf,
             page_count: 30,
             fingerprint: sample_fingerprint("study"),
             now_ms: 1_000,
@@ -1315,6 +1322,7 @@ fn round_trip_delete_card_permanently_update_region_and_remove_document() {
             title: "Doc One".to_string(),
             file_path: "/docs/doc1.pdf".to_string(),
             relative_path: Some("doc1.pdf".to_string()),
+            format: DocumentFormat::Pdf,
             page_count: 20,
             fingerprint: sample_fingerprint("doc1"),
             now_ms: 1_000,
@@ -1332,6 +1340,7 @@ fn round_trip_delete_card_permanently_update_region_and_remove_document() {
             title: "Doc Two".to_string(),
             file_path: "/docs/doc2.pdf".to_string(),
             relative_path: Some("doc2.pdf".to_string()),
+            format: DocumentFormat::Pdf,
             page_count: 15,
             fingerprint: sample_fingerprint("doc2"),
             now_ms: 1_100,
@@ -1791,13 +1800,14 @@ fn upgrades_v2_sqlite_file_on_disk_to_v3_backfilling_seq_no_and_custom_title() {
         .unwrap();
     }
 
-    // Reopen with StorageEngine -> migrates v2 -> v3 in place.
+    // Reopen with StorageEngine -> migrates v2 -> v3 -> v4 in place.
     let mut engine = StorageEngine::open(&db_path).unwrap();
-    assert_eq!(engine.schema_version().unwrap(), 3);
+    assert_eq!(engine.schema_version().unwrap(), 4);
 
     let snap = engine.load_snapshot().unwrap();
     assert_eq!(snap.next_card_seq_no, 3);
     assert_eq!(snap.documents[&doc_id].relative_path, None);
+    assert_eq!(snap.documents[&doc_id].format, DocumentFormat::Pdf);
 
     let c1 = &snap.cards[&card1_id];
     assert_eq!(c1.seq_no, 1);
@@ -1816,7 +1826,7 @@ fn upgrades_v2_sqlite_file_on_disk_to_v3_backfilling_seq_no_and_custom_title() {
     drop(engine);
 
     let mut reopened = StorageEngine::open(&db_path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 3);
+    assert_eq!(reopened.schema_version().unwrap(), 4);
     let reloaded_snap = reopened.load_snapshot().unwrap();
     assert_eq!(reloaded_snap.cards.len(), 1);
     assert!(!reloaded_snap.cards.contains_key(&card2_id));
@@ -1878,6 +1888,7 @@ fn hard_delete_card_clears_db_region_anchors_and_deletes_disk_blob_files() {
             title: "Vault Paper".to_string(),
             file_path: "/vault/paper.pdf".to_string(),
             relative_path: Some("paper.pdf".to_string()),
+            format: DocumentFormat::Pdf,
             page_count: 10,
             fingerprint: sample_fingerprint("vault_paper"),
             now_ms: 1_000,
@@ -2010,6 +2021,7 @@ fn hard_delete_card_preserves_shared_region_blob_file_when_referenced_by_another
             title: "Shared Doc".to_string(),
             file_path: "/vault/shared.pdf".to_string(),
             relative_path: Some("shared.pdf".to_string()),
+            format: DocumentFormat::Pdf,
             page_count: 8,
             fingerprint: sample_fingerprint("shared_doc"),
             now_ms: 1_000,
@@ -2093,4 +2105,217 @@ fn hard_delete_card_preserves_shared_region_blob_file_when_referenced_by_another
         !asset_file.exists(),
         "assets/<hash>.png must be deleted after last referencing card is removed"
     );
+}
+
+#[test]
+fn upgrades_v3_sqlite_file_on_disk_to_v4_preserving_and_backfilling_format() {
+    let dir = TempDbDir::new("v3_to_v4_upgrade");
+    let db_path = dir.path("legacy_v3.db");
+
+    let doc_pdf_id = DocumentId::new();
+    let doc_img_id = DocumentId::new();
+    let doc_md_id = DocumentId::new();
+    let doc_txt_id = DocumentId::new();
+    let doc_epub_id = DocumentId::new();
+    let doc_unknown_id = DocumentId::new();
+    let card_id = CardId::new();
+
+    // Create a genuine Schema v3 SQLite database on disk (without documents.format).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE workspace_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE documents (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                file_path TEXT NOT NULL UNIQUE,
+                relative_path TEXT,
+                page_count INTEGER NOT NULL,
+                file_size INTEGER NOT NULL,
+                head_tail_blake3 TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE anchors (
+                id TEXT PRIMARY KEY,
+                doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                page_idx INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE cards (
+                id TEXT PRIMARY KEY,
+                anchor_id TEXT REFERENCES anchors(id) ON DELETE SET NULL,
+                excerpt_text TEXT NOT NULL,
+                note_markdown TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                title TEXT,
+                color TEXT,
+                seq_no INTEGER NOT NULL DEFAULT 0,
+                custom_title TEXT
+            );
+            CREATE TABLE card_anchors (
+                card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                anchor_id TEXT NOT NULL REFERENCES anchors(id) ON DELETE CASCADE,
+                sort_order INTEGER NOT NULL,
+                PRIMARY KEY (card_id, anchor_id)
+            );
+            CREATE TABLE mindmap_nodes (
+                id TEXT PRIMARY KEY,
+                card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                parent_id TEXT REFERENCES mindmap_nodes(id) ON DELETE RESTRICT,
+                x REAL NOT NULL,
+                y REAL NOT NULL,
+                collapsed INTEGER NOT NULL,
+                order_index INTEGER NOT NULL
+            );
+            CREATE TABLE card_links (
+                id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                target_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                label TEXT,
+                created_at_ms INTEGER NOT NULL,
+                UNIQUE(source_id, target_id),
+                CHECK(source_id != target_id)
+            );
+            CREATE INDEX idx_documents_relative_path ON documents(relative_path);
+            INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 1000);
+            INSERT INTO schema_migrations (version, applied_at_ms) VALUES (2, 2000);
+            INSERT INTO schema_migrations (version, applied_at_ms) VALUES (3, 3000);
+            INSERT INTO workspace_meta (key, value) VALUES ('next_card_seq_no', '2');
+            ",
+        )
+        .unwrap();
+
+        for (id, title, path, rel) in [
+            (doc_pdf_id, "V3 PDF", "/vault/guide.pdf", "guide.pdf"),
+            (doc_img_id, "V3 Image", "/vault/diagram.PNG", "diagram.PNG"),
+            (doc_md_id, "V3 Markdown", "/vault/notes.md", "notes.md"),
+            (doc_txt_id, "V3 Text", "/vault/readme.txt", "readme.txt"),
+            (doc_epub_id, "V3 Epub", "/vault/book.epub", "book.epub"),
+            (
+                doc_unknown_id,
+                "V3 Unknown",
+                "/vault/legacy.unknown",
+                "legacy.unknown",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO documents (id, title, file_path, relative_path, page_count, file_size, head_tail_blake3, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    id.to_string(),
+                    title,
+                    path,
+                    rel,
+                    5_i64,
+                    2048_i64,
+                    format!("hash_{title}"),
+                    1_000_i64,
+                ],
+            )
+            .unwrap();
+        }
+
+        conn.execute(
+            "INSERT INTO cards (id, anchor_id, excerpt_text, note_markdown, tags_json, created_at_ms, updated_at_ms, title, color, seq_no, custom_title)
+             VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 1, ?7)",
+            rusqlite::params![
+                card_id.to_string(),
+                "Preserved v3 card",
+                "Still intact after v4 migration",
+                r#"["v3"]"#,
+                1_500_i64,
+                1_600_i64,
+                "V3 Note",
+            ],
+        )
+        .unwrap();
+    }
+
+    // Open with StorageEngine: should seamlessly migrate v3 -> v4 and backfill format from file_path.
+    let mut engine = StorageEngine::open(&db_path).unwrap();
+    assert_eq!(engine.schema_version().unwrap(), 4);
+    assert_eq!(engine.journal_mode().unwrap(), "wal");
+    assert!(engine.foreign_keys_enabled().unwrap());
+
+    let snap = engine.load_snapshot().unwrap();
+    assert_eq!(snap.documents.len(), 6);
+    assert_eq!(snap.cards.len(), 1);
+    assert_eq!(snap.cards[&card_id].excerpt_text, "Preserved v3 card");
+    assert_eq!(
+        snap.cards[&card_id].custom_title.as_deref(),
+        Some("V3 Note")
+    );
+    assert_eq!(snap.next_card_seq_no, 2);
+
+    assert_eq!(snap.documents[&doc_pdf_id].format, DocumentFormat::Pdf);
+    assert_eq!(snap.documents[&doc_img_id].format, DocumentFormat::Image);
+    assert_eq!(snap.documents[&doc_md_id].format, DocumentFormat::Markdown);
+    assert_eq!(
+        snap.documents[&doc_txt_id].format,
+        DocumentFormat::PlainText
+    );
+    assert_eq!(snap.documents[&doc_epub_id].format, DocumentFormat::Epub);
+    assert_eq!(snap.documents[&doc_unknown_id].format, DocumentFormat::Pdf);
+
+    // Round-trip all 5 DocumentFormat variants via Command::RegisterDocument on the upgraded v4 DB.
+    let mut state = WorkspaceState::from_snapshot(snap);
+    let mut registered_ids = Vec::new();
+    for (idx, (format, file_name)) in [
+        (DocumentFormat::Pdf, "new_doc.pdf"),
+        (DocumentFormat::Image, "new_img.webp"),
+        (DocumentFormat::Markdown, "new_note.markdown"),
+        (DocumentFormat::PlainText, "new_plain.txt"),
+        (DocumentFormat::Epub, "new_book.epub"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: format!("New {format:?}"),
+                file_path: format!("/vault/new/{file_name}"),
+                relative_path: Some(format!("new/{file_name}")),
+                format,
+                page_count: 1 + idx as u32,
+                fingerprint: sample_fingerprint(file_name),
+                now_ms: 4_000 + idx as i64,
+            })
+            .unwrap();
+        let new_id = match &ev[0] {
+            DomainEvent::DocumentRegistered(d) => {
+                assert_eq!(d.format, format);
+                d.id
+            }
+            other => panic!("unexpected event: {other:?}"),
+        };
+        engine.apply_events_sync(&ev).unwrap();
+        registered_ids.push((new_id, format));
+    }
+    drop(engine);
+
+    // Reopen to verify idempotency and exact persistence of all 5 DocumentFormat variants.
+    let reopened = StorageEngine::open(&db_path).unwrap();
+    assert_eq!(reopened.schema_version().unwrap(), 4);
+    let reloaded = reopened.load_snapshot().unwrap();
+    assert_eq!(&reloaded, state.snapshot());
+    for (doc_id, expected_format) in registered_ids {
+        assert_eq!(reloaded.documents[&doc_id].format, expected_format);
+    }
 }

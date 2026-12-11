@@ -89,7 +89,7 @@ pub fn render_doc_library_overlay(
                     // Header
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(format!("PDF 文档库（{} 篇）", docs.len()))
+                            egui::RichText::new(format!("文档库（{} 篇）", docs.len()))
                                 .size(theme::FONT_TITLE)
                                 .color(theme::TEXT_PRIMARY)
                                 .strong(),
@@ -116,7 +116,7 @@ pub fn render_doc_library_overlay(
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.label(
-                                    egui::RichText::new("当前 PDF 工作文件夹")
+                                    egui::RichText::new("当前工作文件夹")
                                         .size(theme::FONT_CAPTION)
                                         .color(theme::TEXT_TERTIARY),
                                 );
@@ -136,14 +136,14 @@ pub fn render_doc_library_overlay(
                                 |ui| {
                                     if ui
                                         .small_button("刷新扫描")
-                                        .on_hover_text("后台重新扫描当前工作文件夹中的 PDF 文件")
+                                        .on_hover_text("后台重新扫描当前工作文件夹中的受支持文档")
                                         .clicked()
                                     {
                                         intents.push(UiIntent::RefreshVaultFolder);
                                     }
                                     if ui
                                         .small_button("切换文件夹")
-                                        .on_hover_text("选择或切换本地 PDF 工作文件夹")
+                                        .on_hover_text("选择或切换本地工作文件夹")
                                         .clicked()
                                     {
                                         intents.push(UiIntent::RequestOpenVaultFolderDialog);
@@ -186,10 +186,10 @@ pub fn render_doc_library_overlay(
                                     ui.add_space(theme::SPACE_XS);
                                     ui.checkbox(
                                         &mut local.delete_doc_move_to_trash,
-                                        "同时将本地 PDF 文件移入回收目录（.glossgraph/trash/）",
+                                        "同时将本地原文件移入回收目录（.glossgraph/trash/）",
                                     );
                                     ui.label(
-                                        egui::RichText::new("未勾选时不会删除电脑本地原始 PDF 文件")
+                                        egui::RichText::new("未勾选时不会删除电脑本地原始文件")
                                             .size(theme::FONT_CAPTION)
                                             .color(theme::TEXT_TERTIARY),
                                     );
@@ -229,7 +229,7 @@ pub fn render_doc_library_overlay(
                             if docs.is_empty() {
                                 ui.add_space(theme::SPACE_MD);
                                 ui.label(
-                                    egui::RichText::new("文档库为空，点击下方「导入 PDF…」开始精读。")
+                                    egui::RichText::new("文档库为空，点击下方「导入文档」或拖拽文件至窗口开始精读。")
                                         .size(theme::FONT_BODY)
                                         .color(theme::TEXT_SECONDARY),
                                 );
@@ -250,6 +250,27 @@ pub fn render_doc_library_overlay(
                                         ui.horizontal(|ui| {
                                             ui.vertical(|ui| {
                                                 ui.horizontal_wrapped(|ui| {
+                                                    egui::Frame::NONE
+                                                        .fill(theme::SURFACE_SECONDARY)
+                                                        .corner_radius(theme::corner_sm())
+                                                        .stroke(egui::Stroke::new(
+                                                            1.0,
+                                                            theme::BORDER_STRONG,
+                                                        ))
+                                                        .inner_margin(egui::Margin::symmetric(
+                                                            theme::SPACE_XS as i8,
+                                                            1,
+                                                        ))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(
+                                                                    doc.format.badge_label(),
+                                                                )
+                                                                .size(theme::FONT_CAPTION)
+                                                                .color(theme::ACCENT)
+                                                                .strong(),
+                                                            );
+                                                        });
                                                     ui.label(
                                                         egui::RichText::new(truncate_preview(
                                                             &doc.title, 30,
@@ -366,7 +387,7 @@ pub fn render_doc_library_overlay(
                     ui.add_space(theme::SPACE_SM);
 
                     ui.horizontal(|ui| {
-                        if ui.button("导入 PDF…").clicked() {
+                        if ui.button("导入文档").clicked() {
                             intents.push(UiIntent::RequestOpenDocumentDialog);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -7,8 +7,11 @@ license.workspace = true
 [dependencies]
 gloss-core = { workspace = true }
 blake3 = { workspace = true }
+cosmic-text = { workspace = true }
 crossbeam-channel = { workspace = true }
 hayro = { workspace = true }
 image = { workspace = true }
 lru = { workspace = true }
+pulldown-cmark = { workspace = true }
 thiserror = { workspace = true }
+zip = { workspace = true }

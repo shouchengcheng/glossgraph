@@ -2,12 +2,13 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gloss_core::DocumentFormat;
 use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::error::StorageError;
 
 /// Current SQLite schema version supported by this build of `gloss-storage`.
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA_V1_SQL: &str = "
 CREATE TABLE IF NOT EXISTS documents (
@@ -91,6 +92,10 @@ ALTER TABLE cards ADD COLUMN custom_title TEXT;
 UPDATE cards SET custom_title = title WHERE title IS NOT NULL AND TRIM(title) != '';
 ALTER TABLE documents ADD COLUMN relative_path TEXT;
 CREATE INDEX IF NOT EXISTS idx_documents_relative_path ON documents(relative_path);
+";
+
+const SCHEMA_V4_SQL: &str = "
+ALTER TABLE documents ADD COLUMN format TEXT NOT NULL DEFAULT 'Pdf';
 ";
 
 /// Configures SQLite connection PRAGMAs (`busy_timeout`, `WAL`, `NORMAL`, `foreign_keys`).
@@ -192,6 +197,32 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         )?;
     }
 
+    if current_version < 4 {
+        tx.execute_batch(SCHEMA_V4_SQL)?;
+
+        let docs: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, file_path FROM documents")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        {
+            let mut update_stmt = tx.prepare("UPDATE documents SET format = ?1 WHERE id = ?2")?;
+            for (doc_id, file_path) in &docs {
+                let format = DocumentFormat::from_path_str_or_default(file_path).as_storage_str();
+                update_stmt.execute(params![format, doc_id])?;
+            }
+        }
+
+        let now_ms = current_timestamp_ms();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+            params![4_i64, now_ms],
+        )?;
+    }
+
     tx.commit()?;
     Ok(())
 }
@@ -225,14 +256,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn in_memory_migrations_create_schema_v3_without_fts5() {
+    fn in_memory_migrations_create_schema_v4_without_fts5() {
         let mut conn = Connection::open_in_memory().unwrap();
         configure_connection(&conn).unwrap();
         run_migrations(&mut conn).unwrap();
 
         let version = read_existing_schema_version(&conn).unwrap();
         assert_eq!(version, Some(CURRENT_SCHEMA_VERSION));
-        assert_eq!(CURRENT_SCHEMA_VERSION, 3);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 4);
 
         let mut stmt = conn
             .prepare(
@@ -302,7 +333,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(count, 3);
+        assert_eq!(count, 4);
 
         conn.execute(
             "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (99, 12345)",
@@ -324,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_v1_database_to_v3_idempotently() {
+    fn upgrades_v1_database_to_v4_idempotently() {
         let mut conn = Connection::open_in_memory().unwrap();
         configure_connection(&conn).unwrap();
         conn.execute_batch(
@@ -339,20 +370,20 @@ mod tests {
         .unwrap();
 
         run_migrations(&mut conn).unwrap();
-        assert_eq!(read_existing_schema_version(&conn).unwrap(), Some(3));
+        assert_eq!(read_existing_schema_version(&conn).unwrap(), Some(4));
 
-        // Running migrations again on an already-v3 DB is a no-op.
+        // Running migrations again on an already-v4 DB is a no-op.
         run_migrations(&mut conn).unwrap();
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(count, 3);
+        assert_eq!(count, 4);
     }
 
     #[test]
-    fn upgrades_v2_database_to_v3_idempotently() {
+    fn upgrades_v2_database_to_v4_idempotently() {
         let mut conn = Connection::open_in_memory().unwrap();
         configure_connection(&conn).unwrap();
         conn.execute_batch(
@@ -373,7 +404,7 @@ mod tests {
         .unwrap();
 
         run_migrations(&mut conn).unwrap();
-        assert_eq!(read_existing_schema_version(&conn).unwrap(), Some(3));
+        assert_eq!(read_existing_schema_version(&conn).unwrap(), Some(4));
 
         run_migrations(&mut conn).unwrap();
         let count: i64 = conn
@@ -381,6 +412,79 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(count, 3);
+        assert_eq!(count, 4);
+    }
+
+    #[test]
+    fn upgrades_v3_database_to_v4_idempotently_and_backfills_format() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);",
+        )
+        .unwrap();
+        conn.execute_batch(SCHEMA_V1_SQL).unwrap();
+        conn.execute_batch(SCHEMA_V2_SQL).unwrap();
+        conn.execute_batch(SCHEMA_V3_SQL).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (2, 2000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (3, 3000)",
+            [],
+        )
+        .unwrap();
+
+        for (id, path) in [
+            ("doc-pdf", "/vault/paper.pdf"),
+            ("doc-md", "/vault/notes.md"),
+            ("doc-img", "/vault/diagram.png"),
+            ("doc-txt", "/vault/readme.txt"),
+            ("doc-epub", "/vault/book.epub"),
+            ("doc-unknown", "/vault/archive.bin"),
+        ] {
+            conn.execute(
+                "INSERT INTO documents (id, title, file_path, relative_path, page_count, file_size, head_tail_blake3, created_at_ms)
+                 VALUES (?1, ?2, ?3, NULL, 1, 128, 'hash', 1000)",
+                params![id, id, path],
+            )
+            .unwrap();
+        }
+
+        run_migrations(&mut conn).unwrap();
+        assert_eq!(read_existing_schema_version(&conn).unwrap(), Some(4));
+
+        for (id, expected) in [
+            ("doc-pdf", "Pdf"),
+            ("doc-md", "Markdown"),
+            ("doc-img", "Image"),
+            ("doc-txt", "PlainText"),
+            ("doc-epub", "Epub"),
+            ("doc-unknown", "Pdf"),
+        ] {
+            let actual: String = conn
+                .query_row(
+                    "SELECT format FROM documents WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(actual, expected, "format mismatch for {id}");
+        }
+
+        run_migrations(&mut conn).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 4);
     }
 }

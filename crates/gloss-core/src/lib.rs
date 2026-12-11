@@ -10,6 +10,6 @@ pub use command::{Command, CoreError, DomainEvent, MindMapInsertSpec};
 pub use id::{AnchorId, CardId, DocumentId, LinkId, MindMapNodeId};
 pub use model::{
     Anchor, AnchorPayload, AnnotationColor, AnnotationStyle, Card, CardLink, Document,
-    DocumentFingerprint, MindMapNode, NormPoint, NormQuad, NormRect,
+    DocumentFingerprint, DocumentFormat, MindMapNode, NormPoint, NormQuad, NormRect,
 };
 pub use state::{UndoRedoStack, WorkspaceSnapshot, WorkspaceState};

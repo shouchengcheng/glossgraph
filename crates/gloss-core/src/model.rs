@@ -317,7 +317,111 @@ pub struct DocumentFingerprint {
     pub head_tail_blake3: String,
 }
 
-/// A registered PDF document in the workspace.
+/// Supported document formats in a GlossGraph workspace.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default,
+)]
+pub enum DocumentFormat {
+    #[default]
+    Pdf,
+    Image,
+    Markdown,
+    PlainText,
+    Epub,
+}
+
+impl DocumentFormat {
+    /// All supported lowercase file extensions (without leading dot).
+    pub const SUPPORTED_EXTENSIONS: &'static [&'static str] = &[
+        "pdf", "png", "jpg", "jpeg", "webp", "md", "markdown", "txt", "epub",
+    ];
+
+    /// Maps a file extension (case-insensitive, without leading dot) to a [`DocumentFormat`].
+    #[must_use]
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        if ext.eq_ignore_ascii_case("pdf") {
+            Some(Self::Pdf)
+        } else if ext.eq_ignore_ascii_case("png")
+            || ext.eq_ignore_ascii_case("jpg")
+            || ext.eq_ignore_ascii_case("jpeg")
+            || ext.eq_ignore_ascii_case("webp")
+        {
+            Some(Self::Image)
+        } else if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
+            Some(Self::Markdown)
+        } else if ext.eq_ignore_ascii_case("txt") {
+            Some(Self::PlainText)
+        } else if ext.eq_ignore_ascii_case("epub") {
+            Some(Self::Epub)
+        } else {
+            None
+        }
+    }
+
+    /// Infers [`DocumentFormat`] from a file path's extension.
+    #[must_use]
+    pub fn from_path(path: &std::path::Path) -> Option<Self> {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .and_then(Self::from_extension)
+    }
+
+    /// Infers [`DocumentFormat`] from a path string, falling back to [`DocumentFormat::Pdf`].
+    #[must_use]
+    pub fn from_path_str_or_default(path: &str) -> Self {
+        Self::from_path(std::path::Path::new(path)).unwrap_or_default()
+    }
+
+    /// Returns a compact UI badge label for this document format.
+    #[must_use]
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Pdf => "PDF",
+            Self::Image => "IMG",
+            Self::Markdown => "MD",
+            Self::PlainText => "TXT",
+            Self::Epub => "EPUB",
+        }
+    }
+
+    /// Returns the canonical storage string representation for SQLite persistence.
+    #[must_use]
+    pub const fn as_storage_str(self) -> &'static str {
+        match self {
+            Self::Pdf => "Pdf",
+            Self::Image => "Image",
+            Self::Markdown => "Markdown",
+            Self::PlainText => "PlainText",
+            Self::Epub => "Epub",
+        }
+    }
+
+    /// Parses a storage string representation (case-insensitively) into a [`DocumentFormat`].
+    #[must_use]
+    pub fn from_storage_str(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("Pdf") {
+            Some(Self::Pdf)
+        } else if s.eq_ignore_ascii_case("Image") {
+            Some(Self::Image)
+        } else if s.eq_ignore_ascii_case("Markdown") {
+            Some(Self::Markdown)
+        } else if s.eq_ignore_ascii_case("PlainText") {
+            Some(Self::PlainText)
+        } else if s.eq_ignore_ascii_case("Epub") {
+            Some(Self::Epub)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` if `ext` (case-insensitive, without leading dot) is a supported document extension.
+    #[must_use]
+    pub fn is_supported_extension(ext: &str) -> bool {
+        Self::from_extension(ext).is_some()
+    }
+}
+
+/// A registered document in the workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Document {
     pub id: DocumentId,
@@ -325,6 +429,8 @@ pub struct Document {
     pub file_path: String,
     #[serde(default)]
     pub relative_path: Option<String>,
+    #[serde(default)]
+    pub format: DocumentFormat,
     pub page_count: u32,
     pub fingerprint: DocumentFingerprint,
     pub created_at_ms: i64,

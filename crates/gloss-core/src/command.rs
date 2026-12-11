@@ -6,7 +6,7 @@ use thiserror::Error;
 use crate::id::{AnchorId, CardId, DocumentId, LinkId, MindMapNodeId};
 use crate::model::{
     Anchor, AnnotationColor, AnnotationStyle, Card, CardLink, Document, DocumentFingerprint,
-    MindMapNode, NormQuad, NormRect,
+    DocumentFormat, MindMapNode, NormQuad, NormRect,
 };
 
 /// Placement specification for optionally inserting a newly created card onto the mind map.
@@ -26,6 +26,8 @@ pub enum Command {
         file_path: String,
         #[serde(default)]
         relative_path: Option<String>,
+        #[serde(default)]
+        format: DocumentFormat,
         page_count: u32,
         fingerprint: DocumentFingerprint,
         now_ms: i64,

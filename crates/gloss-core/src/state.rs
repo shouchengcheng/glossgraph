@@ -8,7 +8,7 @@ use crate::command::{Command, CoreError, DomainEvent, MindMapInsertSpec};
 use crate::id::{AnchorId, CardId, DocumentId, LinkId, MindMapNodeId};
 use crate::model::{
     Anchor, AnchorPayload, AnnotationColor, Card, CardLink, Document, DocumentFingerprint,
-    MindMapNode, NormQuad, NormRect,
+    DocumentFormat, MindMapNode, NormQuad, NormRect,
 };
 
 /// Serializable snapshot of all persisted workspace entities.
@@ -795,6 +795,7 @@ impl WorkspaceState {
                 title,
                 file_path,
                 relative_path,
+                format,
                 page_count,
                 fingerprint,
                 now_ms,
@@ -803,6 +804,7 @@ impl WorkspaceState {
                 title,
                 file_path,
                 relative_path,
+                format,
                 page_count,
                 fingerprint,
                 now_ms,
@@ -1008,6 +1010,7 @@ impl WorkspaceState {
         title: String,
         file_path: String,
         relative_path: Option<String>,
+        format: DocumentFormat,
         page_count: u32,
         fingerprint: DocumentFingerprint,
         now_ms: i64,
@@ -1031,6 +1034,7 @@ impl WorkspaceState {
             title,
             file_path,
             relative_path,
+            format,
             page_count,
             fingerprint,
             created_at_ms: now_ms,
@@ -2629,6 +2633,7 @@ mod tests {
                 title: "Designing Data-Intensive Applications".to_string(),
                 file_path: "/books/ddia.pdf".to_string(),
                 relative_path: Some("ddia.pdf".to_string()),
+                format: DocumentFormat::Pdf,
                 page_count: 10,
                 fingerprint: sample_fingerprint(),
                 now_ms: 1_000,
@@ -2828,6 +2833,7 @@ mod tests {
                 title: "Doc A".to_string(),
                 file_path: "/tmp/a.pdf".to_string(),
                 relative_path: Some("a.pdf".to_string()),
+                format: DocumentFormat::Pdf,
                 page_count: 5,
                 fingerprint: sample_fingerprint(),
                 now_ms: 100,
@@ -2840,6 +2846,7 @@ mod tests {
                 title: "Doc A dup".to_string(),
                 file_path: "/tmp/other.pdf".to_string(),
                 relative_path: None,
+                format: DocumentFormat::Pdf,
                 page_count: 5,
                 fingerprint: sample_fingerprint(),
                 now_ms: 101,
@@ -2853,6 +2860,7 @@ mod tests {
                 title: "Doc A path dup".to_string(),
                 file_path: "/tmp/a.pdf".to_string(),
                 relative_path: None,
+                format: DocumentFormat::Pdf,
                 page_count: 5,
                 fingerprint: sample_fingerprint(),
                 now_ms: 102,
@@ -3697,6 +3705,7 @@ mod tests {
                 title: "Second Book".to_string(),
                 file_path: "/books/other.pdf".to_string(),
                 relative_path: Some("other.pdf".to_string()),
+                format: DocumentFormat::Pdf,
                 page_count: 3,
                 fingerprint: DocumentFingerprint {
                     file_size: 2048,
@@ -5157,6 +5166,7 @@ mod tests {
                 title: "Second Paper".to_string(),
                 file_path: "/books/paper2.pdf".to_string(),
                 relative_path: Some("paper2.pdf".to_string()),
+                format: DocumentFormat::Pdf,
                 page_count: 8,
                 fingerprint: DocumentFingerprint {
                     file_size: 8192,
@@ -5808,5 +5818,169 @@ mod tests {
         assert!(state.snapshot().mindmap_nodes.contains_key(&n1));
         assert!(state.snapshot().card_links.contains_key(&link_id));
         assert_eq!(state.snapshot().mindmap_nodes[&n_child].parent_id, Some(n1));
+    }
+
+    #[test]
+    fn document_format_extension_and_path_mapping() {
+        assert_eq!(DocumentFormat::default(), DocumentFormat::Pdf);
+
+        assert_eq!(
+            DocumentFormat::from_extension("pdf"),
+            Some(DocumentFormat::Pdf)
+        );
+        assert_eq!(
+            DocumentFormat::from_extension("PDF"),
+            Some(DocumentFormat::Pdf)
+        );
+        for ext in ["png", "PNG", "jpg", "JPG", "jpeg", "JpEg", "webp", "WEBP"] {
+            assert_eq!(
+                DocumentFormat::from_extension(ext),
+                Some(DocumentFormat::Image),
+                "extension {ext} should map to Image"
+            );
+        }
+        for ext in ["md", "MD", "markdown", "Markdown"] {
+            assert_eq!(
+                DocumentFormat::from_extension(ext),
+                Some(DocumentFormat::Markdown),
+                "extension {ext} should map to Markdown"
+            );
+        }
+        assert_eq!(
+            DocumentFormat::from_extension("txt"),
+            Some(DocumentFormat::PlainText)
+        );
+        assert_eq!(
+            DocumentFormat::from_extension("TXT"),
+            Some(DocumentFormat::PlainText)
+        );
+        assert_eq!(
+            DocumentFormat::from_extension("epub"),
+            Some(DocumentFormat::Epub)
+        );
+        assert_eq!(
+            DocumentFormat::from_extension("EPUB"),
+            Some(DocumentFormat::Epub)
+        );
+        assert_eq!(DocumentFormat::from_extension("docx"), None);
+        assert_eq!(DocumentFormat::from_extension(""), None);
+
+        for ext in DocumentFormat::SUPPORTED_EXTENSIONS {
+            assert!(
+                DocumentFormat::is_supported_extension(ext),
+                "SUPPORTED_EXTENSIONS entry {ext} must be supported"
+            );
+        }
+        assert!(!DocumentFormat::is_supported_extension("docx"));
+        assert!(!DocumentFormat::is_supported_extension(""));
+
+        assert_eq!(
+            DocumentFormat::from_path(std::path::Path::new("/vault/notes/README.MD")),
+            Some(DocumentFormat::Markdown)
+        );
+        assert_eq!(
+            DocumentFormat::from_path(std::path::Path::new("/vault/no_ext")),
+            None
+        );
+        assert_eq!(
+            DocumentFormat::from_path_str_or_default("/vault/book.epub"),
+            DocumentFormat::Epub
+        );
+        assert_eq!(
+            DocumentFormat::from_path_str_or_default("/vault/unknown.bin"),
+            DocumentFormat::Pdf
+        );
+    }
+
+    #[test]
+    fn document_format_badge_labels_and_storage_roundtrip() {
+        let cases = [
+            (DocumentFormat::Pdf, "PDF", "Pdf"),
+            (DocumentFormat::Image, "IMG", "Image"),
+            (DocumentFormat::Markdown, "MD", "Markdown"),
+            (DocumentFormat::PlainText, "TXT", "PlainText"),
+            (DocumentFormat::Epub, "EPUB", "Epub"),
+        ];
+        for (fmt, badge, storage) in cases {
+            assert_eq!(fmt.badge_label(), badge);
+            assert_eq!(fmt.as_storage_str(), storage);
+            assert_eq!(DocumentFormat::from_storage_str(storage), Some(fmt));
+            assert_eq!(
+                DocumentFormat::from_storage_str(&storage.to_ascii_lowercase()),
+                Some(fmt)
+            );
+            assert_eq!(
+                DocumentFormat::from_storage_str(&storage.to_ascii_uppercase()),
+                Some(fmt)
+            );
+        }
+        assert_eq!(DocumentFormat::from_storage_str("Unknown"), None);
+        assert_eq!(DocumentFormat::from_storage_str(""), None);
+    }
+
+    #[test]
+    fn document_format_serde_backwards_compatibility_and_register_document() {
+        let doc_id = DocumentId::new();
+        let legacy_doc_json = format!(
+            r#"{{
+                "id": "{doc_id}",
+                "title": "Legacy Book",
+                "file_path": "/books/legacy.pdf",
+                "page_count": 42,
+                "fingerprint": {{
+                    "file_size": 1024,
+                    "head_tail_blake3": "abcd"
+                }},
+                "created_at_ms": 12345
+            }}"#
+        );
+        let legacy_doc: Document = serde_json::from_str(&legacy_doc_json).unwrap();
+        assert_eq!(legacy_doc.format, DocumentFormat::Pdf);
+        assert_eq!(legacy_doc.relative_path, None);
+
+        let legacy_cmd_json = r#"{
+            "RegisterDocument": {
+                "doc_id": null,
+                "title": "Legacy Cmd",
+                "file_path": "/books/legacy_cmd.pdf",
+                "page_count": 12,
+                "fingerprint": {
+                    "file_size": 512,
+                    "head_tail_blake3": "ef01"
+                },
+                "now_ms": 999
+            }
+        }"#;
+        let legacy_cmd: Command = serde_json::from_str(legacy_cmd_json).unwrap();
+        match &legacy_cmd {
+            Command::RegisterDocument { format, .. } => {
+                assert_eq!(*format, DocumentFormat::Pdf);
+            }
+            other => panic!("expected RegisterDocument, got {other:?}"),
+        }
+
+        let mut state = WorkspaceState::new();
+        let events = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "Design Notes".to_string(),
+                file_path: "/vault/design.md".to_string(),
+                relative_path: Some("design.md".to_string()),
+                format: DocumentFormat::Markdown,
+                page_count: 4,
+                fingerprint: sample_fingerprint(),
+                now_ms: 2_000,
+            })
+            .unwrap();
+        match &events[0] {
+            DomainEvent::DocumentRegistered(doc) => {
+                assert_eq!(doc.format, DocumentFormat::Markdown);
+                assert_eq!(
+                    state.snapshot().documents[&doc.id].format,
+                    DocumentFormat::Markdown
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

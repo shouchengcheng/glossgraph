@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use gloss_core::{AnnotationColor, CardId, MindMapNodeId};
 
+use crate::markdown_view;
 use crate::theme;
 use crate::view_model::{
     clamp_to_viewport, compute_fit_to_view_camera, compute_mindmap_card_body_size,
@@ -1598,14 +1599,13 @@ pub fn render_mindmap_pane(
                                     .layout(egui::Layout::top_down(egui::Align::Min)),
                             );
                             text_ui.shrink_clip_rect(text_rect.intersect(canvas_rect));
-                            text_ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(note_text)
-                                        .size(note_font_size)
-                                        .color(theme::TEXT_SECONDARY),
-                                )
-                                .wrap()
-                                .selectable(false),
+                            let avail_world_w = (nw - theme::SPACE_SM * 2.0 - 16.0).max(24.0);
+                            let cached_md =
+                                local.markdown_cache.get_or_parse(note_text, avail_world_w);
+                            markdown_view::render_markdown_blocks(
+                                &mut text_ui,
+                                &cached_md,
+                                note_font_size,
                             );
                         }
                     }

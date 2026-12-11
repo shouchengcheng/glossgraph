@@ -2,13 +2,168 @@
 
 use std::collections::HashSet;
 
-use gloss_core::{AnchorPayload, Card, CardId};
+use gloss_core::{AnchorPayload, Card, CardId, Document};
 
+use crate::doc_library::count_document_associations;
+use crate::markdown_view;
 use crate::text_shaper::TextShaper;
 use crate::theme;
 use crate::view_model::{
     truncate_preview, CardPoolFilter, InspectorTab, UiIntent, UiLocalState, UiViewModel,
 };
+
+fn render_format_badge(ui: &mut egui::Ui, badge: &str) {
+    egui::Frame::NONE
+        .fill(theme::SURFACE_SECONDARY)
+        .corner_radius(theme::corner_sm())
+        .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
+        .inner_margin(egui::Margin::symmetric(theme::SPACE_XS as i8, 1))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(badge)
+                    .size(theme::FONT_CAPTION)
+                    .color(theme::ACCENT)
+                    .strong(),
+            );
+        });
+}
+
+fn render_documents_tab(
+    ui: &mut egui::Ui,
+    vm: &UiViewModel<'_>,
+    local: &mut UiLocalState,
+    intents: &mut Vec<UiIntent>,
+) {
+    ui.horizontal(|ui| {
+        if ui
+            .small_button("导入文档")
+            .on_hover_text("导入 PDF / 图片 / Markdown / TXT / EPUB 至当前工作文件夹 (Ctrl+O)")
+            .clicked()
+        {
+            intents.push(UiIntent::RequestOpenDocumentDialog);
+        }
+        if ui
+            .small_button("刷新扫描")
+            .on_hover_text("重新扫描当前工作文件夹中的受支持文档")
+            .clicked()
+        {
+            intents.push(UiIntent::RefreshVaultFolder);
+        }
+    });
+
+    ui.add_space(theme::SPACE_XS);
+    ui.add(egui::Separator::default().horizontal());
+    ui.add_space(theme::SPACE_XS);
+
+    let mut docs: Vec<&Document> = vm.snapshot.documents.values().collect();
+    docs.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));
+
+    if docs.is_empty() {
+        ui.label(
+            egui::RichText::new(
+                "当前工作文件夹暂无受支持文档，可点击上方「导入文档」或直接拖拽文件至窗口。",
+            )
+            .size(theme::FONT_BODY)
+            .color(theme::TEXT_SECONDARY),
+        );
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("inspector_documents_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for doc in docs {
+                let is_active = vm.active_doc_id == Some(doc.id);
+                let path_ok = vm.doc_path_exists.get(&doc.id).copied().unwrap_or(true);
+                let (_, card_count) = count_document_associations(vm.snapshot, doc.id);
+
+                let frame = if is_active {
+                    theme::card_group_frame().stroke(egui::Stroke::new(1.5, theme::ACCENT))
+                } else {
+                    theme::card_group_frame()
+                };
+
+                frame.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        render_format_badge(ui, doc.format.badge_label());
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(truncate_preview(&doc.title, 18))
+                                        .size(theme::FONT_BODY)
+                                        .color(theme::TEXT_PRIMARY)
+                                        .strong(),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(format!("打开文档：{}", doc.file_path))
+                            .clicked()
+                            && !is_active
+                        {
+                            intents.push(UiIntent::SelectDocument(doc.id));
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let del_btn = egui::Button::new(
+                                egui::RichText::new("删除")
+                                    .size(theme::FONT_CAPTION)
+                                    .color(theme::STATUS_DANGER),
+                            )
+                            .small();
+                            if ui
+                                .add(del_btn)
+                                .on_hover_text("移除文档记录（可选将原文件移入回收目录）")
+                                .clicked()
+                            {
+                                local.doc_library_open = true;
+                                local.pending_delete_doc_id = Some(doc.id);
+                                local.delete_doc_move_to_trash = false;
+                            }
+                            if is_active {
+                                ui.label(
+                                    egui::RichText::new("当前")
+                                        .size(theme::FONT_CAPTION)
+                                        .color(theme::ACCENT),
+                                );
+                            }
+                        });
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} 页 · {} 张卡片",
+                                doc.page_count, card_count
+                            ))
+                            .size(theme::FONT_CAPTION)
+                            .color(theme::TEXT_SECONDARY),
+                        );
+                        if !path_ok {
+                            ui.label(
+                                egui::RichText::new("缺失")
+                                    .size(theme::FONT_CAPTION)
+                                    .color(theme::STATUS_WARNING),
+                            );
+                        }
+                        if let Some(rel) = doc
+                            .relative_path
+                            .as_deref()
+                            .filter(|p| !p.trim().is_empty())
+                        {
+                            ui.label(
+                                egui::RichText::new(truncate_preview(rel, 24))
+                                    .size(theme::FONT_CAPTION)
+                                    .color(theme::TEXT_TERTIARY),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(theme::SPACE_XS);
+            }
+        });
+}
 
 fn card_list_label(card: &Card, max_chars: usize) -> String {
     match card.custom_title_trimmed() {
@@ -228,25 +383,41 @@ pub fn render_inspector_pane(
 ) {
     local.sync_selected_card(vm.snapshot, vm.selected_card_id);
 
+    let total_docs = vm.snapshot.documents.len();
     let total_cards = vm.snapshot.cards.len();
     ui.horizontal(|ui| {
         if ui
-            .add(egui::Button::selectable(
-                local.inspector_tab == InspectorTab::Details,
-                "卡片详情",
-            ))
+            .add(
+                egui::Button::selectable(
+                    local.inspector_tab == InspectorTab::Documents,
+                    format!("文档 ({total_docs})"),
+                )
+                .small(),
+            )
             .clicked()
         {
-            local.inspector_tab = InspectorTab::Details;
+            local.inspector_tab = InspectorTab::Documents;
         }
         if ui
-            .add(egui::Button::selectable(
-                local.inspector_tab == InspectorTab::CardPool,
-                format!("卡片列表 ({total_cards})"),
-            ))
+            .add(
+                egui::Button::selectable(
+                    local.inspector_tab == InspectorTab::CardPool,
+                    format!("卡片 ({total_cards})"),
+                )
+                .small(),
+            )
             .clicked()
         {
             local.inspector_tab = InspectorTab::CardPool;
+        }
+        if ui
+            .add(
+                egui::Button::selectable(local.inspector_tab == InspectorTab::Details, "详情")
+                    .small(),
+            )
+            .clicked()
+        {
+            local.inspector_tab = InspectorTab::Details;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
@@ -263,6 +434,10 @@ pub fn render_inspector_pane(
     ui.add(egui::Separator::default().horizontal());
     ui.add_space(theme::SPACE_XS);
 
+    if local.inspector_tab == InspectorTab::Documents {
+        render_documents_tab(ui, vm, local, intents);
+        return;
+    }
     if local.inspector_tab == InspectorTab::CardPool {
         render_card_pool_tab(ui, vm, local, intents);
         return;
@@ -501,49 +676,111 @@ pub fn render_inspector_pane(
             ui.separator();
             ui.add_space(theme::SPACE_SM);
 
-            // Editable Markdown note + live TextShaper metrics
-            ui.label(
-                egui::RichText::new("Markdown 批注")
-                    .size(theme::FONT_SUBHEAD)
-                    .color(theme::TEXT_PRIMARY)
-                    .strong(),
-            );
-            ui.add_space(theme::SPACE_XS);
-            ui.add(
-                egui::TextEdit::multiline(&mut local.note_draft)
-                    .desired_rows(5)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("在此输入 Markdown 批注…"),
-            );
-            let wrap_width = ui.available_width().max(120.0);
-            let shaped = shaper.measure_wrapped_text(
-                &local.note_draft,
-                theme::FONT_BODY,
-                theme::FONT_BODY + theme::SPACE_XS,
-                wrap_width,
-            );
+            // Markdown note: cached rendered preview by default, click or "编辑" to switch to TextEdit
+            let mut commit_and_exit_edit = false;
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(format!(
-                        "{} 行 · {:.0}×{:.0}px",
-                        shaped.line_count, shaped.width, shaped.height
-                    ))
-                    .size(theme::FONT_CAPTION)
-                    .color(theme::TEXT_TERTIARY),
+                    egui::RichText::new("Markdown 批注")
+                        .size(theme::FONT_SUBHEAD)
+                        .color(theme::TEXT_PRIMARY)
+                        .strong(),
                 );
-                if ui
-                    .add_enabled(
-                        local.note_draft != card.note_markdown,
-                        egui::Button::new("保存批注"),
-                    )
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if local.inspector_note_editing {
+                        if ui.small_button("完成").clicked() {
+                            commit_and_exit_edit = true;
+                        }
+                    } else if ui.small_button("编辑").clicked() {
+                        local.inspector_note_editing = true;
+                        local.inspector_note_just_opened = true;
+                    }
+                });
+            });
+            ui.add_space(theme::SPACE_XS);
+
+            let wrap_width = ui.available_width().max(120.0);
+            if local.inspector_note_editing {
+                let edit_resp = ui.add(
+                    egui::TextEdit::multiline(&mut local.note_draft)
+                        .desired_rows(5)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("在此输入 Markdown 批注…"),
+                );
+                if local.inspector_note_just_opened {
+                    edit_resp.request_focus();
+                    local.inspector_note_just_opened = false;
+                } else if edit_resp.lost_focus() {
+                    commit_and_exit_edit = true;
+                }
+
+                let shaped = shaper.measure_wrapped_text(
+                    &local.note_draft,
+                    theme::FONT_BODY,
+                    theme::FONT_BODY + theme::SPACE_XS,
+                    wrap_width,
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} 行 · {:.0}×{:.0}px",
+                            shaped.line_count, shaped.width, shaped.height
+                        ))
+                        .size(theme::FONT_CAPTION)
+                        .color(theme::TEXT_TERTIARY),
+                    );
+                    if ui
+                        .add_enabled(
+                            local.note_draft != card.note_markdown,
+                            egui::Button::new("保存批注").small(),
+                        )
+                        .clicked()
+                    {
+                        intents.push(UiIntent::UpdateCardNote {
+                            card_id: card.id,
+                            note_markdown: local.note_draft.clone(),
+                        });
+                    }
+                });
+
+                if commit_and_exit_edit {
+                    if local.note_draft != card.note_markdown {
+                        intents.push(UiIntent::UpdateCardNote {
+                            card_id: card.id,
+                            note_markdown: local.note_draft.clone(),
+                        });
+                    }
+                    local.inspector_note_editing = false;
+                    local.inspector_note_just_opened = false;
+                }
+            } else {
+                let preview_frame = theme::card_group_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if local.note_draft.trim().is_empty() {
+                        ui.label(
+                            egui::RichText::new("点击此处或「编辑」输入 Markdown 批注…")
+                                .size(theme::FONT_BODY)
+                                .color(theme::TEXT_TERTIARY),
+                        );
+                    } else {
+                        let cached = local
+                            .markdown_cache
+                            .get_or_parse(&local.note_draft, wrap_width);
+                        markdown_view::render_markdown_blocks(ui, &cached, theme::FONT_BODY);
+                    }
+                });
+                let click_resp = ui.interact(
+                    preview_frame.response.rect,
+                    ui.make_persistent_id(("inspector_note_preview_click", card.id)),
+                    egui::Sense::click(),
+                );
+                if click_resp
+                    .on_hover_text("点击切换为 Markdown 编辑模式")
                     .clicked()
                 {
-                    intents.push(UiIntent::UpdateCardNote {
-                        card_id: card.id,
-                        note_markdown: local.note_draft.clone(),
-                    });
+                    local.inspector_note_editing = true;
+                    local.inspector_note_just_opened = true;
                 }
-            });
+            }
 
             ui.add_space(theme::SPACE_SM);
             ui.separator();

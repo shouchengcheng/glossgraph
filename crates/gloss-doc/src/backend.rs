@@ -5,7 +5,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
-use gloss_core::NormRect;
+use gloss_core::{DocumentFormat, NormRect};
 use hayro::hayro_interpret::font::{Glyph, GlyphRun};
 use hayro::hayro_interpret::hayro_cmap::BfString;
 use hayro::hayro_interpret::{
@@ -18,15 +18,17 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 
-use crate::coords::CharBox;
+use crate::coords::{extract_text_selection, CharBox};
 use crate::error::DocError;
+use crate::image_backend::ImageDocBackend;
+use crate::reflow_backend::ReflowTextBackend;
 
 const MIN_PDF_BYTES: usize = 20;
 const HEADER_MAGIC_WINDOW: usize = 1024;
 const VALIDATION_CHUNK_BYTES: usize = 4096;
-const MAX_RENDER_DIMENSION_PX: f32 = 4096.0;
-const MIN_ZOOM: f32 = 0.1;
-const MAX_ZOOM: f32 = 8.0;
+pub(crate) const MAX_RENDER_DIMENSION_PX: f32 = 4096.0;
+pub(crate) const MIN_ZOOM: f32 = 0.1;
+pub(crate) const MAX_ZOOM: f32 = 8.0;
 
 /// Active PDF rendering and text extraction backend kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,6 +52,42 @@ pub struct RenderedPage {
     pub rgba: Arc<[u8]>,
 }
 
+/// Unified pure-Rust document rendering and text extraction backend for all supported formats.
+pub trait DocumentBackend: Send + Sync {
+    /// Returns the detected [`DocumentFormat`] of this opened document.
+    fn format(&self) -> DocumentFormat;
+
+    /// Returns the total number of pages (physical or virtual) in the document.
+    fn page_count(&self) -> u32;
+
+    /// Returns the logical `(width_pt, height_pt)` dimensions for zero-based `page_idx`.
+    fn page_size_pt(&self, page_idx: u32) -> Result<(f32, f32), DocError>;
+
+    /// Rasterizes zero-based `page_idx` at `scale_factor` into an unpremultiplied RGBA8 bitmap.
+    fn render_page_rgba(&self, page_idx: u32, scale_factor: f32) -> Result<RenderedPage, DocError>;
+
+    /// Extracts text intersecting `norm_rect` on zero-based `page_idx`.
+    fn extract_text_in_rect(&self, page_idx: u32, norm_rect: NormRect) -> Result<String, DocError>;
+}
+
+/// Metadata and backend handle for a document opened via [`DocumentEngine::open_document`].
+pub struct OpenedDocument {
+    pub format: DocumentFormat,
+    pub page_count: u32,
+    pub page_sizes_pt: Vec<(f32, f32)>,
+    pub backend: Arc<dyn DocumentBackend>,
+}
+
+impl std::fmt::Debug for OpenedDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedDocument")
+            .field("format", &self.format)
+            .field("page_count", &self.page_count)
+            .field("page_sizes_pt", &self.page_sizes_pt)
+            .finish()
+    }
+}
+
 /// Factory interface for opening PDF documents using a specific rendering engine.
 pub trait PdfBackend: Send + Sync {
     /// Identifies which backend implementation this engine uses.
@@ -59,12 +97,17 @@ pub trait PdfBackend: Send + Sync {
     fn open_file(&self, path: &Path) -> Result<Box<dyn LoadedPdfDocument>, DocError>;
 }
 
-/// Thread-confined handle to an opened PDF document.
+/// Thread-confined handle to an opened document (PDF, Image, Markdown, PlainText, or EPUB).
 pub trait LoadedPdfDocument: Send {
+    /// Returns the [`DocumentFormat`] of this opened document (defaults to [`DocumentFormat::Pdf`]).
+    fn format(&self) -> DocumentFormat {
+        DocumentFormat::Pdf
+    }
+
     /// Returns the total number of pages in the document.
     fn page_count(&self) -> u32;
 
-    /// Returns the page dimensions in PDF points for zero-based `page_idx`.
+    /// Returns the page dimensions in logical points for zero-based `page_idx`.
     fn page_metrics(&self, page_idx: u32) -> Result<PageMetrics, DocError>;
 
     /// Rasterizes zero-based `page_idx` at `zoom` into an unpremultiplied RGBA8 bitmap.
@@ -243,11 +286,76 @@ impl PdfEngine {
         &self.status_message
     }
 
-    /// Opens a PDF document at `path` via the active backend.
+    /// Opens any supported document at `path` (`.pdf`, `.png`/`.jpg`/`.jpeg`/`.webp`,
+    /// `.md`/`.markdown`, `.txt`, `.epub`), falling back to PDF when magic header `%PDF-` is present.
     pub fn open_file(&self, path: &Path) -> Result<Box<dyn LoadedPdfDocument>, DocError> {
-        self.backend.open_file(path)
+        let format = resolve_format_for_path(path)?;
+        match format {
+            DocumentFormat::Pdf => self.backend.open_file(path),
+            DocumentFormat::Image => Ok(Box::new(ImageDocBackend::open_file(path)?)),
+            DocumentFormat::Markdown | DocumentFormat::PlainText | DocumentFormat::Epub => {
+                Ok(Box::new(ReflowTextBackend::open_file(path, format)?))
+            }
+        }
+    }
+
+    /// Opens any supported document at `path` and returns a unified [`OpenedDocument`] handle.
+    pub fn open_document(&self, path: &Path) -> Result<OpenedDocument, DocError> {
+        let format = resolve_format_for_path(path)?;
+        let backend: Arc<dyn DocumentBackend> = match format {
+            DocumentFormat::Pdf => {
+                validate_pdf_file(path)?;
+                let bytes = fs::read(path)?;
+                Arc::new(HayroDocument::from_bytes(
+                    bytes,
+                    &path.display().to_string(),
+                )?)
+            }
+            DocumentFormat::Image => Arc::new(ImageDocBackend::open_file(path)?),
+            DocumentFormat::Markdown | DocumentFormat::PlainText | DocumentFormat::Epub => {
+                Arc::new(ReflowTextBackend::open_file(path, format)?)
+            }
+        };
+
+        let page_count = backend.page_count();
+        let mut page_sizes_pt = Vec::with_capacity(page_count as usize);
+        for idx in 0..page_count {
+            page_sizes_pt.push(backend.page_size_pt(idx)?);
+        }
+
+        Ok(OpenedDocument {
+            format,
+            page_count,
+            page_sizes_pt,
+            backend,
+        })
     }
 }
+
+/// Multi-format document engine alias for [`PdfEngine`].
+pub type DocumentEngine = PdfEngine;
+
+fn resolve_format_for_path(path: &Path) -> Result<DocumentFormat, DocError> {
+    if let Some(fmt) = DocumentFormat::from_path(path) {
+        return Ok(fmt);
+    }
+
+    // Fallback: sniff `%PDF-` magic header for extensionless or test files.
+    let mut file = File::open(path)?;
+    let mut head = [0u8; HEADER_MAGIC_WINDOW];
+    let n = file.read(&mut head)?;
+    if has_valid_pdf_header(&head[..n]) {
+        return Ok(DocumentFormat::Pdf);
+    }
+
+    Err(DocError::UnsupportedFormat(format!(
+        "unsupported file extension for '{}'",
+        path.display()
+    )))
+}
+
+/// Type alias matching the multi-format backend naming convention.
+pub type HayroPdfBackend = HayroDocument;
 
 /// An opened PDF document backed by `hayro::hayro_syntax::Pdf`.
 pub struct HayroDocument {
@@ -303,7 +411,7 @@ impl LoadedPdfDocument for HayroDocument {
             .copied()
             .ok_or(DocError::InvalidPageIndex {
                 page_idx,
-                page_count: self.page_count(),
+                page_count: self.page_metrics.len() as u32,
             })
     }
 
@@ -313,7 +421,7 @@ impl LoadedPdfDocument for HayroDocument {
             .get(page_idx as usize)
             .ok_or(DocError::InvalidPageIndex {
                 page_idx,
-                page_count: self.page_count(),
+                page_count: self.page_metrics.len() as u32,
             })?;
 
         let clamped_zoom = if zoom.is_finite() {
@@ -375,7 +483,7 @@ impl LoadedPdfDocument for HayroDocument {
             .get(page_idx as usize)
             .ok_or(DocError::InvalidPageIndex {
                 page_idx,
-                page_count: self.page_count(),
+                page_count: self.page_metrics.len() as u32,
             })?;
 
         let (page_w, page_h) = page.render_dimensions();
@@ -393,6 +501,32 @@ impl LoadedPdfDocument for HayroDocument {
         let mut device = TextExtractionDevice::new(page_w, page_h);
         interpret_page(page, &mut context, &mut device);
         Ok(device.chars)
+    }
+}
+
+impl DocumentBackend for HayroDocument {
+    fn format(&self) -> DocumentFormat {
+        DocumentFormat::Pdf
+    }
+
+    fn page_count(&self) -> u32 {
+        LoadedPdfDocument::page_count(self)
+    }
+
+    fn page_size_pt(&self, page_idx: u32) -> Result<(f32, f32), DocError> {
+        let m = LoadedPdfDocument::page_metrics(self, page_idx)?;
+        Ok((m.width_pt, m.height_pt))
+    }
+
+    fn render_page_rgba(&self, page_idx: u32, scale_factor: f32) -> Result<RenderedPage, DocError> {
+        LoadedPdfDocument::render_page(self, page_idx, scale_factor)
+    }
+
+    fn extract_text_in_rect(&self, page_idx: u32, norm_rect: NormRect) -> Result<String, DocError> {
+        let chars = LoadedPdfDocument::extract_chars(self, page_idx)?;
+        Ok(extract_text_selection(&chars, norm_rect)
+            .map(|sel| sel.text)
+            .unwrap_or_default())
     }
 }
 

@@ -68,6 +68,7 @@ pub const fn radius_lg_f32() -> f32 {
 
 pub const SURFACE_CANVAS: egui::Color32 = egui::Color32::from_rgb(22, 23, 26);
 pub const SURFACE_PRIMARY: egui::Color32 = egui::Color32::from_rgb(29, 31, 35);
+pub const SURFACE_SECONDARY: egui::Color32 = egui::Color32::from_rgb(33, 36, 41);
 pub const SURFACE_ELEVATED: egui::Color32 = egui::Color32::from_rgb(37, 40, 46);
 pub const SURFACE_HOVER: egui::Color32 = egui::Color32::from_rgb(46, 50, 58);
 
@@ -163,6 +164,15 @@ pub fn floating_pill_frame() -> egui::Frame {
         .corner_radius(corner_lg())
         .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
         .inner_margin(egui::Margin::symmetric(SPACE_MD as i8, SPACE_SM as i8))
+        .shadow(SHADOW_OVERLAY)
+}
+
+pub fn compact_pill_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(SURFACE_ELEVATED)
+        .corner_radius(corner_lg())
+        .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
+        .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
         .shadow(SHADOW_OVERLAY)
 }
 

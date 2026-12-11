@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 
 use gloss_app::{AppController, AppError};
 use gloss_core::{
-    AnchorPayload, AnnotationColor, AnnotationStyle, CoreError, DocumentId, NormRect,
+    AnchorPayload, AnnotationColor, AnnotationStyle, CoreError, DocumentFormat, DocumentId,
+    NormRect,
 };
-use gloss_doc::create_minimal_test_pdf;
+use gloss_doc::{create_minimal_test_pdf, crop_rgba_to_png_blob};
 use gloss_graph::{ForestIndex, LinkIndex};
 use gloss_storage::StorageEngine;
 use gloss_ui::UiIntent;
@@ -1900,5 +1901,326 @@ fn e2e_delete_card_permanently_clears_db_region_anchor_and_disk_png_blob() {
     assert!(
         !blob_png_path.exists(),
         "orphaned region PNG blob at {blob_png_path:?} must be synchronously deleted from disk"
+    );
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central_dir = Vec::new();
+
+    for &(name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let crc = crc32_ieee(data);
+        let size = data.len() as u32;
+        let local_offset = out.len() as u32;
+
+        // Local file header (method 0 = stored)
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central directory header
+        central_dir.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central_dir.extend_from_slice(&20u16.to_le_bytes());
+        central_dir.extend_from_slice(&20u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&crc.to_le_bytes());
+        central_dir.extend_from_slice(&size.to_le_bytes());
+        central_dir.extend_from_slice(&size.to_le_bytes());
+        central_dir.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u32.to_le_bytes());
+        central_dir.extend_from_slice(&local_offset.to_le_bytes());
+        central_dir.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = central_dir.len() as u32;
+    let count = entries.len() as u16;
+    out.extend_from_slice(&central_dir);
+
+    // End of central directory record
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn build_minimal_test_epub(title: &str, paragraph: &str) -> Vec<u8> {
+    let container_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#;
+
+    let content_opf = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata><dc:title xmlns:dc="http://purl.org/dc/elements/1.1/">{title}</dc:title></metadata>
+  <manifest>
+    <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>"#
+    );
+
+    let chapter_xhtml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <h1>{title}</h1>
+    <p>{paragraph}</p>
+  </body>
+</html>"#
+    );
+
+    build_stored_zip(&[
+        ("mimetype", b"application/epub+zip"),
+        ("META-INF/container.xml", container_xml.as_bytes()),
+        ("OEBPS/content.opf", content_opf.as_bytes()),
+        ("OEBPS/chapter1.xhtml", chapter_xhtml.as_bytes()),
+    ])
+}
+
+#[test]
+fn e2e_multi_format_copy_import_dedup_rename_and_open_md_img_epub() {
+    let temp = TempDirGuard::new("multi-format-import");
+    let vault_dir = temp.path.join("MultiFormatVault");
+    let external_dir = temp.path.join("external_sources");
+    let external_dir_v2 = temp.path.join("external_sources_v2");
+    let png_scratch_dir = temp.path.join("png_scratch");
+    fs::create_dir_all(&vault_dir).unwrap();
+    fs::create_dir_all(&external_dir).unwrap();
+    fs::create_dir_all(&external_dir_v2).unwrap();
+    fs::create_dir_all(&png_scratch_dir).unwrap();
+
+    // Create external .md, .png, and .epub files outside the vault.
+    let md_v1_content = "# GlossGraph 多格式精读\n\n支持 **Markdown** 虚拟分页与锚点。\n";
+    let md_src = external_dir.join("notes.md");
+    fs::write(&md_src, md_v1_content).unwrap();
+
+    let rgba_16x16 = [64u8, 128, 220, 255].repeat(16 * 16);
+    let cropped = crop_rgba_to_png_blob(
+        &rgba_16x16,
+        16,
+        16,
+        NormRect::new(0.0, 0.0, 1.0, 1.0).unwrap(),
+        &png_scratch_dir,
+    )
+    .unwrap();
+    let png_src = external_dir.join("diagram.png");
+    fs::copy(&cropped.path, &png_src).unwrap();
+
+    let epub_src = external_dir.join("book.epub");
+    fs::write(
+        &epub_src,
+        build_minimal_test_epub("EPUB 第一章", "GlossGraph pure Rust EPUB reflow content."),
+    )
+    .unwrap();
+
+    // Open vault and import all 3 external files via UiIntent::ImportExternalDocuments.
+    let mut ctrl = AppController::open_vault_with_debounce(&vault_dir, 25).unwrap();
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "initial empty vault scan",
+        |c| !c.has_pending_background_work(),
+    );
+
+    ctrl.handle_intent(UiIntent::ImportExternalDocuments(vec![
+        md_src.clone(),
+        png_src.clone(),
+        epub_src.clone(),
+    ]));
+
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(10),
+        "all 3 multi-format documents imported, registered, and last rendered",
+        |c| {
+            c.state.snapshot().documents.len() == 3
+                && !c.has_pending_background_work()
+                && c.pending_page_texture.is_some()
+        },
+    );
+
+    // Verify all 3 files were copied into <vault_dir>/.
+    assert!(vault_dir.join("notes.md").exists());
+    assert!(vault_dir.join("diagram.png").exists());
+    assert!(vault_dir.join("book.epub").exists());
+
+    let find_doc = |c: &AppController, rel: &str| {
+        c.state
+            .snapshot()
+            .documents
+            .values()
+            .find(|d| d.relative_path.as_deref() == Some(rel))
+            .cloned()
+            .unwrap_or_else(|| panic!("expected registered document '{rel}'"))
+    };
+
+    let md_doc = find_doc(&ctrl, "notes.md");
+    let png_doc = find_doc(&ctrl, "diagram.png");
+    let epub_doc = find_doc(&ctrl, "book.epub");
+
+    assert_eq!(md_doc.format, DocumentFormat::Markdown);
+    assert_eq!(png_doc.format, DocumentFormat::Image);
+    assert_eq!(epub_doc.format, DocumentFormat::Epub);
+
+    // Last imported document (book.epub) must automatically become active and render RGBA texture.
+    assert_eq!(ctrl.active_doc_id, Some(epub_doc.id));
+    let epub_tex = ctrl.pending_page_texture.take().unwrap();
+    assert_eq!(epub_tex.doc_id, epub_doc.id);
+    assert!(epub_tex.width > 0 && epub_tex.height > 0);
+    assert_eq!(
+        epub_tex.rgba.len(),
+        (epub_tex.width as usize) * (epub_tex.height as usize) * 4
+    );
+
+    // Select Markdown and Image documents and verify each renders to a valid RGBA page texture.
+    ctrl.handle_intent(UiIntent::SelectDocument(md_doc.id));
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "Markdown page 0 RGBA render",
+        |c| {
+            c.pending_page_texture
+                .as_ref()
+                .is_some_and(|t| t.doc_id == md_doc.id)
+        },
+    );
+    let md_tex = ctrl.pending_page_texture.take().unwrap();
+    assert!(md_tex.width > 0 && md_tex.height > 0);
+    assert_eq!(
+        md_tex.rgba.len(),
+        (md_tex.width as usize) * (md_tex.height as usize) * 4
+    );
+
+    ctrl.handle_intent(UiIntent::SelectDocument(png_doc.id));
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "Image page 0 RGBA render",
+        |c| {
+            c.pending_page_texture
+                .as_ref()
+                .is_some_and(|t| t.doc_id == png_doc.id)
+        },
+    );
+    let png_tex = ctrl.pending_page_texture.take().unwrap();
+    assert!(png_tex.width > 0 && png_tex.height > 0);
+    assert_eq!(
+        png_tex.rgba.len(),
+        (png_tex.width as usize) * (png_tex.height as usize) * 4
+    );
+
+    // Re-import the identical notes.md -> BLAKE3 dedup reuses existing file (no notes-1.md created)
+    // and switches active_doc_id back to md_doc.
+    ctrl.handle_intent(UiIntent::ImportExternalDocuments(vec![md_src]));
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "duplicate notes.md reused without creating notes-1.md",
+        |c| !c.has_pending_background_work() && c.active_doc_id == Some(md_doc.id),
+    );
+    assert!(
+        !vault_dir.join("notes-1.md").exists(),
+        "BLAKE3 duplicate import must reuse existing notes.md rather than creating notes-1.md"
+    );
+    assert_eq!(ctrl.state.snapshot().documents.len(), 3);
+
+    // Import a DIFFERENT notes.md with the SAME filename -> collision-safe rename to notes-1.md!
+    let md_v2_content = "# GlossGraph 修订版\n\n这是同名但内容不同的第二份 Markdown 文档。\n";
+    let md_src_v2 = external_dir_v2.join("notes.md");
+    fs::write(&md_src_v2, md_v2_content).unwrap();
+
+    ctrl.pending_page_texture = None;
+    ctrl.handle_intent(UiIntent::ImportExternalDocuments(vec![md_src_v2]));
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "collision-safe renamed notes-1.md registered and rendered",
+        |c| {
+            c.state.snapshot().documents.len() == 4
+                && !c.has_pending_background_work()
+                && c.pending_page_texture.is_some()
+        },
+    );
+
+    assert!(vault_dir.join("notes.md").exists());
+    assert!(vault_dir.join("notes-1.md").exists());
+    assert_eq!(
+        fs::read_to_string(vault_dir.join("notes.md")).unwrap(),
+        md_v1_content
+    );
+    assert_eq!(
+        fs::read_to_string(vault_dir.join("notes-1.md")).unwrap(),
+        md_v2_content
+    );
+
+    let renamed_md_doc = find_doc(&ctrl, "notes-1.md");
+    assert_eq!(renamed_md_doc.format, DocumentFormat::Markdown);
+    assert_eq!(ctrl.active_doc_id, Some(renamed_md_doc.id));
+    let renamed_tex = ctrl.pending_page_texture.take().unwrap();
+    assert_eq!(renamed_tex.doc_id, renamed_md_doc.id);
+    assert!(renamed_tex.width > 0 && renamed_tex.height > 0);
+
+    // Flush and reopen vault to verify all DocumentFormat variants persist cleanly in SQLite v4.
+    ctrl.flush_storage().unwrap();
+    drop(ctrl);
+
+    let reopened = AppController::open_vault_with_debounce(&vault_dir, 25).unwrap();
+    assert_eq!(reopened.state.snapshot().documents.len(), 4);
+    assert_eq!(
+        reopened.state.snapshot().documents[&md_doc.id].format,
+        DocumentFormat::Markdown
+    );
+    assert_eq!(
+        reopened.state.snapshot().documents[&png_doc.id].format,
+        DocumentFormat::Image
+    );
+    assert_eq!(
+        reopened.state.snapshot().documents[&epub_doc.id].format,
+        DocumentFormat::Epub
+    );
+    assert_eq!(
+        reopened.state.snapshot().documents[&renamed_md_doc.id].format,
+        DocumentFormat::Markdown
     );
 }

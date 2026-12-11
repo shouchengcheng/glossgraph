@@ -58,6 +58,8 @@ pub fn process_global_shortcuts(
             local.command_palette_open = false;
         } else if local.pending_reader_selection.is_some() {
             local.pending_reader_selection = None;
+        } else if local.selected_anchor_id.is_some() {
+            local.selected_anchor_id = None;
         } else if local.reparent_source_node_id.is_some() {
             local.reparent_source_node_id = None;
         } else if local.hoist_root_node_id.is_some() {
@@ -560,6 +562,7 @@ mod tests {
                 title: "测试论文".to_owned(),
                 file_path: "/tmp/paper.pdf".to_owned(),
                 relative_path: Some("paper.pdf".to_owned()),
+                format: gloss_core::DocumentFormat::Pdf,
                 page_count: 5,
                 fingerprint: DocumentFingerprint {
                     file_size: 128,

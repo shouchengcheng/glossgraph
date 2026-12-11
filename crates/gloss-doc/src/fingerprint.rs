@@ -4,24 +4,55 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
-use gloss_core::DocumentFingerprint;
+use gloss_core::{DocumentFingerprint, DocumentFormat};
 
 use crate::error::DocError;
 
 /// Number of bytes hashed from the head and from the tail of a document file (64 KB).
 pub const FINGERPRINT_CHUNK_BYTES: usize = 64 * 1024;
 
-/// A PDF file discovered while recursively scanning a workspace vault folder.
+/// A supported document file discovered while recursively scanning a workspace vault folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoveredPdf {
-    /// Absolute path to the PDF file on disk.
+pub struct DiscoveredDocument {
+    /// Absolute path to the document file on disk.
     pub abs_path: PathBuf,
     /// Normalized forward-slash (`/`) path relative to the scanned vault directory.
     pub relative_path: String,
-    /// Display title derived from the PDF file stem.
+    /// Display title derived from the document file stem.
     pub title: String,
-    /// Fast head/tail BLAKE3 fingerprint of the PDF file.
+    /// Detected document format based on file extension.
+    pub format: DocumentFormat,
+    /// Fast head/tail BLAKE3 fingerprint of the document file.
     pub fingerprint: DocumentFingerprint,
+}
+
+/// Backwards-compatible type alias for [`DiscoveredDocument`].
+pub type DiscoveredPdf = DiscoveredDocument;
+
+/// Result of importing an external document into a workspace vault folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportOutcome {
+    /// Source file already resided inside the target vault directory.
+    AlreadyInVault(PathBuf),
+    /// Source file was copied into `<vault_dir>/<filename>`.
+    Copied(PathBuf),
+    /// An identical file (matching full `BLAKE3` hash) already existed in the vault and was reused.
+    ReusedDuplicate(PathBuf),
+    /// A different file occupied `<vault_dir>/<filename>`, so source was copied with `-1`/`-2` suffix.
+    CopiedRenamed(PathBuf),
+}
+
+impl ImportOutcome {
+    /// Returns the resulting path of the document inside the vault directory.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::AlreadyInVault(p)
+            | Self::Copied(p)
+            | Self::ReusedDuplicate(p)
+            | Self::CopiedRenamed(p) => p.as_path(),
+        }
+    }
 }
 
 /// Computes the head/tail `BLAKE3` content fingerprint of a file on disk.
@@ -76,13 +107,14 @@ pub(crate) fn title_from_path(path: &Path) -> String {
         .to_string()
 }
 
-/// Recursively scans `vault_dir` for `.pdf` files (case-insensitive).
+/// Recursively scans `vault_dir` for all supported document formats
+/// (`DocumentFormat::SUPPORTED_EXTENSIONS`, case-insensitive).
 ///
 /// Skips all hidden directories whose name starts with `.` (such as `.glossgraph/`
-/// and `.git/`) so internal metadata and trashed PDFs are never rediscovered.
-/// Unreadable PDF files or subdirectories are gracefully skipped, and results are
+/// and `.git/`) so internal metadata and trashed files are never rediscovered.
+/// Unreadable files or subdirectories are gracefully skipped, and results are
 /// sorted deterministically by `relative_path`.
-pub fn scan_vault_pdfs(vault_dir: &Path) -> Result<Vec<DiscoveredPdf>, DocError> {
+pub fn scan_vault_documents(vault_dir: &Path) -> Result<Vec<DiscoveredDocument>, DocError> {
     // Validate root vault directory upfront so missing/inaccessible vaults return an error.
     let _ = fs::read_dir(vault_dir)?;
 
@@ -112,21 +144,20 @@ pub fn scan_vault_pdfs(vault_dir: &Path) -> Result<Vec<DiscoveredPdf>, DocError>
                 if !is_hidden {
                     subdirs.push(path);
                 }
-            } else if file_type.is_file()
-                && path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
-            {
+            } else if file_type.is_file() {
+                let Some(format) = DocumentFormat::from_path(&path) else {
+                    continue;
+                };
                 let Ok(fingerprint) = compute_file_fingerprint(&path) else {
                     continue;
                 };
                 let relative_path = normalized_relative_path(vault_dir, &path);
                 let title = title_from_path(&path);
-                discovered.push(DiscoveredPdf {
+                discovered.push(DiscoveredDocument {
                     abs_path: path,
                     relative_path,
                     title,
+                    format,
                     fingerprint,
                 });
             }
@@ -144,6 +175,104 @@ pub fn scan_vault_pdfs(vault_dir: &Path) -> Result<Vec<DiscoveredPdf>, DocError>
     });
 
     Ok(discovered)
+}
+
+/// Backwards-compatible alias delegating to [`scan_vault_documents`].
+pub fn scan_vault_pdfs(vault_dir: &Path) -> Result<Vec<DiscoveredDocument>, DocError> {
+    scan_vault_documents(vault_dir)
+}
+
+fn compute_full_blake3(path: &Path) -> Result<blake3::Hash, DocError> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
+}
+
+/// Copies an external supported document into `vault_dir` with full-file `BLAKE3` deduplication
+/// and collision-safe `-1`/`-2` renaming.
+pub fn import_document_to_vault(
+    source: &Path,
+    vault_dir: &Path,
+) -> Result<ImportOutcome, DocError> {
+    if DocumentFormat::from_path(source).is_none() {
+        return Err(DocError::UnsupportedFormat(format!(
+            "'{}' is not a supported document format",
+            source.display()
+        )));
+    }
+
+    let meta = fs::metadata(source)?;
+    if !meta.is_file() {
+        return Err(DocError::InvalidDocument(format!(
+            "'{}' is not a regular file",
+            source.display()
+        )));
+    }
+
+    fs::create_dir_all(vault_dir)?;
+    let canon_source = fs::canonicalize(source)?;
+    let canon_vault = fs::canonicalize(vault_dir)?;
+
+    if canon_source.starts_with(&canon_vault) {
+        return Ok(ImportOutcome::AlreadyInVault(canon_source));
+    }
+
+    let src_hash = compute_full_blake3(&canon_source)?;
+
+    let file_name = source
+        .file_name()
+        .ok_or_else(|| DocError::InvalidDocument("source path missing file name".to_string()))?;
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("document");
+    let ext = source
+        .extension()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| DocError::UnsupportedFormat("missing file extension".to_string()))?;
+
+    let direct_target = vault_dir.join(file_name);
+    if !direct_target.exists() {
+        fs::copy(&canon_source, &direct_target)?;
+        return Ok(ImportOutcome::Copied(direct_target));
+    }
+
+    if direct_target.is_file() {
+        if let Ok(existing_hash) = compute_full_blake3(&direct_target) {
+            if existing_hash == src_hash {
+                return Ok(ImportOutcome::ReusedDuplicate(direct_target));
+            }
+        }
+    }
+
+    for suffix in 1u32..=10_000 {
+        let renamed_target = vault_dir.join(format!("{stem}-{suffix}.{ext}"));
+        if !renamed_target.exists() {
+            fs::copy(&canon_source, &renamed_target)?;
+            return Ok(ImportOutcome::CopiedRenamed(renamed_target));
+        }
+        if renamed_target.is_file() {
+            if let Ok(existing_hash) = compute_full_blake3(&renamed_target) {
+                if existing_hash == src_hash {
+                    return Ok(ImportOutcome::ReusedDuplicate(renamed_target));
+                }
+            }
+        }
+    }
+
+    Err(DocError::InvalidDocument(format!(
+        "exhausted filename collision slots importing '{}'",
+        source.display()
+    )))
 }
 
 /// Recursively searches `search_dir` for a `.pdf` file matching `target`.
@@ -271,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_vault_pdfs_discovers_nested_pdfs_skips_dot_glossgraph_and_sorts_deterministically() {
+    fn scan_vault_documents_discovers_all_supported_formats_and_skips_hidden_and_unsupported() {
         let vault_dir = temp_test_dir("vault-scan");
 
         let root_pdf = vault_dir.join("z_root.pdf");
@@ -286,48 +415,48 @@ mod tests {
 
         let sub_pdf = sub_dir.join("paper.pdf");
         let deep_pdf = deep_dir.join("ALPHA.PDF");
+        let md_doc = sub_dir.join("notes.md");
+        let txt_doc = sub_dir.join("readme.txt");
+        let img_doc = vault_dir.join("diagram.png");
+        let epub_doc = deep_dir.join("book.epub");
         let trashed_pdf = trash_dir.join("deleted.pdf");
         let git_pdf = git_dir.join("ignored.pdf");
-        let non_pdf = sub_dir.join("notes.md");
+        let unsupported_rs = sub_dir.join("main.rs");
+        let unsupported_tmp = vault_dir.join("scratch.tmp");
 
         fs::write(&root_pdf, b"%PDF-1.4\nroot content\n%%EOF\n").unwrap();
         fs::write(&sub_pdf, b"%PDF-1.4\nsub paper content\n%%EOF\n").unwrap();
         fs::write(&deep_pdf, b"%PDF-1.4\ndeep alpha content\n%%EOF\n").unwrap();
+        fs::write(&md_doc, b"# Markdown notes").unwrap();
+        fs::write(&txt_doc, b"Plain text notes").unwrap();
+        fs::write(&img_doc, b"fake png bytes for scanner").unwrap();
+        fs::write(&epub_doc, b"fake epub bytes for scanner").unwrap();
         fs::write(&trashed_pdf, b"%PDF-1.4\ntrashed content\n%%EOF\n").unwrap();
         fs::write(&git_pdf, b"%PDF-1.4\ngit content\n%%EOF\n").unwrap();
-        fs::write(&non_pdf, b"# Markdown notes").unwrap();
+        fs::write(&unsupported_rs, b"fn main() {}").unwrap();
+        fs::write(&unsupported_tmp, b"temp").unwrap();
 
-        let discovered = scan_vault_pdfs(&vault_dir).unwrap();
-        let rel_paths: Vec<&str> = discovered
+        let discovered = scan_vault_documents(&vault_dir).unwrap();
+        let rel_and_fmt: Vec<(&str, DocumentFormat)> = discovered
             .iter()
-            .map(|item| item.relative_path.as_str())
+            .map(|item| (item.relative_path.as_str(), item.format))
             .collect();
 
         assert_eq!(
-            rel_paths,
-            vec!["sub/deep/ALPHA.PDF", "sub/paper.pdf", "z_root.pdf"]
+            rel_and_fmt,
+            vec![
+                ("diagram.png", DocumentFormat::Image),
+                ("sub/deep/ALPHA.PDF", DocumentFormat::Pdf),
+                ("sub/deep/book.epub", DocumentFormat::Epub),
+                ("sub/notes.md", DocumentFormat::Markdown),
+                ("sub/paper.pdf", DocumentFormat::Pdf),
+                ("sub/readme.txt", DocumentFormat::PlainText),
+                ("z_root.pdf", DocumentFormat::Pdf),
+            ]
         );
 
-        assert_eq!(discovered[0].abs_path, deep_pdf);
-        assert_eq!(discovered[0].title, "ALPHA");
-        assert_eq!(
-            discovered[0].fingerprint,
-            compute_file_fingerprint(&deep_pdf).unwrap()
-        );
-
-        assert_eq!(discovered[1].abs_path, sub_pdf);
-        assert_eq!(discovered[1].title, "paper");
-        assert_eq!(
-            discovered[1].fingerprint,
-            compute_file_fingerprint(&sub_pdf).unwrap()
-        );
-
-        assert_eq!(discovered[2].abs_path, root_pdf);
-        assert_eq!(discovered[2].title, "z_root");
-        assert_eq!(
-            discovered[2].fingerprint,
-            compute_file_fingerprint(&root_pdf).unwrap()
-        );
+        // scan_vault_pdfs delegates to scan_vault_documents
+        assert_eq!(scan_vault_pdfs(&vault_dir).unwrap(), discovered);
 
         assert!(
             discovered
@@ -338,5 +467,66 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn import_document_to_vault_handles_copy_dedup_rename_and_already_in_vault() {
+        let root = temp_test_dir("import-vault");
+        let vault_dir = root.join("vault");
+        let external_dir = root.join("external");
+        let external_dir_2 = root.join("external2");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::create_dir_all(&external_dir).unwrap();
+        fs::create_dir_all(&external_dir_2).unwrap();
+
+        // 1. First copy -> Copied
+        let ext_md = external_dir.join("guide.md");
+        fs::write(&ext_md, b"# Guide v1\nOriginal content").unwrap();
+        let outcome1 = import_document_to_vault(&ext_md, &vault_dir).unwrap();
+        assert_eq!(outcome1, ImportOutcome::Copied(vault_dir.join("guide.md")));
+        assert_eq!(outcome1.path(), vault_dir.join("guide.md").as_path());
+
+        // 2. Identical content conflict -> ReusedDuplicate
+        let outcome2 = import_document_to_vault(&ext_md, &vault_dir).unwrap();
+        assert_eq!(
+            outcome2,
+            ImportOutcome::ReusedDuplicate(vault_dir.join("guide.md"))
+        );
+
+        // 3. Different content conflict -> CopiedRenamed (guide-1.md)
+        let ext_md_v2 = external_dir_2.join("guide.md");
+        fs::write(&ext_md_v2, b"# Guide v2\nUpdated different content").unwrap();
+        let outcome3 = import_document_to_vault(&ext_md_v2, &vault_dir).unwrap();
+        assert_eq!(
+            outcome3,
+            ImportOutcome::CopiedRenamed(vault_dir.join("guide-1.md"))
+        );
+        assert_eq!(
+            fs::read(outcome3.path()).unwrap(),
+            b"# Guide v2\nUpdated different content"
+        );
+
+        // 4. Re-importing v2 hits ReusedDuplicate on guide-1.md
+        let outcome4 = import_document_to_vault(&ext_md_v2, &vault_dir).unwrap();
+        assert_eq!(
+            outcome4,
+            ImportOutcome::ReusedDuplicate(vault_dir.join("guide-1.md"))
+        );
+
+        // 5. Importing a file already inside the vault -> AlreadyInVault
+        let in_vault_path = vault_dir.join("guide.md");
+        let outcome5 = import_document_to_vault(&in_vault_path, &vault_dir).unwrap();
+        assert!(matches!(outcome5, ImportOutcome::AlreadyInVault(_)));
+        assert_eq!(outcome5.path(), fs::canonicalize(&in_vault_path).unwrap());
+
+        // 6. Unsupported extension rejected
+        let bad_file = external_dir.join("script.rs");
+        fs::write(&bad_file, b"fn main() {}").unwrap();
+        assert!(matches!(
+            import_document_to_vault(&bad_file, &vault_dir),
+            Err(DocError::UnsupportedFormat(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

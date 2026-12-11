@@ -13,6 +13,14 @@ pub enum DocError {
     #[error("invalid PDF: {0}")]
     InvalidPdf(String),
 
+    /// Document format is not supported by GlossGraph.
+    #[error("unsupported document format: {0}")]
+    UnsupportedFormat(String),
+
+    /// Input document (image, Markdown, plain text, or EPUB) is malformed or empty.
+    #[error("invalid document: {0}")]
+    InvalidDocument(String),
+
     /// Operation referenced a document ID that is not currently open in the worker.
     #[error("document is not loaded")]
     DocumentNotLoaded,

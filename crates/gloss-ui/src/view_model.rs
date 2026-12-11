@@ -1,6 +1,8 @@
 //! Pure view-model projection, intent capture types, local transient UI state, and coordinate math.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::Instant;
 
 use gloss_core::{
     AnchorId, AnnotationColor, AnnotationStyle, Card, CardId, DocumentId, LinkId, MindMapNodeId,
@@ -8,11 +10,37 @@ use gloss_core::{
 };
 use gloss_graph::{ForestIndex, LinkIndex};
 
+use crate::markdown_view::{self, MarkdownRenderCache};
 use crate::theme;
 use crate::toast::{ToastKind, ToastState};
 
 /// Unified safe margin (in logical points) kept around all floating overlays.
 pub const VIEWPORT_CLAMP_MARGIN: f32 = 12.0;
+
+/// Interactive hit-area width (in logical points) for the reader/mindmap split divider.
+pub const DIVIDER_HIT_WIDTH_PT: f32 = 10.0;
+
+/// Debounce duration (in milliseconds) after divider drag before triggering crisp re-render.
+pub const DIVIDER_DEBOUNCE_MS: u64 = 120;
+
+/// Default left reader pane ratio in `[0.20, 0.80]`.
+pub const DEFAULT_SPLIT_RATIO: f32 = 0.45;
+
+/// Minimum left reader pane split ratio.
+pub const MIN_SPLIT_RATIO: f32 = 0.20;
+
+/// Maximum left reader pane split ratio.
+pub const MAX_SPLIT_RATIO: f32 = 0.80;
+
+/// Clamps finite split ratios to `[0.20, 0.80]`, returning `0.45` for non-finite inputs.
+#[must_use]
+pub fn clamp_split_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
+    } else {
+        DEFAULT_SPLIT_RATIO
+    }
+}
 
 /// Maximum logical width of an embedded region screenshot preview inside a mind map node.
 pub const MINDMAP_REGION_MAX_WIDTH: f32 = 240.0;
@@ -79,6 +107,53 @@ pub fn clamp_to_viewport(rect: egui::Rect, viewport: egui::Rect, margin: f32) ->
     let y = raw_y.clamp(safe.min.y, (safe.max.y - h).max(safe.min.y));
 
     egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+}
+
+/// Positions a floating popover of `popover_size` strictly outside `target_rect` so it does not
+/// occlude document text or the active selection: prefers placing **above** `target_rect`
+/// (`target_rect.min.y - popover_size.y - theme::SPACE_SM`), flips **below**
+/// (`target_rect.max.y + theme::SPACE_SM`) when space above is insufficient, and clamps cleanly
+/// within `viewport` with `margin`.
+#[must_use]
+pub fn position_popover_outside_rect(
+    target_rect: egui::Rect,
+    popover_size: egui::Vec2,
+    viewport: egui::Rect,
+    margin: f32,
+) -> egui::Pos2 {
+    let safe_w = if popover_size.x.is_finite() {
+        popover_size.x.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_h = if popover_size.y.is_finite() {
+        popover_size.y.max(0.0)
+    } else {
+        0.0
+    };
+    let size = egui::vec2(safe_w, safe_h);
+    let safe_viewport = clamp_to_viewport(viewport, viewport, margin);
+
+    let desired_x = target_rect.center().x - size.x * 0.5;
+    let above_y = target_rect.min.y - size.y - theme::SPACE_SM;
+    let below_y = target_rect.max.y + theme::SPACE_SM;
+
+    let chosen_y = if above_y >= safe_viewport.min.y {
+        above_y
+    } else if below_y + size.y <= safe_viewport.max.y {
+        below_y
+    } else {
+        let room_above = (target_rect.min.y - safe_viewport.min.y).max(0.0);
+        let room_below = (safe_viewport.max.y - target_rect.max.y).max(0.0);
+        if room_below >= room_above {
+            below_y
+        } else {
+            above_y
+        }
+    };
+
+    let desired = egui::Rect::from_min_size(egui::pos2(desired_x, chosen_y), size);
+    clamp_to_viewport(desired, viewport, margin).min
 }
 
 /// Default canvas pan offset so roots placed at `(0, 0)` start inside the visible viewport.
@@ -432,6 +507,7 @@ pub enum UiIntent {
     RequestOpenVaultFolderDialog,
     RefreshVaultFolder,
     RequestOpenDocumentDialog,
+    ImportExternalDocuments(Vec<PathBuf>),
     RequestRelocateDocumentDialog {
         doc_id: DocumentId,
     },
@@ -580,9 +656,10 @@ pub enum UiIntent {
 /// Active tab inside the right inspector drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InspectorTab {
+    Documents,
+    CardPool,
     #[default]
     Details,
-    CardPool,
 }
 
 /// Filter pill selection inside the inspector Card Pool tab.
@@ -696,6 +773,15 @@ pub struct UiLocalState {
     pub last_synced_visible_pages: Option<SyncedVisiblePagesSignature>,
     pub last_mindmap_size_signature: Vec<(MindMapNodeId, u32, u32)>,
     pub mindmap_size_signature_initialized: bool,
+    pub markdown_cache: MarkdownRenderCache,
+    pub inspector_note_editing: bool,
+    pub inspector_note_just_opened: bool,
+    pub split_ratio: f32,
+    pub is_dragging_divider: bool,
+    pub divider_last_drag_at: Option<Instant>,
+    pub divider_render_pending: bool,
+    pub selected_anchor_id: Option<AnchorId>,
+    pub reader_pointer_down_pos: Option<egui::Pos2>,
 }
 
 /// Deduplication signature `(doc_id, center_page, [(page_idx, quantized_scale)])` for visible-page sync.
@@ -765,6 +851,15 @@ impl Default for UiLocalState {
             last_synced_visible_pages: None,
             last_mindmap_size_signature: Vec::new(),
             mindmap_size_signature_initialized: false,
+            markdown_cache: MarkdownRenderCache::new(),
+            inspector_note_editing: false,
+            inspector_note_just_opened: false,
+            split_ratio: DEFAULT_SPLIT_RATIO,
+            is_dragging_divider: false,
+            divider_last_drag_at: None,
+            divider_render_pending: false,
+            selected_anchor_id: None,
+            reader_pointer_down_pos: None,
         }
     }
 }
@@ -786,6 +881,7 @@ impl UiLocalState {
     pub fn sync_focus_pulse(&mut self, focused_anchor_id: Option<AnchorId>, now_secs: f64) {
         if focused_anchor_id != self.last_seen_focused_anchor {
             self.last_seen_focused_anchor = focused_anchor_id;
+            self.selected_anchor_id = focused_anchor_id;
             self.focus_pulse = focused_anchor_id.map(|anchor_id| AnchorPulse {
                 anchor_id,
                 started_at_secs: now_secs,
@@ -833,12 +929,16 @@ impl UiLocalState {
                     self.note_draft.clear();
                     self.tags_draft.clear();
                     self.link_target_card_id = None;
+                    self.inspector_note_editing = false;
+                    self.inspector_note_just_opened = false;
                 }
             }
             return;
         }
 
         self.editing_card_id = selected_card_id;
+        self.inspector_note_editing = false;
+        self.inspector_note_just_opened = false;
         match selected_card_id.and_then(|id| snapshot.cards.get(&id)) {
             Some(card) => {
                 self.note_draft.clone_from(&card.note_markdown);
@@ -1297,14 +1397,13 @@ pub fn compute_mindmap_note_box_extra_height(
     let note_pad_x = theme::SPACE_SM;
     let note_pad_y = theme::SPACE_XS;
     let avail_text_w = (card_width - note_pad_x * 2.0 - 16.0).max(24.0);
-    let chars_per_line = (avail_text_w / (theme::FONT_CAPTION * 0.9)).max(8.0) as usize;
-    let est_lines = note_text
-        .lines()
-        .map(|line| (line.chars().count().max(1)).div_ceil(chars_per_line))
-        .sum::<usize>()
-        .clamp(1, MINDMAP_NOTE_MAX_LINES);
-    let line_h = theme::FONT_CAPTION * 1.35;
-    theme::SPACE_XS + (est_lines as f32) * line_h + note_pad_y * 2.0
+    let content_h = markdown_view::estimate_markdown_note_height(
+        note_text,
+        avail_text_w,
+        theme::FONT_CAPTION,
+        MINDMAP_NOTE_MAX_LINES,
+    );
+    theme::SPACE_XS + content_h + note_pad_y * 2.0
 }
 
 /// Computes the total world-space `(width, total_height)` bounding box of a mind map node,
@@ -1567,6 +1666,7 @@ mod tests {
                 title: "适宽测试文档".to_owned(),
                 file_path: "/tmp/fit.pdf".to_owned(),
                 relative_path: Some("fit.pdf".to_owned()),
+                format: gloss_core::DocumentFormat::Pdf,
                 page_count: 3,
                 fingerprint: DocumentFingerprint {
                     file_size: 256,

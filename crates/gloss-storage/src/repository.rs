@@ -6,8 +6,8 @@ use std::str::FromStr;
 
 use gloss_core::{
     Anchor, AnchorId, AnchorPayload, AnnotationColor, Card, CardId, CardLink, Document,
-    DocumentFingerprint, DocumentId, DomainEvent, LinkId, MindMapNode, MindMapNodeId,
-    WorkspaceSnapshot,
+    DocumentFingerprint, DocumentFormat, DocumentId, DomainEvent, LinkId, MindMapNode,
+    MindMapNodeId, WorkspaceSnapshot,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
@@ -96,7 +96,7 @@ impl StorageEngine {
 
         {
             let mut stmt = tx.prepare(
-                "SELECT id, title, file_path, relative_path, page_count, file_size, head_tail_blake3, created_at_ms
+                "SELECT id, title, file_path, relative_path, format, page_count, file_size, head_tail_blake3, created_at_ms
                  FROM documents",
             )?;
             let mut rows = stmt.query([])?;
@@ -106,20 +106,23 @@ impl StorageEngine {
                 let title: String = row.get(1)?;
                 let file_path: String = row.get(2)?;
                 let relative_path: Option<String> = row.get(3)?;
-                let page_count_i64: i64 = row.get(4)?;
+                let format_raw: String = row.get(4)?;
+                let format = DocumentFormat::from_storage_str(&format_raw)
+                    .unwrap_or_else(|| DocumentFormat::from_path_str_or_default(&file_path));
+                let page_count_i64: i64 = row.get(5)?;
                 let page_count = u32::try_from(page_count_i64).map_err(|_| {
                     StorageError::CorruptData(format!(
                         "invalid page_count {page_count_i64} for document {id}"
                     ))
                 })?;
-                let file_size_i64: i64 = row.get(5)?;
+                let file_size_i64: i64 = row.get(6)?;
                 let file_size = u64::try_from(file_size_i64).map_err(|_| {
                     StorageError::CorruptData(format!(
                         "invalid file_size {file_size_i64} for document {id}"
                     ))
                 })?;
-                let head_tail_blake3: String = row.get(6)?;
-                let created_at_ms: i64 = row.get(7)?;
+                let head_tail_blake3: String = row.get(7)?;
+                let created_at_ms: i64 = row.get(8)?;
 
                 snapshot.documents.insert(
                     id,
@@ -128,6 +131,7 @@ impl StorageEngine {
                         title,
                         file_path,
                         relative_path,
+                        format,
                         page_count,
                         fingerprint: DocumentFingerprint {
                             file_size,
@@ -438,12 +442,13 @@ fn apply_single_event(
             })?;
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO documents (
-                     id, title, file_path, relative_path, page_count, file_size, head_tail_blake3, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     id, title, file_path, relative_path, format, page_count, file_size, head_tail_blake3, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(id) DO UPDATE SET
                      title = excluded.title,
                      file_path = excluded.file_path,
                      relative_path = excluded.relative_path,
+                     format = excluded.format,
                      page_count = excluded.page_count,
                      file_size = excluded.file_size,
                      head_tail_blake3 = excluded.head_tail_blake3,
@@ -454,6 +459,7 @@ fn apply_single_event(
                 doc.title,
                 doc.file_path,
                 doc.relative_path,
+                doc.format.as_storage_str(),
                 i64::from(doc.page_count),
                 file_size,
                 doc.fingerprint.head_tail_blake3,

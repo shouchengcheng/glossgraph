@@ -1,6 +1,6 @@
 //! Left pane: pure PDF canvas, vector anchor overlays, pulse feedback, and in-place contextual popover.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gloss_core::{
     Anchor, AnchorId, AnchorPayload, AnnotationColor, AnnotationStyle, NormQuad, NormRect,
@@ -10,13 +10,15 @@ use crate::theme;
 use crate::view_model::{
     anchor_pulse_intensity, apply_region_resize_handle, clamp_to_viewport,
     compute_continuous_doc_layout, compute_visible_page_window, norm_rect_to_screen,
-    screen_rect_to_norm, ActiveRegionResize, AnchorPulse, ContinuousDocLayout,
-    PendingReaderSelection, ReaderToolMode, RegionResizeHandle, UiIntent, UiLocalState,
-    UiViewModel, DEFAULT_PAGE_SIZE_PT, PAGE_VERTICAL_GAP_PT, READER_HORIZONTAL_MARGIN_PT,
-    VIEWPORT_CLAMP_MARGIN,
+    position_popover_outside_rect, screen_rect_to_norm, ActiveRegionResize, AnchorPulse,
+    ContinuousDocLayout, PendingReaderSelection, ReaderToolMode, RegionResizeHandle, UiIntent,
+    UiLocalState, UiViewModel, DEFAULT_PAGE_SIZE_PT, DIVIDER_DEBOUNCE_MS, PAGE_VERTICAL_GAP_PT,
+    READER_HORIZONTAL_MARGIN_PT, VIEWPORT_CLAMP_MARGIN,
 };
 
 const MIN_DRAG_PIXELS: f32 = 4.0;
+const BLANK_CLICK_MAX_DISPLACEMENT_PT: f32 = 4.0;
+const COMPACT_COLOR_DOT_DIAMETER: f32 = 14.0;
 const RESIZE_DEBOUNCE_SECS: f64 = 0.08;
 const PANE_WIDTH_EPSILON_PT: f32 = 0.5;
 
@@ -205,15 +207,8 @@ fn render_selected_region_popover(
     let bound = safe_pane_bound(pane_rect, ctx.content_rect());
     let est_size = ctx
         .memory(|m| m.area_rect(area_id))
-        .map_or(egui::vec2(260.0, 44.0), |r| r.size());
-    let desired = egui::Rect::from_min_size(
-        egui::pos2(
-            region_screen.center().x - est_size.x * 0.5,
-            region_screen.max.y + theme::POPOVER_OFFSET_Y,
-        ),
-        est_size,
-    );
-    let clamped = clamp_to_viewport(desired, bound, VIEWPORT_CLAMP_MARGIN);
+        .map_or(egui::vec2(236.0, 34.0), |r| r.size());
+    let pos = position_popover_outside_rect(region_screen, est_size, bound, VIEWPORT_CLAMP_MARGIN);
     let safe_bound = clamp_to_viewport(bound, ctx.content_rect(), VIEWPORT_CLAMP_MARGIN);
 
     let mapped_node_id = vm
@@ -225,10 +220,11 @@ fn render_selected_region_popover(
 
     egui::Area::new(area_id)
         .order(egui::Order::Foreground)
-        .fixed_pos(clamped.min)
+        .fixed_pos(pos)
         .constrain_to(safe_bound)
         .show(ctx, |ui| {
-            theme::floating_pill_frame().show(ui, |ui| {
+            theme::compact_pill_frame().show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(theme::SPACE_XS, theme::SPACE_XS);
                 ui.horizontal(|ui| {
                     for color in [
                         AnnotationColor::Yellow,
@@ -239,24 +235,24 @@ fn render_selected_region_popover(
                     ] {
                         let selected = active_color == Some(color);
                         let (dot_rect, dot_resp) = ui.allocate_exact_size(
-                            egui::vec2(theme::SPACE_LG, theme::SPACE_LG),
+                            egui::vec2(COMPACT_COLOR_DOT_DIAMETER, COMPACT_COLOR_DOT_DIAMETER),
                             egui::Sense::click(),
                         );
                         ui.painter().circle_filled(
                             dot_rect.center(),
-                            theme::SPACE_SM - 1.5,
+                            COMPACT_COLOR_DOT_DIAMETER * 0.5 - 1.5,
                             theme::annotation_stroke_color(color),
                         );
                         if selected {
                             ui.painter().circle_stroke(
                                 dot_rect.center(),
-                                theme::SPACE_SM + 0.5,
+                                COMPACT_COLOR_DOT_DIAMETER * 0.5,
                                 egui::Stroke::new(1.5, theme::TEXT_PRIMARY),
                             );
                         }
                         if dot_resp
                             .on_hover_text(format!(
-                                "设为{}（同步 PDF 边框与脑图卡片）",
+                                "设为{}（同步文档边框与脑图卡片）",
                                 theme::annotation_color_name_zh(color)
                             ))
                             .clicked()
@@ -289,7 +285,7 @@ fn render_selected_region_popover(
                     .small();
                     if ui
                         .add(del_btn)
-                        .on_hover_text("彻底删除卡片、脑图节点、PDF 锚点与双链（可 Ctrl+Z 撤销）")
+                        .on_hover_text("彻底删除卡片、脑图节点、文档锚点与双链（可 Ctrl+Z 撤销）")
                         .clicked()
                     {
                         intents.push(UiIntent::DeleteCardPermanently { card_id: card.id });
@@ -303,6 +299,7 @@ fn render_selection_popover(
     ctx: &egui::Context,
     pane_rect: egui::Rect,
     sel: PendingReaderSelection,
+    selection_screen_rect: Option<egui::Rect>,
     selected_card_id: Option<gloss_core::CardId>,
     local: &mut UiLocalState,
     intents: &mut Vec<UiIntent>,
@@ -311,24 +308,21 @@ fn render_selection_popover(
     let bound = safe_pane_bound(pane_rect, ctx.content_rect());
     let est_size = ctx
         .memory(|m| m.area_rect(area_id))
-        .map_or(egui::vec2(268.0, 112.0), |r| r.size());
-    let desired = egui::Rect::from_min_size(
-        egui::pos2(
-            sel.anchor_screen_pos.x,
-            sel.anchor_screen_pos.y + theme::POPOVER_OFFSET_Y,
-        ),
-        est_size,
-    );
-    let clamped = clamp_to_viewport(desired, bound, VIEWPORT_CLAMP_MARGIN);
+        .map_or(egui::vec2(248.0, 96.0), |r| r.size());
+    let target_rect = selection_screen_rect.unwrap_or_else(|| {
+        egui::Rect::from_center_size(sel.anchor_screen_pos, egui::vec2(4.0, 4.0))
+    });
+    let pos = position_popover_outside_rect(target_rect, est_size, bound, VIEWPORT_CLAMP_MARGIN);
     let safe_bound = clamp_to_viewport(bound, ctx.content_rect(), VIEWPORT_CLAMP_MARGIN);
 
     let area_resp = egui::Area::new(area_id)
         .order(egui::Order::Foreground)
-        .fixed_pos(clamped.min)
+        .fixed_pos(pos)
         .constrain_to(safe_bound)
         .show(ctx, |ui| {
-            theme::floating_pill_frame().show(ui, |ui| {
-                // Row 1: 5 muted academic color dots + dismiss
+            theme::compact_pill_frame().show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(theme::SPACE_XS, theme::SPACE_XS);
+                // Row 1: 5 muted academic color dots (14pt) + dismiss
                 ui.horizontal(|ui| {
                     for color in [
                         AnnotationColor::Yellow,
@@ -339,16 +333,19 @@ fn render_selection_popover(
                     ] {
                         let selected = local.annotation_color == color;
                         let (dot_rect, dot_resp) = ui.allocate_exact_size(
-                            egui::vec2(theme::SPACE_LG, theme::SPACE_LG),
+                            egui::vec2(COMPACT_COLOR_DOT_DIAMETER, COMPACT_COLOR_DOT_DIAMETER),
                             egui::Sense::click(),
                         );
                         let fill = theme::annotation_stroke_color(color);
-                        ui.painter()
-                            .circle_filled(dot_rect.center(), theme::SPACE_SM - 1.0, fill);
+                        ui.painter().circle_filled(
+                            dot_rect.center(),
+                            COMPACT_COLOR_DOT_DIAMETER * 0.5 - 1.5,
+                            fill,
+                        );
                         if selected {
                             ui.painter().circle_stroke(
                                 dot_rect.center(),
-                                theme::SPACE_SM + 1.0,
+                                COMPACT_COLOR_DOT_DIAMETER * 0.5,
                                 egui::Stroke::new(1.5, theme::TEXT_PRIMARY),
                             );
                         }
@@ -372,9 +369,9 @@ fn render_selection_popover(
                     }
                 });
 
-                // Row 2: Action buttons
+                // Row 2: Compact action buttons
                 ui.horizontal(|ui| {
-                    if ui.button("高亮 (H)").clicked() {
+                    if ui.small_button("高亮 (H)").clicked() {
                         intents.push(UiIntent::ExtractTextExcerpt {
                             doc_id: sel.doc_id,
                             page_idx: sel.page_idx,
@@ -386,7 +383,7 @@ fn render_selection_popover(
                         });
                         local.pending_reader_selection = None;
                     }
-                    if ui.button("下划线 (U)").clicked() {
+                    if ui.small_button("下划线 (U)").clicked() {
                         intents.push(UiIntent::ExtractTextExcerpt {
                             doc_id: sel.doc_id,
                             page_idx: sel.page_idx,
@@ -398,7 +395,7 @@ fn render_selection_popover(
                         });
                         local.pending_reader_selection = None;
                     }
-                    if ui.button("区域截图 (R)").clicked() {
+                    if ui.small_button("截图 (R)").clicked() {
                         let caption = local.region_caption_draft.trim().to_owned();
                         intents.push(UiIntent::CropRegionExcerpt {
                             doc_id: sel.doc_id,
@@ -412,7 +409,7 @@ fn render_selection_popover(
                     }
                     if let Some(target_card_id) = selected_card_id {
                         if ui
-                            .button("设为标题")
+                            .small_button("设为标题")
                             .on_hover_text("将选区文本设为当前选中节点标题")
                             .clicked()
                         {
@@ -430,14 +427,13 @@ fn render_selection_popover(
                 // Row 3: Slim optional region caption
                 ui.add(
                     egui::TextEdit::singleline(&mut local.region_caption_draft)
-                        .desired_width(224.0)
+                        .desired_width(216.0)
                         .hint_text("截图说明（可选）"),
                 );
             });
         });
 
     if area_resp.response.clicked_elsewhere() && local.reader_drag_start.is_none() {
-        // Keep open while pointer was not newly clicked elsewhere without starting a new selection
         let clicked_anywhere = ctx.input(|i| i.pointer.primary_clicked());
         if clicked_anywhere {
             local.pending_reader_selection = None;
@@ -570,6 +566,24 @@ fn maybe_sync_visible_pages(
     local: &mut UiLocalState,
     intents: &mut Vec<UiIntent>,
 ) {
+    // During split-divider drag, keep scaling existing GPU textures at 60FPS without re-rasterizing.
+    if local.is_dragging_divider {
+        local.last_reader_pane_width = Some(pane_width);
+        local.last_reader_resize_time_secs = None;
+        let remaining_ms = local.divider_last_drag_at.map_or(DIVIDER_DEBOUNCE_MS, |t| {
+            let elapsed_ms = Instant::now().saturating_duration_since(t).as_millis() as u64;
+            DIVIDER_DEBOUNCE_MS.saturating_sub(elapsed_ms).max(1)
+        });
+        ctx.request_repaint_after(Duration::from_millis(remaining_ms));
+        return;
+    }
+
+    if local.divider_render_pending {
+        local.divider_render_pending = false;
+        local.last_reader_pane_width = Some(pane_width);
+        local.last_reader_resize_time_secs = None;
+    }
+
     let width_changed = match local.last_reader_pane_width {
         Some(prev_w) => (pane_width - prev_w).abs() > PANE_WIDTH_EPSILON_PT,
         None => {
@@ -653,22 +667,24 @@ pub fn render_reader_pane(
         ui.vertical_centered(|ui| {
             ui.add_space((center_ui_rect.height() * 0.35).max(theme::SPACE_2XL));
             ui.label(
-                egui::RichText::new("尚未打开 PDF 文档")
+                egui::RichText::new("尚未打开文档")
                     .size(theme::FONT_TITLE)
                     .color(theme::TEXT_PRIMARY),
             );
             ui.add_space(theme::SPACE_SM);
             ui.label(
-                egui::RichText::new("选择工作文件夹或按 Ctrl+O 打开 PDF 文档，拖拽框选即可摘录。")
-                    .size(theme::FONT_BODY)
-                    .color(theme::TEXT_SECONDARY),
+                egui::RichText::new(
+                    "选择工作文件夹、按 Ctrl+O 导入文档，或直接拖拽 PDF/图片/MD/TXT/EPUB 至窗口。",
+                )
+                .size(theme::FONT_BODY)
+                .color(theme::TEXT_SECONDARY),
             );
             ui.add_space(theme::SPACE_LG);
             ui.horizontal(|ui| {
                 if ui.button("选择工作文件夹").clicked() {
                     intents.push(UiIntent::RequestOpenVaultFolderDialog);
                 }
-                if ui.button("打开 PDF (Ctrl+O)").clicked() {
+                if ui.button("导入文档 (Ctrl+O)").clicked() {
                     intents.push(UiIntent::RequestOpenDocumentDialog);
                 }
             });
@@ -738,6 +754,44 @@ pub fn render_reader_pane(
     });
 
     let mut focused_region_overlay: Option<(&Anchor, egui::Rect)> = None;
+    let mut pending_selection_screen_rect: Option<egui::Rect> = None;
+
+    let popover_rects: [Option<egui::Rect>; 3] = ctx.memory(|m| {
+        [
+            m.area_rect(egui::Id::unique("reader_selection_popover")),
+            m.area_rect(egui::Id::unique("reader_selected_region_popover")),
+            m.area_rect(egui::Id::unique("reader_micro_pill")),
+        ]
+    });
+    let point_hits_popover = |pos: egui::Pos2| {
+        popover_rects
+            .iter()
+            .flatten()
+            .any(|rect| rect.contains(pos))
+    };
+
+    let (primary_pressed, primary_released, press_pos_opt, latest_pos_opt) = ctx.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_released(),
+            i.pointer
+                .press_origin()
+                .or_else(|| i.pointer.interact_pos()),
+            i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+        )
+    });
+    if primary_pressed {
+        if let Some(pos) = press_pos_opt {
+            if pane_rect.contains(pos) && !point_hits_popover(pos) {
+                local.reader_pointer_down_pos = Some(pos);
+            } else {
+                local.reader_pointer_down_pos = None;
+            }
+        }
+    }
+
+    let mut any_anchor_hit = false;
+    let mut any_resize_handle_hit = false;
 
     let mut scroll_area = egui::ScrollArea::both()
         .id_salt(("reader_page_scroll", doc.id))
@@ -827,7 +881,7 @@ pub fn render_reader_pane(
                         &painter,
                         canvas_rect,
                         anchor,
-                        vm.focused_anchor_id == Some(anchor.id),
+                        local.selected_anchor_id == Some(anchor.id),
                         local.active_region_resize,
                         local.focus_pulse,
                         now_secs,
@@ -836,7 +890,7 @@ pub fn render_reader_pane(
 
                 // Focused region anchor: 8 interactive resize handles (4 corners + 4 edge midpoints)
                 let mut handle_interacted = false;
-                if let Some(focused_id) = vm.focused_anchor_id {
+                if let Some(focused_id) = local.selected_anchor_id {
                     if let Some(&focused_anchor) = page_anchors.iter().find(|a| a.id == focused_id)
                     {
                         if let AnchorPayload::Region { norm_rect, .. } = &focused_anchor.payload {
@@ -918,6 +972,11 @@ pub fn render_reader_pane(
                                     }
                                 }
 
+                                if let Some(rel_pos) = latest_pos_opt {
+                                    if h_rect.expand(theme::SPACE_XS * 0.5).contains(rel_pos) {
+                                        any_resize_handle_hit = true;
+                                    }
+                                }
                                 painter.rect(
                                     h_rect,
                                     theme::radius_sm_f32() * 0.25,
@@ -929,11 +988,15 @@ pub fn render_reader_pane(
                         }
                     }
                 }
+                if handle_interacted {
+                    any_resize_handle_hit = true;
+                }
 
                 // Draw pending selection outline on the matching page while popover is visible
                 if let Some(sel) = local.pending_reader_selection {
                     if sel.doc_id == doc.id && sel.page_idx == page_idx {
                         let pending_screen = norm_rect_to_screen(canvas_rect, sel.norm_rect);
+                        pending_selection_screen_rect = Some(pending_screen);
                         painter.rect(
                             pending_screen,
                             theme::radius_sm_f32() * 0.5,
@@ -1012,15 +1075,27 @@ pub fn render_reader_pane(
                     }
                 }
 
+                if let Some(rel_pos) = latest_pos_opt {
+                    if primary_released
+                        && canvas_rect.contains(rel_pos)
+                        && hit_test_anchor(&page_anchors, canvas_rect, rel_pos).is_some()
+                    {
+                        any_anchor_hit = true;
+                    }
+                }
+
                 if response.clicked() && !handle_interacted {
                     if let Some(click_pos) = response.interact_pointer_pos() {
                         if let Some(anchor_id) =
                             hit_test_anchor(&page_anchors, canvas_rect, click_pos)
                         {
+                            any_anchor_hit = true;
+                            local.selected_anchor_id = Some(anchor_id);
                             local.pending_reader_selection = None;
                             local.inspector_open = true;
                             intents.push(UiIntent::SelectAnchor(anchor_id));
                         } else {
+                            local.selected_anchor_id = None;
                             local.pending_reader_selection = None;
                         }
                     }
@@ -1053,6 +1128,24 @@ pub fn render_reader_pane(
         })
         .inner;
 
+    if primary_released {
+        if let (Some(down_pos), Some(release_pos)) =
+            (local.reader_pointer_down_pos.take(), latest_pos_opt)
+        {
+            let hit_popover = point_hits_popover(release_pos);
+            let displacement = release_pos.distance(down_pos);
+            if pane_rect.contains(release_pos)
+                && !any_anchor_hit
+                && !any_resize_handle_hit
+                && !hit_popover
+                && displacement < BLANK_CLICK_MAX_DISPLACEMENT_PT
+            {
+                local.selected_anchor_id = None;
+                local.pending_reader_selection = None;
+            }
+        }
+    }
+
     maybe_sync_visible_pages(
         &ctx,
         pane_rect.width(),
@@ -1067,8 +1160,16 @@ pub fn render_reader_pane(
     );
 
     if let Some(sel) = local.pending_reader_selection {
-        render_selection_popover(&ctx, pane_rect, sel, vm.selected_card_id, local, intents);
-    } else if local.active_region_resize.is_none() {
+        render_selection_popover(
+            &ctx,
+            pane_rect,
+            sel,
+            pending_selection_screen_rect,
+            vm.selected_card_id,
+            local,
+            intents,
+        );
+    } else if local.active_region_resize.is_none() && local.selected_anchor_id.is_some() {
         if let Some((focused_anchor, region_screen)) = focused_region_overlay {
             render_selected_region_popover(
                 &ctx,
@@ -1082,4 +1183,213 @@ pub fn render_reader_pane(
     }
 
     render_reader_micro_pill(&ctx, pane_rect, vm, doc.page_count, intents);
+}
+
+#[cfg(test)]
+mod tests {
+    use gloss_core::{
+        Command, DocumentFingerprint, DocumentFormat, DomainEvent, MindMapInsertSpec, NormRect,
+        WorkspaceState,
+    };
+    use gloss_graph::{ForestIndex, LinkIndex};
+
+    use super::*;
+
+    #[test]
+    fn position_popover_outside_rect_avoids_occluding_selection_and_blank_click_clears_selection() {
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 800.0));
+        let popover_size = egui::vec2(220.0, 36.0);
+
+        // 1. Ample space above -> places strictly above target_rect
+        let middle_target =
+            egui::Rect::from_min_size(egui::pos2(180.0, 300.0), egui::vec2(160.0, 60.0));
+        let pos_above = position_popover_outside_rect(
+            middle_target,
+            popover_size,
+            viewport,
+            VIEWPORT_CLAMP_MARGIN,
+        );
+        let rect_above = egui::Rect::from_min_size(pos_above, popover_size);
+        assert!(
+            rect_above.max.y <= middle_target.min.y,
+            "popover must be placed above target_rect without occluding it: {rect_above:?} vs {middle_target:?}"
+        );
+        assert!(!rect_above.intersects(middle_target));
+
+        // 2. Target near top edge -> flips cleanly below target_rect without occluding it
+        let top_target =
+            egui::Rect::from_min_size(egui::pos2(180.0, 18.0), egui::vec2(160.0, 50.0));
+        let pos_below = position_popover_outside_rect(
+            top_target,
+            popover_size,
+            viewport,
+            VIEWPORT_CLAMP_MARGIN,
+        );
+        let rect_below = egui::Rect::from_min_size(pos_below, popover_size);
+        assert!(
+            rect_below.min.y >= top_target.max.y,
+            "popover must flip below when top space is insufficient: {rect_below:?} vs {top_target:?}"
+        );
+        assert!(!rect_below.intersects(top_target));
+
+        // 3. Blank-space single-click inside reader pane clears selected_anchor_id & pending_reader_selection
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let mut state = WorkspaceState::new();
+        let doc_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "空白单击测试".to_owned(),
+                file_path: "/tmp/blank.pdf".to_owned(),
+                relative_path: Some("blank.pdf".to_owned()),
+                format: DocumentFormat::Pdf,
+                page_count: 1,
+                fingerprint: DocumentFingerprint {
+                    file_size: 128,
+                    head_tail_blake3: "blank_hash".to_owned(),
+                },
+                now_ms: 1,
+            })
+            .unwrap();
+        let doc_id = match &doc_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+        let reg_ev = state
+            .apply(Command::CreateRegionExcerpt {
+                doc_id,
+                page_idx: 0,
+                norm_rect: NormRect::new(0.1, 0.1, 0.2, 0.1).unwrap(),
+                image_blob_hash: "blob_blank".to_owned(),
+                caption: "截图".to_owned(),
+                note_markdown: String::new(),
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: None,
+                    x: 0.0,
+                    y: 0.0,
+                }),
+                now_ms: 2,
+            })
+            .unwrap();
+        let anchor_id = match &reg_ev[0] {
+            DomainEvent::AnchorCreated(a) => a.id,
+            _ => unreachable!(),
+        };
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let page_sizes = [[595.0, 842.0]];
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &page_sizes,
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: Some(anchor_id),
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let mut local = UiLocalState::new();
+        local.sync_focus_pulse(vm.focused_anchor_id, 0.05);
+        local.pending_reader_selection = Some(PendingReaderSelection {
+            doc_id,
+            page_idx: 0,
+            norm_rect: NormRect::new(0.5, 0.5, 0.1, 0.1).unwrap(),
+            anchor_screen_pos: egui::pos2(300.0, 400.0),
+        });
+        assert_eq!(local.selected_anchor_id, Some(anchor_id));
+
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(600.0, 800.0),
+        ));
+        // Warm-up frame
+        let warm = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| {
+                let mut intents = Vec::new();
+                render_reader_pane(ui, &vm, &mut local, &mut intents);
+            },
+        );
+        warm.drop_without_applying_deltas();
+
+        // Click blank area near bottom-right of page (far from [0.1..0.3, 0.1..0.2] anchor and popover)
+        let blank_pt = egui::pos2(480.0, 620.0);
+        let press = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.2),
+                events: vec![
+                    egui::Event::PointerMoved(blank_pt),
+                    egui::Event::PointerButton {
+                        pos: blank_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let mut intents = Vec::new();
+                render_reader_pane(ui, &vm, &mut local, &mut intents);
+            },
+        );
+        press.drop_without_applying_deltas();
+
+        let release = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.25),
+                events: vec![egui::Event::PointerButton {
+                    pos: egui::pos2(blank_pt.x + 1.0, blank_pt.y + 1.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let mut intents = Vec::new();
+                render_reader_pane(ui, &vm, &mut local, &mut intents);
+            },
+        );
+        release.drop_without_applying_deltas();
+
+        assert!(
+            local.selected_anchor_id.is_none(),
+            "single-clicking blank reader space must immediately deselect selected_anchor_id"
+        );
+        assert!(
+            local.pending_reader_selection.is_none(),
+            "single-clicking blank reader space must clear pending_reader_selection"
+        );
+    }
 }

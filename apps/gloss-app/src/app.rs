@@ -17,7 +17,7 @@ use crate::controller::{AppController, AppError};
 
 enum DialogOutcome {
     OpenVaultFolder(Option<PathBuf>),
-    OpenPdf(Option<PathBuf>),
+    ImportDocuments(Option<Vec<PathBuf>>),
     RelocateDir(DocumentId, Option<PathBuf>),
 }
 
@@ -149,11 +149,12 @@ impl GlossDesktopApp {
                 DialogOutcome::OpenVaultFolder(None) => {
                     self.controller.set_status("已取消选择工作文件夹", false);
                 }
-                DialogOutcome::OpenPdf(Some(path)) => {
-                    self.controller.open_pdf_path(path);
+                DialogOutcome::ImportDocuments(Some(paths)) if !paths.is_empty() => {
+                    self.controller
+                        .handle_intent(UiIntent::ImportExternalDocuments(paths));
                 }
-                DialogOutcome::OpenPdf(None) => {
-                    self.controller.set_status("已取消打开文档", false);
+                DialogOutcome::ImportDocuments(_) => {
+                    self.controller.set_status("已取消导入文档", false);
                 }
                 DialogOutcome::RelocateDir(doc_id, Some(dir)) => {
                     self.controller.relocate_doc_from_dir(doc_id, dir);
@@ -195,7 +196,7 @@ impl GlossDesktopApp {
         }
     }
 
-    fn spawn_open_pdf_dialog(&mut self, ctx: &egui::Context) {
+    fn spawn_import_documents_dialog(&mut self, ctx: &egui::Context) {
         if self.dialog_in_flight {
             self.controller
                 .set_status("已有文件对话框处于打开状态", false);
@@ -208,16 +209,21 @@ impl GlossDesktopApp {
         let repaint_ctx = ctx.clone();
 
         if let Err(err) = thread::Builder::new()
-            .name("gloss-open-pdf-dialog".to_owned())
+            .name("gloss-import-docs-dialog".to_owned())
             .spawn(move || {
                 let mut dialog = rfd::FileDialog::new()
-                    .set_title("打开 PDF 文档")
-                    .add_filter("PDF 文档", &["pdf"]);
+                    .set_title("导入文档到当前工作文件夹")
+                    .add_filter(
+                        "支持的文档 (PDF/图片/MD/TXT/EPUB)",
+                        &[
+                            "pdf", "png", "jpg", "jpeg", "webp", "md", "markdown", "txt", "epub",
+                        ],
+                    );
                 if let Some(dir) = initial_dir {
                     dialog = dialog.set_directory(dir);
                 }
-                let picked = dialog.pick_file();
-                let _ = tx.send(DialogOutcome::OpenPdf(picked));
+                let picked = dialog.pick_files();
+                let _ = tx.send(DialogOutcome::ImportDocuments(picked));
                 repaint_ctx.request_repaint();
             })
         {
@@ -458,7 +464,7 @@ impl eframe::App for GlossDesktopApp {
         for intent in intents {
             match intent {
                 UiIntent::RequestOpenVaultFolderDialog => self.spawn_open_vault_folder_dialog(&ctx),
-                UiIntent::RequestOpenDocumentDialog => self.spawn_open_pdf_dialog(&ctx),
+                UiIntent::RequestOpenDocumentDialog => self.spawn_import_documents_dialog(&ctx),
                 UiIntent::RequestRelocateDocumentDialog { doc_id } => {
                     self.spawn_relocate_dir_dialog(&ctx, doc_id);
                 }

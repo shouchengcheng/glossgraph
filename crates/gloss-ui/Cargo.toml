@@ -11,3 +11,4 @@ egui = { workspace = true }
 egui-wgpu = { workspace = true }
 wgpu = { workspace = true }
 cosmic-text = { workspace = true }
+pulldown-cmark = { workspace = true }

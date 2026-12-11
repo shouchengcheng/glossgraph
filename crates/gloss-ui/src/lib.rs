@@ -6,6 +6,7 @@ pub mod doc_library;
 pub mod gpu;
 pub mod help_overlay;
 pub mod inspector_pane;
+pub mod markdown_view;
 pub mod mindmap_pane;
 pub mod reader_pane;
 pub mod shortcuts;
@@ -15,24 +16,30 @@ pub mod toast;
 pub mod view_model;
 
 pub use gpu::{build_page_texture_descriptor, describe_wgpu_adapter, PDF_PAGE_TEXTURE_FORMAT};
+pub use markdown_view::{
+    render_markdown_blocks, CachedMarkdown, MarkdownRenderCache, MdBlock, MdSpan,
+    MARKDOWN_CACHE_CAPACITY,
+};
 pub use shortcuts::process_global_shortcuts;
 pub use text_shaper::{TextMetrics, TextShaper};
 pub use theme::{apply_theme, install_cjk_fallback_fonts};
 pub use toast::{ToastKind, ToastMessage, ToastState, DEFAULT_TOAST_DURATION_SECS};
 pub use view_model::{
-    anchor_pulse_intensity, apply_region_resize_handle, clamp_to_viewport,
+    anchor_pulse_intensity, apply_region_resize_handle, clamp_split_ratio, clamp_to_viewport,
     collect_mindmap_node_sizes, compute_continuous_doc_layout, compute_fit_to_view_camera,
     compute_mindmap_card_body_size, compute_mindmap_image_size, compute_mindmap_node_size,
     compute_mindmap_node_total_size, compute_mindmap_note_box_extra_height,
     compute_reader_page_layout, compute_visible_page_window, eval_cubic_bezier,
     hit_test_marquee_nodes, node_focus_pulse_intensity, norm_rect_to_screen,
-    point_to_cubic_bezier_dist_sq, screen_rect_to_norm, screen_to_world, truncate_preview,
-    world_to_screen, ActiveBatchDrag, ActiveNodeDrag, ActiveRegionResize, AnchorPulse,
-    CardPoolFilter, CardRegionTexture, ContinuousDocLayout, InspectorTab, PageLayoutSlot,
-    PageTextureView, PendingReaderSelection, ReaderPageLayout, ReaderToolMode, RegionPreview,
-    RegionResizeHandle, UiIntent, UiLocalState, UiViewModel, ANCHOR_PULSE_DURATION_SECS,
-    DEFAULT_PAGE_SIZE_PT, MIN_READER_PAGE_WIDTH_PT, PAGE_VERTICAL_GAP_PT, READER_BOTTOM_PADDING_PT,
-    READER_HORIZONTAL_MARGIN_PT, VIEWPORT_CLAMP_MARGIN,
+    point_to_cubic_bezier_dist_sq, position_popover_outside_rect, screen_rect_to_norm,
+    screen_to_world, truncate_preview, world_to_screen, ActiveBatchDrag, ActiveNodeDrag,
+    ActiveRegionResize, AnchorPulse, CardPoolFilter, CardRegionTexture, ContinuousDocLayout,
+    InspectorTab, PageLayoutSlot, PageTextureView, PendingReaderSelection, ReaderPageLayout,
+    ReaderToolMode, RegionPreview, RegionResizeHandle, UiIntent, UiLocalState, UiViewModel,
+    ANCHOR_PULSE_DURATION_SECS, DEFAULT_PAGE_SIZE_PT, DEFAULT_SPLIT_RATIO, DIVIDER_DEBOUNCE_MS,
+    DIVIDER_HIT_WIDTH_PT, MAX_SPLIT_RATIO, MIN_READER_PAGE_WIDTH_PT, MIN_SPLIT_RATIO,
+    PAGE_VERTICAL_GAP_PT, READER_BOTTOM_PADDING_PT, READER_HORIZONTAL_MARGIN_PT,
+    VIEWPORT_CLAMP_MARGIN,
 };
 
 /// Projects `vm` onto the root `egui::Context` and collects user intents for this frame.
@@ -94,6 +101,19 @@ pub fn render_workspace_ui(
 
     shortcuts::process_global_shortcuts(&ctx, vm, local, &mut intents);
 
+    // Detect external files dropped onto the window and emit ImportExternalDocuments
+    let dropped_paths: Vec<std::path::PathBuf> = ctx.input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .map(|f| f.path().to_path_buf())
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect()
+    });
+    if !dropped_paths.is_empty() {
+        intents.push(UiIntent::ImportExternalDocuments(dropped_paths));
+    }
+
     // Ultra-slim <= 32px Chinese top bar
     egui::Panel::top("gloss_top_bar")
         .exact_size(theme::TOP_BAR_HEIGHT)
@@ -123,8 +143,8 @@ pub fn render_workspace_ui(
                     |name| format!("📁 {}", truncate_preview(name, 16)),
                 );
                 let folder_tooltip = vm.vault_dir_path.map_or_else(
-                    || "选择或切换本地 PDF 工作文件夹".to_owned(),
-                    |path| format!("当前 PDF 工作文件夹：{path}\n点击切换工作文件夹"),
+                    || "选择或切换本地工作文件夹".to_owned(),
+                    |path| format!("当前工作文件夹：{path}\n点击切换工作文件夹"),
                 );
                 if ui
                     .button(folder_label)
@@ -138,8 +158,14 @@ pub fn render_workspace_ui(
                     .active_doc_id
                     .and_then(|id| vm.snapshot.documents.get(&id));
                 let selected_doc_label = active_doc.map_or_else(
-                    || "选择 PDF…".to_owned(),
-                    |d| truncate_preview(&d.title, 22),
+                    || "选择文档…".to_owned(),
+                    |d| {
+                        format!(
+                            "[{}] {}",
+                            d.format.badge_label(),
+                            truncate_preview(&d.title, 18)
+                        )
+                    },
                 );
                 let mut sorted_docs: Vec<&gloss_core::Document> =
                     vm.snapshot.documents.values().collect();
@@ -147,11 +173,11 @@ pub fn render_workspace_ui(
 
                 let combo_resp = egui::ComboBox::from_id_salt("top_doc_switcher")
                     .selected_text(selected_doc_label)
-                    .width(200.0)
+                    .width(220.0)
                     .show_ui(ui, |ui| {
                         if sorted_docs.is_empty() {
                             ui.label(
-                                egui::RichText::new("当前工作文件夹暂无 PDF")
+                                egui::RichText::new("当前工作文件夹暂无文档")
                                     .size(theme::FONT_CAPTION)
                                     .color(theme::TEXT_TERTIARY),
                             );
@@ -161,6 +187,22 @@ pub fn render_workspace_ui(
                                 let path_ok =
                                     vm.doc_path_exists.get(&doc.id).copied().unwrap_or(true);
                                 ui.horizontal(|ui| {
+                                    egui::Frame::NONE
+                                        .fill(theme::SURFACE_SECONDARY)
+                                        .corner_radius(theme::corner_sm())
+                                        .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
+                                        .inner_margin(egui::Margin::symmetric(
+                                            theme::SPACE_XS as i8,
+                                            1,
+                                        ))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(doc.format.badge_label())
+                                                    .size(theme::FONT_CAPTION)
+                                                    .color(theme::ACCENT)
+                                                    .strong(),
+                                            );
+                                        });
                                     let row_label = match doc
                                         .relative_path
                                         .as_deref()
@@ -168,10 +210,10 @@ pub fn render_workspace_ui(
                                     {
                                         Some(rel) => format!(
                                             "{} ({})",
-                                            truncate_preview(&doc.title, 20),
-                                            truncate_preview(rel, 16)
+                                            truncate_preview(&doc.title, 18),
+                                            truncate_preview(rel, 14)
                                         ),
-                                        None => truncate_preview(&doc.title, 28),
+                                        None => truncate_preview(&doc.title, 24),
                                     };
                                     if ui.selectable_label(selected, row_label).clicked()
                                         && !selected
@@ -193,7 +235,7 @@ pub fn render_workspace_ui(
                                     .small();
                                     if ui
                                         .add(del_btn)
-                                        .on_hover_text("移除文档记录（可选将原 PDF 移入回收目录）")
+                                        .on_hover_text("移除文档记录（可选将原文件移入回收目录）")
                                         .clicked()
                                     {
                                         local.doc_library_open = true;
@@ -209,7 +251,7 @@ pub fn render_workspace_ui(
                             local.pending_delete_doc_id = None;
                             local.delete_doc_move_to_trash = false;
                         }
-                        if ui.button("导入单个 PDF… (Ctrl+O)").clicked() {
+                        if ui.button("导入文档 (Ctrl+O)").clicked() {
                             intents.push(UiIntent::RequestOpenDocumentDialog);
                         }
                         if let Some(doc) = active_doc {
@@ -287,19 +329,6 @@ pub fn render_workspace_ui(
             });
         });
 
-    let total_w = ui.available_rect_before_wrap().width();
-    let default_reader_w = (total_w * 0.45).clamp(280.0, 680.0);
-
-    // Left pane (~45% width): Pure PDF Reader & In-Place Popover
-    egui::Panel::left("gloss_reader_pane")
-        .resizable(true)
-        .default_size(default_reader_w)
-        .min_size(260.0)
-        .frame(egui::Frame::NONE.fill(theme::SURFACE_CANVAS))
-        .show(ui, |ui| {
-            reader_pane::render_reader_pane(ui, vm, local, &mut intents);
-        });
-
     // Progressive-disclosure right drawer: ONLY rendered when inspector_open == true
     if local.inspector_open {
         egui::Panel::right("gloss_inspector_pane")
@@ -317,11 +346,142 @@ pub fn render_workspace_ui(
             });
     }
 
-    // Center/Right main canvas: Infinite Mind Map (must be added last)
+    // Controlled two-column split (Left Reader + 1px visual / 10pt hit divider + Right Mind Map)
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(theme::SURFACE_CANVAS))
         .show(ui, |ui| {
-            mindmap_pane::render_mindmap_pane(ui, vm, local, &mut intents);
+            let main_rect = ui.available_rect_before_wrap();
+            let now = std::time::Instant::now();
+            local.split_ratio = clamp_split_ratio(local.split_ratio);
+
+            let prev_divider_x = (main_rect.min.x + main_rect.width() * local.split_ratio).clamp(
+                main_rect.min.x + 1.0,
+                (main_rect.max.x - 1.0).max(main_rect.min.x + 1.0),
+            );
+            let prev_hit_rect = egui::Rect::from_center_size(
+                egui::pos2(prev_divider_x, main_rect.center().y),
+                egui::vec2(DIVIDER_HIT_WIDTH_PT, main_rect.height().max(1.0)),
+            );
+
+            // Pre-sync divider drag/release state before rendering reader_pane so SyncVisiblePages
+            // is suppressed on the very first drag frame and fires immediately on release.
+            let (primary_down, press_origin_opt, latest_pos_opt) = ctx.input(|i| {
+                (
+                    i.pointer.primary_down(),
+                    i.pointer.press_origin(),
+                    i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+                )
+            });
+            if local.is_dragging_divider {
+                if !primary_down {
+                    local.is_dragging_divider = false;
+                } else if main_rect.width() > 1.0 {
+                    if let Some(ptr) = latest_pos_opt {
+                        local.split_ratio =
+                            clamp_split_ratio((ptr.x - main_rect.min.x) / main_rect.width());
+                        local.divider_last_drag_at = Some(now);
+                        local.divider_render_pending = true;
+                    }
+                }
+            } else if primary_down && press_origin_opt.is_some_and(|p| prev_hit_rect.contains(p)) {
+                if let (Some(origin), Some(curr)) = (press_origin_opt, latest_pos_opt) {
+                    if (curr.x - origin.x).abs() >= 1.0 && main_rect.width() > 1.0 {
+                        local.split_ratio =
+                            clamp_split_ratio((curr.x - main_rect.min.x) / main_rect.width());
+                        local.is_dragging_divider = true;
+                        local.divider_last_drag_at = Some(now);
+                        local.divider_render_pending = true;
+                    }
+                }
+            }
+
+            let final_ratio = clamp_split_ratio(local.split_ratio);
+            let divider_x = (main_rect.min.x + main_rect.width() * final_ratio).clamp(
+                main_rect.min.x + 1.0,
+                (main_rect.max.x - 1.0).max(main_rect.min.x + 1.0),
+            );
+
+            let reader_rect =
+                egui::Rect::from_min_max(main_rect.min, egui::pos2(divider_x, main_rect.max.y));
+            let mindmap_rect =
+                egui::Rect::from_min_max(egui::pos2(divider_x, main_rect.min.y), main_rect.max);
+
+            let mut reader_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("gloss_reader_split_pane")
+                    .max_rect(reader_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            reader_ui.shrink_clip_rect(reader_rect);
+            reader_pane::render_reader_pane(&mut reader_ui, vm, local, &mut intents);
+
+            let mut mindmap_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("gloss_mindmap_split_pane")
+                    .max_rect(mindmap_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            mindmap_ui.shrink_clip_rect(mindmap_rect);
+            mindmap_pane::render_mindmap_pane(&mut mindmap_ui, vm, local, &mut intents);
+
+            // Interact divider AFTER child panes so the 10pt hit rect sits on top in z-order.
+            let hit_rect = egui::Rect::from_center_size(
+                egui::pos2(divider_x, main_rect.center().y),
+                egui::vec2(DIVIDER_HIT_WIDTH_PT, main_rect.height().max(1.0)),
+            );
+            let divider_resp = ui.interact(
+                hit_rect,
+                ui.make_persistent_id("gloss_split_divider"),
+                egui::Sense::click_and_drag(),
+            );
+
+            if divider_resp.double_clicked() {
+                local.split_ratio = 0.50;
+                local.is_dragging_divider = false;
+                local.divider_last_drag_at = None;
+                local.divider_render_pending = true;
+            } else if divider_resp.dragged_by(egui::PointerButton::Primary) {
+                if main_rect.width() > 1.0 {
+                    if let Some(ptr) = divider_resp
+                        .interact_pointer_pos()
+                        .or_else(|| ctx.pointer_latest_pos())
+                    {
+                        local.split_ratio =
+                            clamp_split_ratio((ptr.x - main_rect.min.x) / main_rect.width());
+                    }
+                }
+                local.is_dragging_divider = true;
+                local.divider_last_drag_at = Some(now);
+                local.divider_render_pending = true;
+            } else if divider_resp.drag_stopped_by(egui::PointerButton::Primary) {
+                local.is_dragging_divider = false;
+            } else if local.is_dragging_divider {
+                let debounce_elapsed = local.divider_last_drag_at.is_some_and(|t| {
+                    now.saturating_duration_since(t)
+                        >= std::time::Duration::from_millis(DIVIDER_DEBOUNCE_MS)
+                });
+                if !primary_down || debounce_elapsed {
+                    local.is_dragging_divider = false;
+                }
+            }
+
+            let divider_active =
+                divider_resp.hovered() || divider_resp.dragged() || local.is_dragging_divider;
+            if divider_active {
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+
+            // Crisp 1px visual divider line
+            let line_color = if divider_active {
+                theme::ACCENT
+            } else {
+                theme::BORDER_SUBTLE
+            };
+            ui.painter().vline(
+                divider_x,
+                main_rect.y_range(),
+                egui::Stroke::new(1.0, line_color),
+            );
         });
 
     // Floating overlays
@@ -457,6 +617,7 @@ mod tests {
                 title: "分布式系统精读".to_owned(),
                 file_path: "/tmp/test.pdf".to_owned(),
                 relative_path: Some("test.pdf".to_owned()),
+                format: gloss_core::DocumentFormat::Pdf,
                 page_count: 5,
                 fingerprint: DocumentFingerprint {
                     file_size: 1024,
@@ -754,6 +915,7 @@ mod tests {
                 title: "操作系统导论".to_owned(),
                 file_path: "/tmp/os.pdf".to_owned(),
                 relative_path: Some("os.pdf".to_owned()),
+                format: gloss_core::DocumentFormat::Pdf,
                 page_count: 12,
                 fingerprint: DocumentFingerprint {
                     file_size: 2048,
@@ -914,6 +1076,7 @@ mod tests {
                 title: "编译原理".to_owned(),
                 file_path: "/tmp/compiler.pdf".to_owned(),
                 relative_path: Some("compiler.pdf".to_owned()),
+                format: gloss_core::DocumentFormat::Pdf,
                 page_count: 2,
                 fingerprint: DocumentFingerprint {
                     file_size: 512,
@@ -1078,6 +1241,7 @@ mod tests {
                 title: "脑图重排测试".to_owned(),
                 file_path: "/tmp/relayout.pdf".to_owned(),
                 relative_path: Some("relayout.pdf".to_owned()),
+                format: gloss_core::DocumentFormat::Pdf,
                 page_count: 1,
                 fingerprint: DocumentFingerprint {
                     file_size: 256,
@@ -1298,6 +1462,212 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i, UiIntent::AutoLayoutMindMapWithSizes { .. })),
             "stable frame must not re-emit AutoLayoutMindMapWithSizes"
+        );
+    }
+
+    #[test]
+    fn split_divider_clamps_ratio_resets_on_double_click_and_suppresses_rerender_during_drag() {
+        // 1. Ratio clamping helper
+        assert!((clamp_split_ratio(0.05) - 0.20).abs() < 1e-6);
+        assert!((clamp_split_ratio(0.95) - 0.80).abs() < 1e-6);
+        assert!((clamp_split_ratio(0.55) - 0.55).abs() < 1e-6);
+        assert!((clamp_split_ratio(f32::NAN) - 0.45).abs() < 1e-6);
+        assert!((clamp_split_ratio(f32::INFINITY) - 0.45).abs() < 1e-6);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        apply_theme(&ctx);
+
+        let mut state = WorkspaceState::new();
+        let doc_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "分栏拖拽测试".to_owned(),
+                file_path: "/tmp/split.pdf".to_owned(),
+                relative_path: Some("split.pdf".to_owned()),
+                format: gloss_core::DocumentFormat::Pdf,
+                page_count: 2,
+                fingerprint: DocumentFingerprint {
+                    file_size: 512,
+                    head_tail_blake3: "split_hash".to_owned(),
+                },
+                now_ms: 1,
+            })
+            .unwrap();
+        let doc_id = match &doc_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let page_sizes = [[595.0, 842.0]; 2];
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &page_sizes,
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1000.0, 800.0),
+        ));
+        let mut local = UiLocalState::new();
+        let mut shaper = TextShaper::new();
+
+        // Warm-up frame at default split_ratio = 0.45 (divider at x = 450)
+        let mut warm_intents = Vec::new();
+        let warm = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| {
+                warm_intents = render_workspace_ui(ui, &vm, &mut local, &mut shaper);
+            },
+        );
+        warm.drop_without_applying_deltas();
+        assert!(warm_intents
+            .iter()
+            .any(|i| matches!(i, UiIntent::SyncVisiblePages { .. })));
+
+        // Drag divider from x=450 to x=700 -> split_ratio updates to 0.70 and suppresses SyncVisiblePages
+        let press = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.2),
+                events: vec![
+                    egui::Event::PointerMoved(egui::pos2(450.0, 400.0)),
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(450.0, 400.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_workspace_ui(ui, &vm, &mut local, &mut shaper);
+            },
+        );
+        press.drop_without_applying_deltas();
+
+        let mut drag_intents = Vec::new();
+        let drag = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.25),
+                events: vec![egui::Event::PointerMoved(egui::pos2(700.0, 400.0))],
+                ..Default::default()
+            },
+            |ui| {
+                drag_intents = render_workspace_ui(ui, &vm, &mut local, &mut shaper);
+            },
+        );
+        drag.drop_without_applying_deltas();
+        assert!(local.is_dragging_divider);
+        assert!((local.split_ratio - 0.70).abs() < 0.02);
+        assert!(
+            !drag_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::SyncVisiblePages { .. })),
+            "active divider drag must suppress SyncVisiblePages to prevent stutter: {drag_intents:?}"
+        );
+
+        // Release pointer -> clears is_dragging_divider and fires SyncVisiblePages once at final width
+        let mut release_intents = Vec::new();
+        let release = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.30),
+                events: vec![egui::Event::PointerButton {
+                    pos: egui::pos2(700.0, 400.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                release_intents = render_workspace_ui(ui, &vm, &mut local, &mut shaper);
+            },
+        );
+        release.drop_without_applying_deltas();
+        assert!(!local.is_dragging_divider);
+        assert!(
+            release_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::SyncVisiblePages { .. })),
+            "releasing divider must trigger a single crisp SyncVisiblePages re-render"
+        );
+
+        // Double-clicking the divider at x=700 resets split_ratio to 0.50
+        let divider_pt = egui::pos2(local.split_ratio * 1000.0, 400.0);
+        for (idx, t) in [(0, 0.40), (1, 0.42), (2, 0.45), (3, 0.47)] {
+            let pressed = idx % 2 == 0;
+            let evs = if idx == 0 {
+                vec![
+                    egui::Event::PointerMoved(divider_pt),
+                    egui::Event::PointerButton {
+                        pos: divider_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            } else {
+                vec![egui::Event::PointerButton {
+                    pos: divider_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]
+            };
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect,
+                    time: Some(t),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_workspace_ui(ui, &vm, &mut local, &mut shaper);
+                },
+            );
+            out.drop_without_applying_deltas();
+        }
+        assert!(
+            (local.split_ratio - 0.50).abs() < 1e-4,
+            "double-clicking divider must reset split_ratio to 0.50, got {}",
+            local.split_ratio
         );
     }
 }
