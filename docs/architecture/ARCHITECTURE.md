@@ -61,8 +61,9 @@ Document (1) ──< (N) Anchor (N) >── (1) Card (1) ──< (N) MindMapNode
 
 ### 3.3 脑图森林（`MindMapNode`）
 - 脑图本质为**森林（Forest）**数据结构（多棵有根树），节点仅持有 `CardId` 引用、`parent_id`、局部坐标 $(x, y)$ 及持久化折叠状态 `collapsed`；支持框选批处理（移动/改色/成组/批量移出）、卡片合并（原子撤销）、分支专注（Hoist）与跨分支折叠路径自动展开。
+- `gloss-graph` 自动排布（`compute_forest_layout_with_sizes`）与子节点落点计算（`suggest_child_position_with_sizes`）接收每个节点的真实渲染包围盒 `(width, height)`（综合自定义标题、等比缩放区域截图、文本摘录折行与展开态批注小框），自底向上计算真实子树垂直跨度并动态按层宽推进列坐标，确保同级卡片严格保持最小间距（$\ge 16\text{pt}$）零重叠；当截图尺寸更新、批注变更或批注显隐切换时触发静默增量重排（不污染 Undo 栈）。
 - 为防止日常排版误触，普通鼠标拖拽节点仅调整自由坐标 $(x, y)$，结构调整统一通过微胶囊「重挂」「脱离」按钮与键盘快捷键完成。
-- 删除脑图节点默认仅移除拓扑引用，不销毁底层 `Card` 与原文 `Anchor`；同时支持从侧边栏卡片库执行单事务级联彻底删除（接入原子 Undo/Redo）。
+- 删除脑图节点默认仅移除拓扑引用，不销毁底层 `Card` 与原文 `Anchor`；同时支持从侧边栏卡片库执行单事务级联彻底删除（接入原子 Undo/Redo，并在事务提交后同步清理无引用磁盘截图文件）。
 
 ---
 
@@ -96,7 +97,7 @@ Document (1) ──< (N) Anchor (N) >── (1) Card (1) ──< (N) MindMapNode
   - 应用级轻配置（`%LOCALAPPDATA%\glossgraph\app_config.json` / `$XDG_DATA_HOME/glossgraph/app_config.json`）仅记忆 `last_vault_dir`。
   - 每个 PDF 工作文件夹 `<vault_dir>` 在 `<vault_dir>/.glossgraph/` 下自包含存储：`glossgraph.db`（SQLite WAL）、`blobs/`（区域截图 PNG）及可选 `trash/`（删除 PDF 时可选安全回收目录）。
   - 点击顶部 PDF 下拉列表或切换工作文件夹时，后台通过 `DocRequest::ScanVaultFolder` 递归扫描 `.pdf`（跳过隐藏目录），自动发现新文档并写入相对路径 `documents.relative_path`，自动以指纹自愈重命名/移动的文档，并标注缺失文件。
-- **存储引擎与 Schema v3**：单文件 SQLite 数据库，强制开启 `PRAGMA journal_mode = WAL;`、`PRAGMA synchronous = NORMAL;` 与 `PRAGMA foreign_keys = ON;`，Schema v3 包含 `workspace_meta`（持久化 `next_card_seq_no`）、`cards.seq_no`、`cards.custom_title` 与 `documents.relative_path` 索引，并支持 `v1 -> v2 -> v3` 事务性幂等迁移。
+- **存储引擎与 Schema v3**：单文件 SQLite 数据库，强制开启 `PRAGMA journal_mode = WAL;`、`PRAGMA synchronous = NORMAL;` 与 `PRAGMA foreign_keys = ON;`，Schema v3 包含 `workspace_meta`（持久化 `next_card_seq_no`）、`cards.seq_no`、`cards.custom_title` 与 `documents.relative_path` 索引，并支持 `v1 -> v2 -> v3` 事务性幂等迁移；彻底删除卡片或文档时在单事务内显式级联清理 `card_links`、`mindmap_nodes`、`card_anchors`、`cards` 与无引用 `anchors`，并在 `tx.commit()` 成功后同步删除 `blobs/` 与 `assets/` 下无引用的孤儿 PNG 截图文件。
 - **防抖落盘**：脑图拖拽等高频写操作先更新内存状态，通过后台异步通道聚合，经 $300\text{ ms}$ 防抖窗口后以单次事务批量刷盘。
 - **文件指纹自愈**：导入或扫描文档时计算文件大小与头尾各 $64\text{ KB}$ 的 `BLAKE3` 哈希作为文件指纹。当本地 PDF 被移动或重命名导致路径失效时，自动通过指纹执行 `RelocateDocument` 恢复全部历史摘录锚点。
 

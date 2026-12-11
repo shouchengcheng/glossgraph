@@ -1,8 +1,10 @@
 # [FCR-20261210-layout-overlap-hard-delete-and-docs] 脑图自适应包围盒排布、彻底删除同步清理截图资产与开源文档补全
 
 - **日期**：2026-12-10
-- **状态**：Draft
+- **状态**：Completed
 - **关联模块**：`gloss-core` / `gloss-graph` / `gloss-storage` / `gloss-ui` / `gloss-app` / 仓库根目录（`LICENSE`、`README.md`）
+- **主线提交**：`92ce7b3`
+- **Windows Release**：[GlossGraph Latest Windows Build (92ce7b3)](https://github.com/shouchengcheng/glossgraph/releases/tag/latest)（CI Run `#48693275341`）
 
 ---
 
@@ -85,13 +87,24 @@
 
 ---
 
-## 4. 验证记录（Verification）
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] `cargo test --workspace`
-- [ ] 脑图混合截图/文本/批注卡片自动排布零重叠测试
-- [ ] 彻底删除卡片后数据库截图记录与磁盘 PNG 文件彻底归零测试
-- [ ] Phase 3 双重门禁审计 & Windows Release 自动发布验证
+## 4. 实际修改文件与验证记录（Verification）
+
+### 4.1 实际修改文件清单（`92ce7b3`）
+- **`crates/gloss-core`**：`src/command.rs`、`src/state.rs`
+- **`crates/gloss-graph`**：`src/layout.rs`、`src/lib.rs`
+- **`crates/gloss-storage`**：`src/repository.rs`、`tests/storage_integration.rs`
+- **`crates/gloss-ui`**：`src/view_model.rs`、`src/mindmap_pane.rs`、`src/lib.rs`
+- **`apps/gloss-app`**：`src/controller.rs`、`src/app.rs`、`tests/e2e_closed_loop.rs`
+- **仓库根目录**：`LICENSE`（新增，MIT 2026）、`README.md`（新增）
+- **`docs`**：`docs/architecture/ARCHITECTURE.md`、`docs/changes/FCR-20261210-layout-overlap-hard-delete-and-docs.md`
+
+### 4.2 门禁与发布验证
+- [x] `cargo fmt --all -- --check`（PASS，0 差异）
+- [x] `cargo clippy --workspace --all-targets -- -D warnings`（PASS，0 警告）
+- [x] `cargo test --workspace`（PASS，共 **129 项测试 100% 通过**：`gloss-core` 26 / `gloss-doc` 19 / `gloss-graph` 20 / `gloss-storage` 18 / `gloss-ui` 31 / `gloss-app` 15）
+- [x] 脑图混合截图/文本/批注卡片自动排布零重叠测试（`compute_forest_layout_with_sizes_mixed_cards_zero_overlap_and_dynamic_columns`、`suggest_child_position_with_sizes_clears_tall_screenshot_sibling_and_wide_parent`、`automatic_incremental_relayout_emits_real_sizes_on_note_toggle_and_region_texture_arrival`、`e2e_adaptive_mindmap_layout_prevents_overlap_and_silent_relayout_preserves_undo` 全绿）
+- [x] 彻底删除卡片后数据库截图记录与磁盘 PNG 文件彻底归零测试（`hard_delete_card_clears_db_region_anchors_and_deletes_disk_blob_files`、`hard_delete_card_preserves_shared_region_blob_file_when_referenced_by_another_card`、`e2e_delete_card_permanently_clears_db_region_anchor_and_disk_png_blob` 全绿）
+- [x] Phase 3 双重门禁审计（全 Workspace 零 `unsafe`、`crates/gloss-ui` 零硬编码颜色/圆角）& Windows Release 自动发布验证：CI Run `#48693275341` 全绿（含 Windows 测试），已发布 `gloss-app-windows-x86_64.exe`、`glossgraph-windows-x86_64.zip`、`SHA256SUMS.txt` 至 [`latest` Release](https://github.com/shouchengcheng/glossgraph/releases/tag/latest)
 
 ## 5. 回溯与回滚指引（Rollback）
-本变更不涉及破坏性 SQLite Schema 版本变更；若需回滚，执行 `git revert` 对应提交即可无损恢复至基线（`f0c884b`）。
+本变更不涉及破坏性 SQLite Schema 版本变更；若需回滚，执行 `git revert 92ce7b3` 即可无损恢复至基线（`f0c884b`）。
