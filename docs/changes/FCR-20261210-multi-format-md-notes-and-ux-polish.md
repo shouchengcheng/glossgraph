@@ -1,8 +1,10 @@
 # [FCR-20261210-multi-format-md-notes-and-ux-polish] 快捷索引文档、多格式支持、Markdown 批注渲染、工作区拷贝导入与交互精细化
 
 - **日期**：2026-12-10
-- **状态**：Draft
+- **状态**：Completed
 - **关联模块**：`gloss-core` / `gloss-storage` / `gloss-doc` / `gloss-ui` / `gloss-app`（`gloss-graph` 严格只读，0 改动）
+- **主线提交**：`2059113`
+- **Windows Release**：[GlossGraph Latest Windows Build (2059113)](https://github.com/shouchengcheng/glossgraph/releases/tag/latest)（CI Run `#48730942836`）
 
 ---
 
@@ -122,14 +124,26 @@ pub trait DocumentBackend: Send + Sync {
 
 ---
 
-## 4. 验证记录（Verification）
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] `cargo test --workspace`
-- [ ] 多格式（PDF/IMG/MD/TXT/EPUB）加载、虚拟分页与区域摘录测试
-- [ ] 拷贝导入同名 `BLAKE3` 复用与自动重命名测试
-- [ ] Markdown 批注缓存渲染、分栏拖拽防抖与空白单击取消测试
-- [ ] Phase 3 双重门禁审计 & Windows Release 自动发布验证
+## 4. 实际修改文件与验证记录（Verification）
+
+### 4.1 实际修改文件清单（`2059113`）
+- **Workspace**：`Cargo.toml`、`Cargo.lock`（新增纯 Rust `pulldown-cmark`、`zip` 纯 Rust deflate 及 `image` 的 `jpeg`/`webp` 特性）
+- **`crates/gloss-core`**：`src/model.rs`、`src/command.rs`、`src/state.rs`、`src/lib.rs`
+- **`crates/gloss-storage`**：`src/migrations.rs`、`src/repository.rs`、`tests/storage_integration.rs`
+- **`crates/gloss-doc`**：`Cargo.toml`、`src/lib.rs`、`src/error.rs`、`src/backend.rs`、`src/image_backend.rs`（新增）、`src/reflow_backend.rs`（新增）、`src/fingerprint.rs`、`src/worker.rs`、`tests/doc_pipeline.rs`
+- **`crates/gloss-graph`**：**0 改动**（严格只读）
+- **`crates/gloss-ui`**：`Cargo.toml`、`src/markdown_view.rs`（新增）、`src/theme.rs`、`src/view_model.rs`、`src/mindmap_pane.rs`、`src/inspector_pane.rs`、`src/command_palette.rs`、`src/doc_library.rs`、`src/reader_pane.rs`、`src/lib.rs`、`src/shortcuts.rs`
+- **`apps/gloss-app`**：`src/app.rs`、`src/controller.rs`、`tests/e2e_closed_loop.rs`
+- **`docs` & 根目录**：`docs/architecture/ARCHITECTURE.md`、`README.md`、`docs/changes/FCR-20261210-multi-format-md-notes-and-ux-polish.md`
+
+### 4.2 门禁与发布验证
+- [x] `cargo fmt --all -- --check`（PASS，0 差异）
+- [x] `cargo clippy --workspace --all-targets -- -D warnings`（PASS，0 警告）
+- [x] `cargo test --workspace`（PASS，共 **145 项测试 100% 通过**：`gloss-core` 29 / `gloss-doc` 24 / `gloss-graph` 20 / `gloss-storage` 20 / `gloss-ui` 36 / `gloss-app` 16）
+- [x] 多格式（PDF/IMG/MD/TXT/EPUB）加载、固定逻辑页宽虚拟分页与区域摘录测试全绿
+- [x] 拷贝导入同名 `BLAKE3` 复用与自动重命名测试（含 `e2e_multi_format_copy_import_dedup_rename_and_open_md_img_epub`）全绿
+- [x] Markdown 批注缓存渲染、命令面板文档分组、分栏拖拽防抖与空白单击取消/紧凑浮层测试全绿
+- [x] Phase 3 双重门禁审计（全 Workspace 零 `unsafe`、`crates/gloss-ui` 零硬编码颜色/圆角、`crates/gloss-graph` 0 改动）& Windows Release 自动发布验证：CI Run `#48730942836` 全绿（含 Windows 测试），已发布 `gloss-app-windows-x86_64.exe`、`glossgraph-windows-x86_64.zip`、`SHA256SUMS.txt` 至 [`latest` Release](https://github.com/shouchengcheng/glossgraph/releases/tag/latest)
 
 ## 5. 回溯与回滚指引（Rollback）
-本变更包含向前兼容的 SQLite Schema `v3 -> v4` 迁移（新增 `documents.format` 列，默认 `'Pdf'`），不破坏存量数据；如需回滚，执行 `git revert` 对应提交即可恢复至基线（`a804ae5`）。
+本变更包含向前兼容的 SQLite Schema `v3 -> v4` 迁移（新增 `documents.format` 列，默认 `'Pdf'`），不破坏存量数据；如需回滚，执行 `git revert 2059113` 即可恢复至基线（`a804ae5`）。

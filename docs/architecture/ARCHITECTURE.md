@@ -69,20 +69,28 @@ Document (1) ──< (N) Anchor (N) >── (1) Card (1) ──< (N) MindMapNode
 
 ## 4. 渲染与并发管线（`gloss-doc` & `gloss-ui`）
 
-### 4.1 线程模型、连续虚拟滚动与零拷贝数据流
+### 4.1 线程模型、多格式虚拟分页、连续虚拟滚动与零拷贝数据流
+- **`DocumentBackend` 统一多格式抽象（`gloss-doc`，纯 Rust 零外部 DLL）**：
+  - `HayroPdfBackend`（`.pdf`）：`hayro` 纯 Rust 渲染；
+  - `ImageDocBackend`（`.png/.jpg/.jpeg/.webp`）：`image` 纯 Rust 单页解码与等比重采样；
+  - `ReflowTextBackend`（`.md/.txt/.epub`）：`pulldown-cmark` + 纯 Rust `zip`（`deflate`）+ `cosmic-text` 固定逻辑页宽（`595 × 842 pt`，页边距 `40 pt`）虚拟分页与 `SwashCache` 光栅化，确保窗口缩放与分栏拖拽时页数与归一化 `[0, 1] × [0, 1]` 锚点坐标零漂移。
+- **分栏防卡顿与 Markdown 批注缓存（`gloss-ui`）**：
+  - 文档/脑图分栏保持 `1px` 视觉线 + `10pt` 交互热区（`[20%, 80%]`，双击重置 `50%/50%`），拖拽期间仅实时缩放已有 GPU 纹理预览，松手或 `120ms` 防抖后触发高清重渲染；
+  - 批注渲染通过 `pulldown-cmark` + `(内容哈希, 4pt 量化宽度)` 缓存（容量 256 项），60FPS 零每帧重解析。
+
 ```text
 [UI 主线程 (winit + wgpu + egui)]
    │  1. 连续垂直虚拟滚动计算视口可见页 [first_vis..=last_vis] 与预取窗口 ±1 页
    │  2. 发送 RenderRequest(doc_id, page, zoom, cancel_token) -> 有界队列 (cap=16)
    │     （视口外过期页自动 cancel，GPU 纹理缓存仅保留当前文档可见页 ±2 页）
    ▼
-[Document Worker 线程池 (gloss-doc / 纯 Rust hayro)]
+[Document Worker 线程池 (gloss-doc / DocumentBackend: hayro + image + reflow)]
    │  3. 渲染 RGBA 瓦片至内存缓冲区，封装为 Arc<[u8]>
    │  4. 写入受控 LRU 缓存 (硬上限 256 MB)
    ▼
 [UI 主线程纹理上传队列]
    │  5. 直接通过 wgpu::Queue::write_texture 上传至显存（零序列化）
-   │  6. 同一 RenderPass 内合成：连续虚拟页纹理 + 高亮/选区/8 控制柄矢量层 + 无限画布脑图（含截图预览与下方批注小框）
+   │  6. 同一 RenderPass 内合成：连续虚拟页纹理 + 高亮/选区/8 控制柄矢量层 + 无限画布脑图（含截图预览与 Markdown 批注小框）
 ```
 
 ### 4.2 文本排版与 CJK/IME 处理
@@ -91,15 +99,16 @@ Document (1) ──< (N) Anchor (N) >── (1) Card (1) ──< (N) MindMapNode
 
 ---
 
-## 5. 文件夹工作区持久化与文件自愈设计（`gloss-storage` & `gloss-app`）
+## 5. 文件夹工作区持久化、拷贝导入与文件自愈设计（`gloss-storage` & `gloss-app`）
 
 - **文件夹工作区（Folder-First Vault）自包含布局**：
   - 应用级轻配置（`%LOCALAPPDATA%\glossgraph\app_config.json` / `$XDG_DATA_HOME/glossgraph/app_config.json`）仅记忆 `last_vault_dir`。
-  - 每个 PDF 工作文件夹 `<vault_dir>` 在 `<vault_dir>/.glossgraph/` 下自包含存储：`glossgraph.db`（SQLite WAL）、`blobs/`（区域截图 PNG）及可选 `trash/`（删除 PDF 时可选安全回收目录）。
-  - 点击顶部 PDF 下拉列表或切换工作文件夹时，后台通过 `DocRequest::ScanVaultFolder` 递归扫描 `.pdf`（跳过隐藏目录），自动发现新文档并写入相对路径 `documents.relative_path`，自动以指纹自愈重命名/移动的文档，并标注缺失文件。
-- **存储引擎与 Schema v3**：单文件 SQLite 数据库，强制开启 `PRAGMA journal_mode = WAL;`、`PRAGMA synchronous = NORMAL;` 与 `PRAGMA foreign_keys = ON;`，Schema v3 包含 `workspace_meta`（持久化 `next_card_seq_no`）、`cards.seq_no`、`cards.custom_title` 与 `documents.relative_path` 索引，并支持 `v1 -> v2 -> v3` 事务性幂等迁移；彻底删除卡片或文档时在单事务内显式级联清理 `card_links`、`mindmap_nodes`、`card_anchors`、`cards` 与无引用 `anchors`，并在 `tx.commit()` 成功后同步删除 `blobs/` 与 `assets/` 下无引用的孤儿 PNG 截图文件。
+  - 每个工作文件夹 `<vault_dir>` 在 `<vault_dir>/.glossgraph/` 下自包含存储：`glossgraph.db`（SQLite WAL）、`blobs/`（区域截图 PNG）及可选 `trash/`（删除文档时可选安全回收目录）。
+  - 点击顶部文档下拉列表、侧边栏「文档」页或切换工作文件夹时，后台通过 `DocRequest::ScanVaultFolder` 递归扫描全部受支持文档（`.pdf/.png/.jpg/.jpeg/.webp/.md/.txt/.epub`，跳过隐藏目录），自动发现新文档并写入 `documents.relative_path` 与 `documents.format`，自动以指纹自愈重命名/移动的文档，并标注缺失文件。
+  - **拷贝导入（`ImportDocumentsToVault`）**：支持文件对话框与窗口拖拽外部文档，后台拷贝至 `<vault_dir>`；同名冲突通过全文件 `BLAKE3` 哈希判定，相同内容直接复用，不同内容自动追加 `-1`/`-2` 序号防覆盖，完成后自动刷新索引并打开。
+- **存储引擎与 Schema v4**：单文件 SQLite 数据库，强制开启 `PRAGMA journal_mode = WAL;`、`PRAGMA synchronous = NORMAL;` 与 `PRAGMA foreign_keys = ON;`，Schema v4 包含 `workspace_meta`（持久化 `next_card_seq_no`）、`cards.seq_no`、`cards.custom_title`、`documents.relative_path` 与 `documents.format`，支持 `v1 -> v2 -> v3 -> v4` 事务性幂等迁移；彻底删除卡片或文档时在单事务内显式级联清理 `card_links`、`mindmap_nodes`、`card_anchors`、`cards` 与无引用 `anchors`，并在 `tx.commit()` 成功后同步删除 `blobs/` 与 `assets/` 下无引用的孤儿 PNG 截图文件。
 - **防抖落盘**：脑图拖拽等高频写操作先更新内存状态，通过后台异步通道聚合，经 $300\text{ ms}$ 防抖窗口后以单次事务批量刷盘。
-- **文件指纹自愈**：导入或扫描文档时计算文件大小与头尾各 $64\text{ KB}$ 的 `BLAKE3` 哈希作为文件指纹。当本地 PDF 被移动或重命名导致路径失效时，自动通过指纹执行 `RelocateDocument` 恢复全部历史摘录锚点。
+- **文件指纹自愈**：导入或扫描文档时计算文件大小与头尾各 $64\text{ KB}$ 的 `BLAKE3` 哈希作为文件指纹。当本地文档被移动或重命名导致路径失效时，自动通过指纹执行 `RelocateDocument` 恢复全部历史摘录锚点。
 
 ---
 
