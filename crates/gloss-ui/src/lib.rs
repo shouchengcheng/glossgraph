@@ -21,9 +21,11 @@ pub use theme::{apply_theme, install_cjk_fallback_fonts};
 pub use toast::{ToastKind, ToastMessage, ToastState, DEFAULT_TOAST_DURATION_SECS};
 pub use view_model::{
     anchor_pulse_intensity, apply_region_resize_handle, clamp_to_viewport,
-    compute_continuous_doc_layout, compute_fit_to_view_camera, compute_mindmap_image_size,
-    compute_mindmap_node_size, compute_reader_page_layout, compute_visible_page_window,
-    eval_cubic_bezier, hit_test_marquee_nodes, node_focus_pulse_intensity, norm_rect_to_screen,
+    collect_mindmap_node_sizes, compute_continuous_doc_layout, compute_fit_to_view_camera,
+    compute_mindmap_card_body_size, compute_mindmap_image_size, compute_mindmap_node_size,
+    compute_mindmap_node_total_size, compute_mindmap_note_box_extra_height,
+    compute_reader_page_layout, compute_visible_page_window, eval_cubic_bezier,
+    hit_test_marquee_nodes, node_focus_pulse_intensity, norm_rect_to_screen,
     point_to_cubic_bezier_dist_sq, screen_rect_to_norm, screen_to_world, truncate_preview,
     world_to_screen, ActiveBatchDrag, ActiveNodeDrag, ActiveRegionResize, AnchorPulse,
     CardPoolFilter, CardRegionTexture, ContinuousDocLayout, InspectorTab, PageLayoutSlot,
@@ -327,6 +329,53 @@ pub fn render_workspace_ui(
     help_overlay::render_help_overlay(&ctx, local);
     doc_library::render_doc_library_overlay(&ctx, vm, local, &mut intents);
     toast::render_toast_overlay(&ctx, &mut local.toast, vm.can_undo, &mut intents);
+
+    // Normalize manual AutoLayoutMindMap intents to carry real per-node bounding boxes,
+    // and trigger automatic incremental re-layout when an existing node's real size changes.
+    let node_sizes = collect_mindmap_node_sizes(vm, local);
+    for intent in &mut intents {
+        if matches!(intent, UiIntent::AutoLayoutMindMap) {
+            *intent = UiIntent::AutoLayoutMindMapWithSizes {
+                node_sizes: node_sizes.clone(),
+                record_undo: true,
+            };
+        }
+    }
+
+    let mut current_sig: Vec<(gloss_core::MindMapNodeId, u32, u32)> = node_sizes
+        .iter()
+        .map(|(&id, &(w, h))| (id, w.round().max(0.0) as u32, h.round().max(0.0) as u32))
+        .collect();
+    current_sig.sort_unstable_by_key(|&(id, _, _)| id);
+
+    if !local.mindmap_size_signature_initialized {
+        if !current_sig.is_empty() {
+            local.last_mindmap_size_signature = current_sig;
+            local.mindmap_size_signature_initialized = true;
+        }
+    } else if current_sig != local.last_mindmap_size_signature {
+        let prev_map: std::collections::HashMap<gloss_core::MindMapNodeId, (u32, u32)> = local
+            .last_mindmap_size_signature
+            .iter()
+            .map(|&(id, w, h)| (id, (w, h)))
+            .collect();
+        let existing_node_resized = current_sig.iter().any(|&(id, w, h)| {
+            prev_map
+                .get(&id)
+                .is_some_and(|&(prev_w, prev_h)| prev_w != w || prev_h != h)
+        });
+        local.last_mindmap_size_signature = current_sig;
+
+        let has_manual_layout = intents
+            .iter()
+            .any(|i| matches!(i, UiIntent::AutoLayoutMindMapWithSizes { .. }));
+        if existing_node_resized && !has_manual_layout {
+            intents.push(UiIntent::AutoLayoutMindMapWithSizes {
+                node_sizes,
+                record_undo: false,
+            });
+        }
+    }
 
     intents
 }
@@ -1014,5 +1063,241 @@ mod tests {
         );
         out_toggle_on.drop_without_applying_deltas();
         assert!(local.show_node_notes);
+    }
+
+    #[test]
+    fn automatic_incremental_relayout_emits_real_sizes_on_note_toggle_and_region_texture_arrival() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        apply_theme(&ctx);
+
+        let mut state = WorkspaceState::new();
+        let doc_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "脑图重排测试".to_owned(),
+                file_path: "/tmp/relayout.pdf".to_owned(),
+                relative_path: Some("relayout.pdf".to_owned()),
+                page_count: 1,
+                fingerprint: DocumentFingerprint {
+                    file_size: 256,
+                    head_tail_blake3: "relayout_hash".to_owned(),
+                },
+                now_ms: 10,
+            })
+            .unwrap();
+        let doc_id = match &doc_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+
+        let text_ev = state
+            .apply(Command::CreateTextExcerpt {
+                doc_id,
+                page_idx: 0,
+                char_start: 0,
+                char_end: 8,
+                quad_points: vec![NormQuad::from_rect(
+                    NormRect::new(0.1, 0.1, 0.3, 0.05).unwrap(),
+                )],
+                style: AnnotationStyle::Highlight {
+                    color: AnnotationColor::Yellow,
+                },
+                excerpt_text: "带批注的文本摘录".to_owned(),
+                note_markdown: "第一行批注\n第二行批注".to_owned(),
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: None,
+                    x: 0.0,
+                    y: 0.0,
+                }),
+                now_ms: 20,
+            })
+            .unwrap();
+        let text_node_id = match &text_ev[2] {
+            DomainEvent::MindMapNodeCreated(n) => n.id,
+            _ => unreachable!(),
+        };
+
+        let reg_ev = state
+            .apply(Command::CreateRegionExcerpt {
+                doc_id,
+                page_idx: 0,
+                norm_rect: NormRect::new(0.2, 0.3, 0.4, 0.3).unwrap(),
+                image_blob_hash: "blob_relayout_001".to_owned(),
+                caption: String::new(),
+                note_markdown: String::new(),
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: Some(text_node_id),
+                    x: 280.0,
+                    y: 0.0,
+                }),
+                now_ms: 30,
+            })
+            .unwrap();
+        let reg_card_id = match &reg_ev[1] {
+            DomainEvent::CardCreated(c) => c.id,
+            _ => unreachable!(),
+        };
+        let reg_node_id = match &reg_ev[2] {
+            DomainEvent::MindMapNodeCreated(n) => n.id,
+            _ => unreachable!(),
+        };
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = std::collections::HashMap::new();
+        let mut populated_region_tex = std::collections::HashMap::new();
+        populated_region_tex.insert(
+            reg_card_id,
+            CardRegionTexture {
+                texture_id: egui::TextureId::User(99),
+                size_px: [480, 300],
+            },
+        );
+        let doc_exists = std::collections::HashMap::new();
+        let page_tex = std::collections::HashMap::new();
+        let page_sizes = [[595.0, 842.0]];
+
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1280.0, 800.0),
+        ));
+        let mut local = UiLocalState::new();
+        let mut shaper = TextShaper::new();
+
+        let vm1 = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &page_sizes,
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &doc_exists,
+            vault_dir_name: Some("测试目录"),
+            vault_dir_path: Some("/tmp/测试目录"),
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: Some(reg_card_id),
+            selected_node_id: Some(text_node_id),
+            focus_mindmap_node_request: None,
+            can_undo: true,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        // Frame 1: initializes size signature without firing a layout
+        let mut frame1_intents = Vec::new();
+        let out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| {
+                frame1_intents = render_workspace_ui(ui, &vm1, &mut local, &mut shaper);
+            },
+        );
+        out1.drop_without_applying_deltas();
+        assert!(local.mindmap_size_signature_initialized);
+        assert!(
+            !frame1_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::AutoLayoutMindMapWithSizes { .. })),
+            "first frame must not overwrite saved positions with an automatic layout"
+        );
+
+        // Frame 2: toggle show_node_notes = false -> emits AutoLayoutMindMapWithSizes(record_undo: false)
+        local.show_node_notes = false;
+        let expected_after_hide = collect_mindmap_node_sizes(&vm1, &local);
+        let mut frame2_intents = Vec::new();
+        let out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.2),
+                ..Default::default()
+            },
+            |ui| {
+                frame2_intents = render_workspace_ui(ui, &vm1, &mut local, &mut shaper);
+            },
+        );
+        out2.drop_without_applying_deltas();
+        let relayout_hide = frame2_intents.iter().find_map(|i| match i {
+            UiIntent::AutoLayoutMindMapWithSizes {
+                node_sizes,
+                record_undo,
+            } => Some((node_sizes, *record_undo)),
+            _ => None,
+        });
+        let (sizes_hide, undo_hide) =
+            relayout_hide.expect("toggling show_node_notes must emit AutoLayoutMindMapWithSizes");
+        assert!(
+            !undo_hide,
+            "automatic incremental re-layout must set record_undo = false"
+        );
+        assert_eq!(sizes_hide, &expected_after_hide);
+
+        // Frame 3: region texture finishes decoding -> reg_node_id grows -> emits AutoLayoutMindMapWithSizes
+        let vm3 = UiViewModel {
+            card_region_textures: &populated_region_tex,
+            ..vm1
+        };
+        let expected_after_tex = collect_mindmap_node_sizes(&vm3, &local);
+        let mut frame3_intents = Vec::new();
+        let out3 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.3),
+                ..Default::default()
+            },
+            |ui| {
+                frame3_intents = render_workspace_ui(ui, &vm3, &mut local, &mut shaper);
+            },
+        );
+        out3.drop_without_applying_deltas();
+        let (sizes_tex, undo_tex) = frame3_intents
+            .iter()
+            .find_map(|i| match i {
+                UiIntent::AutoLayoutMindMapWithSizes {
+                    node_sizes,
+                    record_undo,
+                } => Some((node_sizes, *record_undo)),
+                _ => None,
+            })
+            .expect("region texture arrival must emit AutoLayoutMindMapWithSizes");
+        assert!(!undo_tex);
+        assert_eq!(sizes_tex, &expected_after_tex);
+        assert!(
+            sizes_tex[&reg_node_id].1 > sizes_hide[&reg_node_id].1,
+            "decoded region screenshot must increase node total height"
+        );
+
+        // Frame 4: stable frame emits no automatic layout
+        let mut frame4_intents = Vec::new();
+        let out4 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.4),
+                ..Default::default()
+            },
+            |ui| {
+                frame4_intents = render_workspace_ui(ui, &vm3, &mut local, &mut shaper);
+            },
+        );
+        out4.drop_without_applying_deltas();
+        assert!(
+            !frame4_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::AutoLayoutMindMapWithSizes { .. })),
+            "stable frame must not re-emit AutoLayoutMindMapWithSizes"
+        );
     }
 }

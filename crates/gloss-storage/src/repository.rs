@@ -1,6 +1,7 @@
 //! Synchronous SQLite repository for loading workspace snapshots and applying domain events.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use gloss_core::{
@@ -16,11 +17,29 @@ use crate::migrations::{configure_connection, run_migrations};
 /// Synchronous SQLite storage engine owning a configured database connection.
 pub struct StorageEngine {
     conn: Connection,
+    blob_dirs: Vec<PathBuf>,
 }
 
 impl StorageEngine {
     /// Opens or creates a file-backed SQLite database at `path`, configuring WAL and running migrations.
+    ///
+    /// Automatically registers sibling `blobs/` and `assets/` directories (if `path.parent()` exists)
+    /// for post-commit cleanup of orphaned region screenshot files.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let path = path.as_ref();
+        let blob_dirs = path
+            .parent()
+            .map(|parent| vec![parent.join("blobs"), parent.join("assets")])
+            .unwrap_or_default();
+        Self::open_with_blob_dirs(path, blob_dirs)
+    }
+
+    /// Opens or creates a file-backed SQLite database at `path` with explicitly configured
+    /// blob asset directories for post-commit cleanup of orphaned region screenshots.
+    pub fn open_with_blob_dirs(
+        path: impl AsRef<Path>,
+        blob_dirs: Vec<PathBuf>,
+    ) -> Result<Self, StorageError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -30,7 +49,7 @@ impl StorageEngine {
         let mut conn = Connection::open(path)?;
         configure_connection(&conn)?;
         run_migrations(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self { conn, blob_dirs })
     }
 
     /// Opens an isolated in-memory SQLite database, configuring PRAGMAs and running migrations.
@@ -38,7 +57,10 @@ impl StorageEngine {
         let mut conn = Connection::open_in_memory()?;
         configure_connection(&conn)?;
         run_migrations(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            blob_dirs: Vec::new(),
+        })
     }
 
     /// Returns the active SQLite `journal_mode` (for example `"wal"` or `"memory"`).
@@ -347,15 +369,23 @@ impl StorageEngine {
             return Ok(false);
         }
 
+        // Defense-in-depth: ensure foreign key enforcement is active before starting the write tx.
+        self.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        let mut candidate_blob_hashes = HashSet::new();
         for event in events {
-            apply_single_event(&tx, event)?;
+            apply_single_event(&tx, event, &mut candidate_blob_hashes)?;
         }
 
+        let orphan_hashes = collect_orphan_blob_hashes(&tx, candidate_blob_hashes)?;
+
         tx.commit()?;
+
+        cleanup_orphan_blobs(&self.blob_dirs, &orphan_hashes);
         Ok(true)
     }
 }
@@ -393,7 +423,11 @@ fn decode_annotation_color(raw: &str, card_id: CardId) -> Result<AnnotationColor
     }
 }
 
-fn apply_single_event(tx: &Transaction<'_>, event: &DomainEvent) -> Result<(), StorageError> {
+fn apply_single_event(
+    tx: &Transaction<'_>,
+    event: &DomainEvent,
+    candidate_blob_hashes: &mut HashSet<String>,
+) -> Result<(), StorageError> {
     match event {
         DomainEvent::DocumentRegistered(doc) => {
             let file_size = i64::try_from(doc.fingerprint.file_size).map_err(|_| {
@@ -437,6 +471,18 @@ fn apply_single_event(tx: &Transaction<'_>, event: &DomainEvent) -> Result<(), S
             stmt.execute(params![new_path, new_relative_path, doc_id.to_string()])?;
         }
         DomainEvent::DocumentRemoved(doc_id) => {
+            {
+                let mut select_stmt = tx.prepare_cached(
+                    "SELECT payload_json FROM anchors WHERE doc_id = ?1 AND kind = 'region'",
+                )?;
+                let mut rows = select_stmt.query(params![doc_id.to_string()])?;
+                while let Some(row) = rows.next()? {
+                    let payload_json: String = row.get(0)?;
+                    if let Some(hash) = extract_region_blob_hash(&payload_json) {
+                        candidate_blob_hashes.insert(hash);
+                    }
+                }
+            }
             let mut stmt = tx.prepare_cached("DELETE FROM documents WHERE id = ?1")?;
             stmt.execute(params![doc_id.to_string()])?;
         }
@@ -466,6 +512,29 @@ fn apply_single_event(tx: &Transaction<'_>, event: &DomainEvent) -> Result<(), S
             ])?;
         }
         DomainEvent::AnchorUpdated(anchor) => {
+            let anchor_id_str = anchor.id.to_string();
+            let old_payload_json: Option<String> = {
+                let mut select_stmt = tx.prepare_cached(
+                    "SELECT payload_json FROM anchors WHERE id = ?1 AND kind = 'region'",
+                )?;
+                select_stmt
+                    .query_row(params![&anchor_id_str], |row| row.get(0))
+                    .optional()?
+            };
+            if let Some(old_json) = old_payload_json {
+                if let Some(old_hash) = extract_region_blob_hash(&old_json) {
+                    let new_hash = match &anchor.payload {
+                        AnchorPayload::Region {
+                            image_blob_hash, ..
+                        } => Some(image_blob_hash.as_str()),
+                        AnchorPayload::Text { .. } => None,
+                    };
+                    if new_hash != Some(old_hash.as_str()) {
+                        candidate_blob_hashes.insert(old_hash);
+                    }
+                }
+            }
+
             let kind = match &anchor.payload {
                 AnchorPayload::Text { .. } => "text",
                 AnchorPayload::Region { .. } => "region",
@@ -473,11 +542,25 @@ fn apply_single_event(tx: &Transaction<'_>, event: &DomainEvent) -> Result<(), S
             let payload_json = serde_json::to_string(&anchor.payload)?;
             let mut stmt =
                 tx.prepare_cached("UPDATE anchors SET kind = ?1, payload_json = ?2 WHERE id = ?3")?;
-            stmt.execute(params![kind, payload_json, anchor.id.to_string()])?;
+            stmt.execute(params![kind, payload_json, anchor_id_str])?;
         }
         DomainEvent::AnchorRemoved(anchor_id) => {
+            let anchor_id_str = anchor_id.to_string();
+            let old_payload_json: Option<String> = {
+                let mut select_stmt = tx.prepare_cached(
+                    "SELECT payload_json FROM anchors WHERE id = ?1 AND kind = 'region'",
+                )?;
+                select_stmt
+                    .query_row(params![&anchor_id_str], |row| row.get(0))
+                    .optional()?
+            };
+            if let Some(old_json) = old_payload_json {
+                if let Some(old_hash) = extract_region_blob_hash(&old_json) {
+                    candidate_blob_hashes.insert(old_hash);
+                }
+            }
             let mut stmt = tx.prepare_cached("DELETE FROM anchors WHERE id = ?1")?;
-            stmt.execute(params![anchor_id.to_string()])?;
+            stmt.execute(params![anchor_id_str])?;
         }
         DomainEvent::CardCreated(card) | DomainEvent::CardUpdated(card) => {
             let card_id_str = card.id.to_string();
@@ -567,8 +650,26 @@ fn apply_single_event(tx: &Transaction<'_>, event: &DomainEvent) -> Result<(), S
             }
         }
         DomainEvent::CardRemoved(card_id) => {
-            let mut stmt = tx.prepare_cached("DELETE FROM cards WHERE id = ?1")?;
-            stmt.execute(params![card_id.to_string()])?;
+            let card_id_str = card_id.to_string();
+            // Explicit FK-safe cascading cleanup inside the same transaction.
+            {
+                let mut stmt = tx.prepare_cached(
+                    "DELETE FROM card_links WHERE source_id = ?1 OR target_id = ?1",
+                )?;
+                stmt.execute(params![&card_id_str])?;
+            }
+            {
+                let mut stmt = tx.prepare_cached("DELETE FROM mindmap_nodes WHERE card_id = ?1")?;
+                stmt.execute(params![&card_id_str])?;
+            }
+            {
+                let mut stmt = tx.prepare_cached("DELETE FROM card_anchors WHERE card_id = ?1")?;
+                stmt.execute(params![&card_id_str])?;
+            }
+            {
+                let mut stmt = tx.prepare_cached("DELETE FROM cards WHERE id = ?1")?;
+                stmt.execute(params![&card_id_str])?;
+            }
         }
         DomainEvent::MindMapNodeCreated(node) | DomainEvent::MindMapNodeUpdated(node) => {
             let parent_id_str = node.parent_id.map(|id| id.to_string());
@@ -628,4 +729,66 @@ fn apply_single_event(tx: &Transaction<'_>, event: &DomainEvent) -> Result<(), S
         DomainEvent::JumpToAnchor { .. } => {}
     }
     Ok(())
+}
+
+fn extract_region_blob_hash(payload_json: &str) -> Option<String> {
+    match serde_json::from_str::<AnchorPayload>(payload_json) {
+        Ok(AnchorPayload::Region {
+            image_blob_hash, ..
+        }) if !image_blob_hash.is_empty() => Some(image_blob_hash),
+        _ => None,
+    }
+}
+
+fn collect_orphan_blob_hashes(
+    tx: &Transaction<'_>,
+    candidate_blob_hashes: HashSet<String>,
+) -> Result<Vec<String>, StorageError> {
+    if candidate_blob_hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut referenced_hashes = HashSet::new();
+    {
+        let mut stmt =
+            tx.prepare_cached("SELECT payload_json FROM anchors WHERE kind = 'region'")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let payload_json: String = row.get(0)?;
+            if let Some(hash) = extract_region_blob_hash(&payload_json) {
+                referenced_hashes.insert(hash);
+            }
+        }
+    }
+
+    Ok(candidate_blob_hashes
+        .into_iter()
+        .filter(|hash| !referenced_hashes.contains(hash))
+        .collect())
+}
+
+fn is_safe_blob_hash(hash: &str) -> bool {
+    !hash.is_empty()
+        && hash != "."
+        && !hash.contains('/')
+        && !hash.contains('\\')
+        && !hash.contains("..")
+        && !hash.contains('\0')
+}
+
+fn cleanup_orphan_blobs(blob_dirs: &[PathBuf], orphan_hashes: &[String]) {
+    for hash in orphan_hashes {
+        if !is_safe_blob_hash(hash) {
+            continue;
+        }
+        let file_name = format!("{hash}.png");
+        for dir in blob_dirs {
+            let file_path = dir.join(&file_name);
+            if let Err(err) = std::fs::remove_file(&file_path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    // Post-commit disk cleanup is best-effort; the SQLite transaction has already committed.
+                }
+            }
+        }
+    }
 }

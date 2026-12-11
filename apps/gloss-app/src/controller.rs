@@ -17,10 +17,14 @@ use gloss_doc::{
     PageMetrics,
 };
 use gloss_graph::{
-    compute_forest_layout, suggest_child_position, ForestIndex, LayoutConfig, LinkIndex,
+    compute_forest_layout_with_sizes, suggest_child_position_with_sizes, ForestIndex, LayoutConfig,
+    LinkIndex, NodeSize,
 };
 use gloss_storage::{StorageEngine, StorageError, StorageWriterHandle, DEFAULT_DEBOUNCE_MS};
-use gloss_ui::{CardRegionTexture, PageTextureView, RegionPreview, UiIntent, UiViewModel};
+use gloss_ui::{
+    compute_mindmap_node_total_size, CardRegionTexture, PageTextureView, RegionPreview, UiIntent,
+    UiViewModel,
+};
 
 /// Unified error type returned by [`AppController`] and [`crate::GlossDesktopApp`].
 #[derive(Debug)]
@@ -194,6 +198,7 @@ pub struct AppController {
     blob_loader: BlobLoaderWorker,
     queued_blob_hashes: HashSet<String>,
     decoded_blob_hashes: HashSet<String>,
+    blob_dimensions: HashMap<String, [u32; 2]>,
     inflight_blob_count: usize,
     failed_blob_hashes: HashSet<String>,
 }
@@ -241,7 +246,10 @@ impl AppController {
         std::fs::create_dir_all(&blob_dir)?;
         let db_path = data_dir.join("glossgraph.db");
 
-        let engine = StorageEngine::open(&db_path)?;
+        let engine = StorageEngine::open_with_blob_dirs(
+            &db_path,
+            vec![blob_dir.clone(), data_dir.join("assets")],
+        )?;
         let snapshot = engine.load_snapshot()?;
         let state = WorkspaceState::from_snapshot(snapshot);
         let link_index = LinkIndex::rebuild(state.snapshot());
@@ -309,6 +317,7 @@ impl AppController {
             blob_loader,
             queued_blob_hashes: HashSet::new(),
             decoded_blob_hashes: HashSet::new(),
+            blob_dimensions: HashMap::new(),
             inflight_blob_count: 0,
             failed_blob_hashes: HashSet::new(),
         };
@@ -808,11 +817,10 @@ impl AppController {
             } => {
                 let valid_parent = parent_node_id
                     .filter(|id| self.state.snapshot().mindmap_nodes.contains_key(id));
-                let (x, y) = suggest_child_position(
-                    self.state.snapshot(),
-                    &self.forest,
+                let config = LayoutConfig::default();
+                let (x, y) = self.suggest_child_pos(
                     valid_parent,
-                    &LayoutConfig::default(),
+                    NodeSize::new(config.node_width, config.node_height),
                 );
                 self.dispatch_command(Command::CreateStandaloneCard {
                     title_or_excerpt,
@@ -837,11 +845,10 @@ impl AppController {
                     .mindmap_nodes
                     .get(&reference_node_id)
                     .and_then(|n| n.parent_id);
-                let (x, y) = suggest_child_position(
-                    self.state.snapshot(),
-                    &self.forest,
+                let config = LayoutConfig::default();
+                let (x, y) = self.suggest_child_pos(
                     parent_id,
-                    &LayoutConfig::default(),
+                    NodeSize::new(config.node_width, config.node_height),
                 );
                 self.dispatch_command(Command::CreateStandaloneCard {
                     title_or_excerpt,
@@ -855,12 +862,8 @@ impl AppController {
             UiIntent::AddCardToMindMap { card_id, parent_id } => {
                 let valid_parent =
                     parent_id.filter(|id| self.state.snapshot().mindmap_nodes.contains_key(id));
-                let (x, y) = suggest_child_position(
-                    self.state.snapshot(),
-                    &self.forest,
-                    valid_parent,
-                    &LayoutConfig::default(),
-                );
+                let new_size = self.estimate_card_node_size(card_id);
+                let (x, y) = self.suggest_child_pos(valid_parent, new_size);
                 let order_index = self.next_order_index(valid_parent, None);
                 self.dispatch_command(Command::AddCardToMindMap {
                     card_id,
@@ -915,14 +918,39 @@ impl AppController {
                 self.set_status("已从脑图移出节点（保留底层卡片与原文锚点）", true);
             }
             UiIntent::AutoLayoutMindMap => {
-                let positions = compute_forest_layout(
+                let sizes = self.estimate_mindmap_node_sizes();
+                let positions = compute_forest_layout_with_sizes(
                     self.state.snapshot(),
                     &self.forest,
                     &LayoutConfig::default(),
+                    &sizes,
                 );
                 if !positions.is_empty() {
                     self.dispatch_command(Command::ApplyMindMapLayout { positions })?;
                     self.set_status("已完成脑图自动排版", true);
+                }
+            }
+            UiIntent::AutoLayoutMindMapWithSizes {
+                node_sizes,
+                record_undo,
+            } => {
+                let sizes: HashMap<MindMapNodeId, NodeSize> = node_sizes
+                    .into_iter()
+                    .map(|(id, (w, h))| (id, NodeSize::new(w, h)))
+                    .collect();
+                let positions = compute_forest_layout_with_sizes(
+                    self.state.snapshot(),
+                    &self.forest,
+                    &LayoutConfig::default(),
+                    &sizes,
+                );
+                if !positions.is_empty() {
+                    if record_undo {
+                        self.dispatch_command(Command::ApplyMindMapLayout { positions })?;
+                        self.set_status("已完成脑图自动排版", true);
+                    } else {
+                        self.dispatch_command(Command::ApplyMindMapLayoutSilent { positions })?;
+                    }
                 }
             }
             UiIntent::JumpToCardSource { card_id } => {
@@ -1061,7 +1089,9 @@ impl AppController {
                 self.set_status("已移除双链", true);
             }
             UiIntent::DeleteCardPermanently { card_id } => {
+                let candidate_hashes = self.collect_card_region_blob_hashes(card_id);
                 self.dispatch_command(Command::DeleteCardPermanently { card_id })?;
+                self.evict_unreferenced_blob_caches(&candidate_hashes);
                 self.set_status("已彻底删除卡片及相关锚点", true);
             }
             UiIntent::RecropRegionAnchor {
@@ -1708,6 +1738,7 @@ impl AppController {
                 Ok((width, height, rgba)) => {
                     self.failed_blob_hashes.remove(&hash);
                     self.decoded_blob_hashes.insert(hash.clone());
+                    self.blob_dimensions.insert(hash.clone(), [width, height]);
                     self.pending_region_textures
                         .retain(|item| item.blob_hash != hash);
                     self.pending_region_textures.push(PendingRegionTexture {
@@ -1982,6 +2013,103 @@ impl AppController {
         (!joined.is_empty()).then_some(joined)
     }
 
+    fn estimate_card_node_size(&self, card_id: CardId) -> NodeSize {
+        let snapshot = self.state.snapshot();
+        let config = LayoutConfig::default();
+        match snapshot.cards.get(&card_id) {
+            Some(card) => {
+                let region_size_px = card.all_anchor_ids().into_iter().find_map(|aid| {
+                    snapshot.anchors.get(&aid).and_then(|a| match &a.payload {
+                        AnchorPayload::Region {
+                            image_blob_hash, ..
+                        } if !image_blob_hash.is_empty() => {
+                            self.blob_dimensions.get(image_blob_hash).copied()
+                        }
+                        _ => None,
+                    })
+                });
+                let (w, h) = compute_mindmap_node_total_size(card, region_size_px, true, false);
+                NodeSize::new(w, h)
+            }
+            None => NodeSize::new(config.node_width, config.node_height),
+        }
+    }
+
+    fn estimate_mindmap_node_sizes(&self) -> HashMap<MindMapNodeId, NodeSize> {
+        let snapshot = self.state.snapshot();
+        let mut sizes = HashMap::with_capacity(snapshot.mindmap_nodes.len());
+        for (&node_id, node) in &snapshot.mindmap_nodes {
+            sizes.insert(node_id, self.estimate_card_node_size(node.card_id));
+        }
+        sizes
+    }
+
+    fn suggest_child_pos(
+        &self,
+        parent_id: Option<MindMapNodeId>,
+        new_node_size: NodeSize,
+    ) -> (f32, f32) {
+        let existing_sizes = self.estimate_mindmap_node_sizes();
+        suggest_child_position_with_sizes(
+            self.state.snapshot(),
+            &self.forest,
+            parent_id,
+            &LayoutConfig::default(),
+            &existing_sizes,
+            new_node_size,
+        )
+    }
+
+    fn collect_card_region_blob_hashes(&self, card_id: CardId) -> Vec<String> {
+        let snapshot = self.state.snapshot();
+        let Some(card) = snapshot.cards.get(&card_id) else {
+            return Vec::new();
+        };
+        let mut hashes = Vec::new();
+        for anchor_id in card.all_anchor_ids() {
+            if let Some(anchor) = snapshot.anchors.get(&anchor_id) {
+                if let AnchorPayload::Region {
+                    image_blob_hash, ..
+                } = &anchor.payload
+                {
+                    if !image_blob_hash.is_empty() && !hashes.contains(image_blob_hash) {
+                        hashes.push(image_blob_hash.clone());
+                    }
+                }
+            }
+        }
+        hashes
+    }
+
+    fn evict_unreferenced_blob_caches(&mut self, candidate_hashes: &[String]) {
+        if candidate_hashes.is_empty() {
+            return;
+        }
+        let still_referenced: HashSet<&str> = self
+            .state
+            .snapshot()
+            .anchors
+            .values()
+            .filter_map(|anchor| match &anchor.payload {
+                AnchorPayload::Region {
+                    image_blob_hash, ..
+                } if !image_blob_hash.is_empty() => Some(image_blob_hash.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        for hash in candidate_hashes {
+            if !still_referenced.contains(hash.as_str()) {
+                self.decoded_blob_hashes.remove(hash);
+                self.queued_blob_hashes.remove(hash);
+                self.failed_blob_hashes.remove(hash);
+                self.blob_dimensions.remove(hash);
+                self.pending_region_textures
+                    .retain(|tex| tex.blob_hash != *hash);
+            }
+        }
+    }
+
     fn suggest_mindmap_insert_spec(
         &self,
         add_to_mindmap: bool,
@@ -1993,11 +2121,10 @@ impl AppController {
         let parent_id = explicit_parent
             .or(self.selected_node_id)
             .filter(|id| self.state.snapshot().mindmap_nodes.contains_key(id));
-        let (x, y) = suggest_child_position(
-            self.state.snapshot(),
-            &self.forest,
+        let config = LayoutConfig::default();
+        let (x, y) = self.suggest_child_pos(
             parent_id,
-            &LayoutConfig::default(),
+            NodeSize::new(config.node_width, config.node_height),
         );
         Some(MindMapInsertSpec { parent_id, x, y })
     }

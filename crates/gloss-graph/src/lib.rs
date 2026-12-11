@@ -6,5 +6,8 @@ pub mod layout;
 pub mod link_index;
 
 pub use forest::{ForestIndex, NavDirection, SiblingInsertSlot};
-pub use layout::{compute_forest_layout, suggest_child_position, LayoutConfig};
+pub use layout::{
+    compute_forest_layout, compute_forest_layout_with_sizes, suggest_child_position,
+    suggest_child_position_with_sizes, LayoutConfig, NodeSize,
+};
 pub use link_index::LinkIndex;

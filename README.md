@@ -1,0 +1,123 @@
+# GlossGraph
+
+**GlossGraph** 是一款基于 **纯 Rust 原生架构（Option B）** 打造的跨平台（Windows / Linux / macOS）PC 桌面端精读与知识图谱整理工具，专注于高效键鼠工作流、极低内存驻留与 60 FPS 流畅交互。
+
+- **纯 Rust 零外部 DLL**：使用 `eframe / egui` + `wgpu` + `cosmic-text` + 纯 Rust PDF 引擎 [`hayro`](https://crates.io/crates/hayro)（内置字体与 CMap）+ SQLite WAL（`rusqlite` bundled），全 Workspace 强制 `#![forbid(unsafe_code)]`，无 Electron / Tauri / WebView / JS 运行时，也无需附带任何外部动态库。
+- **文件夹即工作区（Folder-First Vault）**：选择一个本地 PDF 文件夹即可自包含管理，所有数据库、区域截图与可选回收目录统一存放在 `<工作文件夹>/.glossgraph/` 中。
+
+---
+
+## 核心功能闭环
+
+1. **连续平滑滚动 PDF 阅读与基础批注**
+   - 连续垂直虚拟滚动（Continuous Virtual Scroll），默认适应左侧面板宽度（Fit-to-Width），仅渲染视口可见页及上下各 1 页缓存。
+   - 支持文本高亮、下划线、矩形区域截图摘录（8 个角点/边缘控制柄可随时调整选区并异步重新裁剪），所有摘录绑定不可变归一化原文锚点（`[0, 1] × [0, 1]`）。
+2. **知识卡片与脑图森林联动**
+   - 无限画布脑图（森林结构），支持摘录直接入图、节点内实时显示区域截图预览、卡片下方批注小框（支持单卡折叠与全局一键显隐）、未自定义标题时隐藏标题区以消除视觉噪点（侧边栏与搜索以 `#1`、`#2` 递增编号标识）。
+   - 支持框选多选批处理（批量移动/改色/成组/移出）、卡片合并（`1 Card : N Anchors`，原子撤销）、分支折叠与分支专注（Hoist）、自适应真实包围盒自动排版（同级截图/文本/批注卡片零重叠），以及点击节点 1 帧内精准回溯并脉冲高亮原文锚点。
+3. **卡片双向链接与卡片库**
+   - $O(1)$ 内存双向邻接表索引，支持在脑图画布以跨分支虚线贝塞尔曲线可视化与 `Alt + 拖拽` 快速建链，并在反链面板与命令面板中快速检索。
+   - 侧边栏「卡片列表」区分**移出脑图**（保留卡片与原文高亮）与**彻底删除**（单事务级联清理数据库记录并同步清理无引用磁盘截图文件）。
+4. **文件夹工作区自动扫描与指纹自愈**
+   - 点击顶部 PDF 下拉列表后台非阻塞扫描工作文件夹，自动发现新增 PDF、通过 `BLAKE3` 文件指纹自动自愈重命名/移动后的 PDF 路径、标注缺失文档，并支持删除文档记录（可选安全移入 `.glossgraph/trash/`）。
+
+---
+
+## 非目标功能（Non-Goals）
+
+为保持极致轻量、低内存占用与代码纯粹性，GlossGraph 明确**不包含**：
+- 手写笔迹引擎 / 压感墨水渲染
+- 内置词典、在线翻译、内嵌网页浏览器（WebView / Browser）
+- 云同步后端服务与多端账号系统（严格保持 Local-First）
+- 任何基于 Web 技术栈（Electron / Tauri / Node.js / JS / TS）的 UI 方案
+
+---
+
+## 仓库与 Workspace 目录结构
+
+```text
+glossgraph/
+├── AGENTS.md                        # 开发边界、Crate 分层红线与 FCR 强制回溯规范
+├── Cargo.toml                       # Cargo Workspace 根配置
+├── LICENSE                          # MIT License (2026)
+├── README.md                        # 本说明文档
+├── docs/
+│   ├── architecture/ARCHITECTURE.md # Option B 纯原生整体架构设计文档
+│   └── changes/                     # 功能变更记录（Feature Change Records, FCR）
+├── crates/
+│   ├── gloss-core/                  # 唯一事实来源：领域模型、Command/Event、Undo/Redo 栈（零 UI/DB/IO 依赖）
+│   ├── gloss-storage/               # SQLite WAL 持久化、Schema v3 迁移、防抖单写者与磁盘截图清理
+│   ├── gloss-doc/                   # 纯 Rust hayro PDF 渲染、区域截图、LRU 瓦片缓存、工作文件夹扫描
+│   ├── gloss-graph/                 # 自适应包围盒脑图森林布局、防环校验、双向邻接表索引
+│   └── gloss-ui/                    # 原生 GUI (egui + wgpu + cosmic-text)、Design Tokens 与交互投影层
+└── apps/
+    └── gloss-app/                   # 桌面端二进制入口、工作文件夹配置与多线程 Runtime 装配
+```
+
+### Folder-First 工作区数据布局
+
+```text
+<你的 PDF 文件夹>/
+├── paper-a.pdf
+├── sub/paper-b.pdf
+└── .glossgraph/
+    ├── glossgraph.db                # SQLite WAL 数据库（文档索引、锚点、卡片、脑图、双链）
+    ├── blobs/                       # 区域截图 PNG 资产（BLAKE3 内容寻址）
+    └── trash/                       # 可选安全回收目录（仅在删除文档勾选回收时生成）
+```
+
+---
+
+## 核心快捷键概览
+
+| 类别 | 快捷键 | 功能说明 |
+| :--- | :--- | :--- |
+| **通用 / 检索** | `Ctrl/Cmd + K` | 打开全局命令面板 / 快速搜索卡片与双链 |
+| | `Ctrl/Cmd + Z` / `Ctrl/Cmd + Shift + Z` | 撤销 / 重做（含合并、成组、彻底删除等原子操作） |
+| | `F1` 或 `Shift + ?` | 打开快捷键与操作速查面板 |
+| | `Esc` | 分层无损取消（关闭浮层 → 退出专注 → 清空选区） |
+| **脑图操作** | `Tab` / `Enter` | 新建子节点 / 新建兄弟节点 |
+| | `↑ ↓ ← →` | 方向键在脑图节点间漫游焦点 |
+| | `F2` / 双击标题区 | 就地编辑卡片自定义标题 |
+| | `1` – `5` | 切换 5 组低饱和度语义色（与左侧 PDF 高亮实时同步） |
+| | `Space`（单击）/ `Space + 拖拽` | 折叠或展开分支 / 平移脑图画布 |
+| | `Ctrl/Cmd + Shift + N` | 全局一键显隐所有脑图卡片下方批注小框 |
+| | `Ctrl/Cmd + G` | 将多选框选的节点一键成组 |
+| | `Ctrl/Cmd + Shift + F` | 分支专注模式（Hoist） |
+| | `Ctrl/Cmd + Shift + D` | 将当前子节点脱离父节点为独立根节点 |
+| | `Ctrl/Cmd + L` / `Alt + 拖拽` | 显隐跨分支双链虚线 / 拖拽快速创建双链 |
+| | `Shift + 拖拽` | 将源卡片合并入目标卡片（`1 Card : N Anchors`） |
+| **视图相机** | `Ctrl/Cmd + 滚轮` | 以光标为中心缩放脑图画布 |
+| | `Ctrl/Cmd + 0` / `Ctrl/Cmd + 1` | 适应全图 / 重置 100% 缩放 |
+
+---
+
+## 本地构建与运行
+
+### 环境要求
+- Rust `stable` 工具链（建议 `1.85+`）
+- 支持 `wgpu` 的系统图形后端（Windows DX12/Vulkan、macOS Metal、Linux Vulkan）
+
+### 构建、测试与启动
+
+```bash
+# 1. 运行格式、静态检查与全 Workspace 单元测试 / 集成测试
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# 2. 启动桌面端（自动记忆上次打开的 PDF 工作文件夹）
+cargo run --release -p gloss-app
+
+# 3. 或直接指定 PDF 工作文件夹启动
+cargo run --release -p gloss-app -- --vault-dir /path/to/your/pdfs
+```
+
+### 预编译 Windows 版本
+每次向 `main` 分支合入代码后，GitHub Actions 会自动编译零外部 DLL 的 Windows `x86_64` 原生版本并发布至 [GitHub Releases](https://github.com/shouchengcheng/glossgraph/releases/tag/latest)。
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。

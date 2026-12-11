@@ -8,11 +8,11 @@ use gloss_core::{AnnotationColor, CardId, MindMapNodeId};
 
 use crate::theme;
 use crate::view_model::{
-    clamp_to_viewport, compute_fit_to_view_camera, compute_mindmap_image_size,
-    compute_mindmap_node_size, eval_cubic_bezier, hit_test_marquee_nodes,
-    node_focus_pulse_intensity, point_to_cubic_bezier_dist_sq, screen_to_world, truncate_preview,
-    world_to_screen, ActiveBatchDrag, ActiveNodeDrag, UiIntent, UiLocalState, UiViewModel,
-    VIEWPORT_CLAMP_MARGIN,
+    clamp_to_viewport, compute_fit_to_view_camera, compute_mindmap_card_body_size,
+    compute_mindmap_image_size, compute_mindmap_node_size, compute_mindmap_note_box_extra_height,
+    eval_cubic_bezier, hit_test_marquee_nodes, node_focus_pulse_intensity,
+    point_to_cubic_bezier_dist_sq, screen_to_world, truncate_preview, world_to_screen,
+    ActiveBatchDrag, ActiveNodeDrag, UiIntent, UiLocalState, UiViewModel, VIEWPORT_CLAMP_MARGIN,
 };
 
 /// World-space card width matching `gloss_graph::LayoutConfig::default().node_width`.
@@ -34,7 +34,11 @@ fn safe_canvas_bound(canvas_rect: egui::Rect, viewport: egui::Rect) -> egui::Rec
 }
 
 fn node_world_size(vm: &UiViewModel<'_>, card_id: CardId) -> (f32, f32) {
-    compute_mindmap_node_size(vm.card_region_textures.get(&card_id).map(|t| t.size_px))
+    let region_size_px = vm.card_region_textures.get(&card_id).map(|t| t.size_px);
+    match vm.snapshot.cards.get(&card_id) {
+        Some(card) => compute_mindmap_card_body_size(card, region_size_px),
+        None => compute_mindmap_node_size(region_size_px),
+    }
 }
 
 fn finalize_single_node_drag(
@@ -1431,11 +1435,11 @@ pub fn render_mindmap_pane(
                     };
                     node_ui.add(
                         egui::Label::new(
-                            egui::RichText::new(truncate_preview(excerpt, 36))
+                            egui::RichText::new(truncate_preview(excerpt, 80))
                                 .color(excerpt_color)
                                 .size(body_font_size),
                         )
-                        .truncate()
+                        .wrap()
                         .selectable(false),
                     );
                 } else if custom_title.is_none() && !is_inline_editing_this {
@@ -1460,7 +1464,7 @@ pub fn render_mindmap_pane(
                                 .color(theme::TEXT_TERTIARY),
                         );
                     }
-                    if has_note && !note_visible {
+                    if has_note && !local.show_node_notes {
                         let expand_btn = egui::Button::new(
                             egui::RichText::new("▸ 批注")
                                 .size(caption_font_size)
@@ -1487,96 +1491,124 @@ pub fn render_mindmap_pane(
             }
         }
 
-        // Below-card note box when note_markdown is non-empty and visible
-        if note_visible && zoom >= 0.45 {
-            let note_font_size = (theme::FONT_CAPTION * zoom).clamp(9.0, theme::FONT_BODY);
-            let note_pad_x = theme::SPACE_SM * zoom;
-            let note_pad_y = theme::SPACE_XS * zoom;
-            let note_gap = theme::SPACE_XS * zoom;
-            let avail_text_w = (node_rect.width() - note_pad_x * 2.0 - 16.0 * zoom).max(24.0);
-            let chars_per_line = (avail_text_w / (note_font_size * 0.9)).max(8.0) as usize;
-            let est_lines = note_text
-                .lines()
-                .map(|line| (line.chars().count().max(1)).div_ceil(chars_per_line))
-                .sum::<usize>()
-                .clamp(1, 4);
-            let line_h = note_font_size * 1.35;
-            let note_h = (est_lines as f32) * line_h + note_pad_y * 2.0;
-            let note_rect = egui::Rect::from_min_size(
-                egui::pos2(node_rect.min.x, node_rect.max.y + note_gap),
-                egui::vec2(node_rect.width(), note_h),
-            );
-            if note_rect.intersects(canvas_rect) {
-                canvas_ui.painter().rect(
-                    note_rect,
-                    theme::radius_sm_f32() * zoom,
-                    theme::SURFACE_PRIMARY,
-                    egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
-                    egui::StrokeKind::Inside,
+        // Below-card note box (expanded) or collapsed badge when global notes are enabled
+        if has_note && local.show_node_notes && zoom >= 0.45 {
+            if let Some(card_ref) = card {
+                let card_note_collapsed = local.hidden_note_card_ids.contains(&node.card_id);
+                let extra_world_h =
+                    compute_mindmap_note_box_extra_height(card_ref, nw, true, card_note_collapsed);
+                let note_gap = theme::SPACE_XS * zoom;
+                let note_h = (extra_world_h - theme::SPACE_XS).max(0.0) * zoom;
+                let note_font_size = (theme::FONT_CAPTION * zoom).clamp(9.0, theme::FONT_BODY);
+                let note_pad_x = theme::SPACE_SM * zoom;
+                let note_pad_y = theme::SPACE_XS * zoom;
+                let note_rect = egui::Rect::from_min_size(
+                    egui::pos2(node_rect.min.x, node_rect.max.y + note_gap),
+                    egui::vec2(node_rect.width(), note_h),
                 );
+                if note_rect.intersects(canvas_rect) {
+                    if card_note_collapsed {
+                        let badge_resp = canvas_ui.interact(
+                            note_rect,
+                            canvas_ui.make_persistent_id(("mm_node_note_expand", node.id)),
+                            egui::Sense::click(),
+                        );
+                        canvas_ui.painter().rect(
+                            note_rect,
+                            theme::radius_sm_f32() * zoom,
+                            if badge_resp.hovered() {
+                                theme::SURFACE_HOVER
+                            } else {
+                                theme::SURFACE_PRIMARY
+                            },
+                            egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+                            egui::StrokeKind::Inside,
+                        );
+                        canvas_ui.painter().text(
+                            egui::pos2(note_rect.min.x + note_pad_x, note_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "▸ 批注",
+                            egui::FontId::proportional(note_font_size),
+                            theme::ACCENT,
+                        );
+                        if badge_resp.on_hover_text("点击展开此卡片批注框").clicked() {
+                            local.hidden_note_card_ids.remove(&node.card_id);
+                        }
+                    } else if note_visible {
+                        canvas_ui.painter().rect(
+                            note_rect,
+                            theme::radius_sm_f32() * zoom,
+                            theme::SURFACE_PRIMARY,
+                            egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+                            egui::StrokeKind::Inside,
+                        );
 
-                let note_inner = egui::Rect::from_min_max(
-                    egui::pos2(note_rect.min.x + note_pad_x, note_rect.min.y + note_pad_y),
-                    egui::pos2(note_rect.max.x - note_pad_x, note_rect.max.y - note_pad_y),
-                );
-                if note_inner.width() > theme::SPACE_MD && note_inner.height() > theme::SPACE_SM {
-                    let mut note_ui = canvas_ui.new_child(
-                        egui::UiBuilder::new()
-                            .id_salt(("mm_node_note_box", node.id))
-                            .max_rect(note_inner)
-                            .layout(egui::Layout::top_down(egui::Align::Min)),
-                    );
-                    note_ui.shrink_clip_rect(note_inner.intersect(canvas_rect));
+                        let note_inner = egui::Rect::from_min_max(
+                            egui::pos2(note_rect.min.x + note_pad_x, note_rect.min.y + note_pad_y),
+                            egui::pos2(note_rect.max.x - note_pad_x, note_rect.max.y - note_pad_y),
+                        );
+                        if note_inner.width() > theme::SPACE_MD
+                            && note_inner.height() > theme::SPACE_SM
+                        {
+                            let mut note_ui = canvas_ui.new_child(
+                                egui::UiBuilder::new()
+                                    .id_salt(("mm_node_note_box", node.id))
+                                    .max_rect(note_inner)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            note_ui.shrink_clip_rect(note_inner.intersect(canvas_rect));
 
-                    let btn_size = (14.0 * zoom).clamp(12.0, 18.0);
-                    let collapse_rect = egui::Rect::from_min_size(
-                        egui::pos2(note_inner.max.x - btn_size, note_inner.min.y),
-                        egui::vec2(btn_size, btn_size),
-                    );
-                    let collapse_resp = note_ui.interact(
-                        collapse_rect,
-                        note_ui.make_persistent_id(("mm_node_note_collapse", node.id)),
-                        egui::Sense::click(),
-                    );
-                    note_ui.painter().text(
-                        collapse_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "▾",
-                        egui::FontId::proportional(note_font_size),
-                        if collapse_resp.hovered() {
-                            theme::TEXT_PRIMARY
-                        } else {
-                            theme::TEXT_TERTIARY
-                        },
-                    );
-                    if collapse_resp.on_hover_text("收起此卡片批注框").clicked() {
-                        local.hidden_note_card_ids.insert(node.card_id);
+                            let btn_size = (14.0 * zoom).clamp(12.0, 18.0);
+                            let collapse_rect = egui::Rect::from_min_size(
+                                egui::pos2(note_inner.max.x - btn_size, note_inner.min.y),
+                                egui::vec2(btn_size, btn_size),
+                            );
+                            let collapse_resp = note_ui.interact(
+                                collapse_rect,
+                                note_ui.make_persistent_id(("mm_node_note_collapse", node.id)),
+                                egui::Sense::click(),
+                            );
+                            note_ui.painter().text(
+                                collapse_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "▾",
+                                egui::FontId::proportional(note_font_size),
+                                if collapse_resp.hovered() {
+                                    theme::TEXT_PRIMARY
+                                } else {
+                                    theme::TEXT_TERTIARY
+                                },
+                            );
+                            if collapse_resp.on_hover_text("收起此卡片批注框").clicked() {
+                                local.hidden_note_card_ids.insert(node.card_id);
+                            }
+
+                            let text_rect = egui::Rect::from_min_max(
+                                note_inner.min,
+                                egui::pos2(
+                                    (note_inner.max.x - btn_size - theme::SPACE_XS * zoom)
+                                        .max(note_inner.min.x + 12.0),
+                                    note_inner.max.y,
+                                ),
+                            );
+                            let mut text_ui = note_ui.new_child(
+                                egui::UiBuilder::new()
+                                    .id_salt(("mm_node_note_text", node.id))
+                                    .max_rect(text_rect)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            text_ui.shrink_clip_rect(text_rect.intersect(canvas_rect));
+                            text_ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(note_text)
+                                        .size(note_font_size)
+                                        .color(theme::TEXT_SECONDARY),
+                                )
+                                .wrap()
+                                .selectable(false),
+                            );
+                        }
                     }
-
-                    let text_rect = egui::Rect::from_min_max(
-                        note_inner.min,
-                        egui::pos2(
-                            (note_inner.max.x - btn_size - theme::SPACE_XS * zoom)
-                                .max(note_inner.min.x + 12.0),
-                            note_inner.max.y,
-                        ),
-                    );
-                    let mut text_ui = note_ui.new_child(
-                        egui::UiBuilder::new()
-                            .id_salt(("mm_node_note_text", node.id))
-                            .max_rect(text_rect)
-                            .layout(egui::Layout::top_down(egui::Align::Min)),
-                    );
-                    text_ui.shrink_clip_rect(text_rect.intersect(canvas_rect));
-                    text_ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(note_text)
-                                .size(note_font_size)
-                                .color(theme::TEXT_SECONDARY),
-                        )
-                        .wrap()
-                        .selectable(false),
-                    );
                 }
             }
         }

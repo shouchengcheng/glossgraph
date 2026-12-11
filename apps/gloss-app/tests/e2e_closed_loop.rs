@@ -1655,3 +1655,250 @@ fn e2e_folder_vault_auto_scan_seq_no_multipage_scroll_and_trash_remove() {
     assert!(persisted.cards.is_empty());
     assert!(persisted.anchors.is_empty());
 }
+
+#[test]
+fn e2e_adaptive_mindmap_layout_prevents_overlap_and_silent_relayout_preserves_undo() {
+    let temp = TempDirGuard::new("adaptive-layout");
+    let data_dir = temp.path.join("workspace_data");
+    let mut ctrl = AppController::open_with_debounce(&data_dir, 20).unwrap();
+
+    // Build a parent with 3 mixed siblings:
+    // 1. Tall region screenshot sibling (256 x 280)
+    // 2. Standard text sibling (220 x 72)
+    // 3. Expanded-note sibling (256 x 190)
+    ctrl.handle_intent(UiIntent::CreateStandaloneCard {
+        title_or_excerpt: "主题父节点".to_owned(),
+        parent_node_id: None,
+    });
+    let parent_node = ctrl.selected_node_id.unwrap();
+
+    ctrl.handle_intent(UiIntent::CreateStandaloneCard {
+        title_or_excerpt: "截图卡片".to_owned(),
+        parent_node_id: Some(parent_node),
+    });
+    let screenshot_node = ctrl.selected_node_id.unwrap();
+
+    ctrl.handle_intent(UiIntent::CreateStandaloneCard {
+        title_or_excerpt: "文本卡片".to_owned(),
+        parent_node_id: Some(parent_node),
+    });
+    let text_node = ctrl.selected_node_id.unwrap();
+
+    ctrl.handle_intent(UiIntent::CreateStandaloneCard {
+        title_or_excerpt: "批注展开卡片".to_owned(),
+        parent_node_id: Some(parent_node),
+    });
+    let note_node = ctrl.selected_node_id.unwrap();
+
+    // Intentionally stack all siblings at the same overlapping origin before auto-layout.
+    for &nid in &[parent_node, screenshot_node, text_node, note_node] {
+        ctrl.handle_intent(UiIntent::MoveMindMapNodeLive {
+            node_id: nid,
+            x: 10.0,
+            y: 10.0,
+        });
+    }
+    let pre_layout_parent_pos = {
+        let n = &ctrl.state.snapshot().mindmap_nodes[&parent_node];
+        (n.x, n.y)
+    };
+    assert_eq!(pre_layout_parent_pos, (10.0, 10.0));
+
+    let mut sizes_initial = HashMap::new();
+    sizes_initial.insert(parent_node, (220.0_f32, 72.0_f32));
+    sizes_initial.insert(screenshot_node, (256.0_f32, 280.0_f32));
+    sizes_initial.insert(text_node, (220.0_f32, 72.0_f32));
+    sizes_initial.insert(note_node, (256.0_f32, 190.0_f32));
+
+    // 1. Explicit auto-layout (record_undo = true)
+    ctrl.handle_intent(UiIntent::AutoLayoutMindMapWithSizes {
+        node_sizes: sizes_initial.clone(),
+        record_undo: true,
+    });
+    assert_eq!(ctrl.status_message.as_deref(), Some("已完成脑图自动排版"));
+    assert!(ctrl.status_undoable);
+
+    let assert_zero_overlap_and_clearance = |ctrl: &AppController,
+                                             sizes: &HashMap<
+        gloss_core::MindMapNodeId,
+        (f32, f32),
+    >| {
+        let nodes = &ctrl.state.snapshot().mindmap_nodes;
+        let all_ids = [parent_node, screenshot_node, text_node, note_node];
+        for i in 0..all_ids.len() {
+            let a_id = all_ids[i];
+            let a = &nodes[&a_id];
+            let (aw, ah) = sizes[&a_id];
+            for &b_id in &all_ids[(i + 1)..] {
+                let b = &nodes[&b_id];
+                let (bw, bh) = sizes[&b_id];
+                let overlaps = a.x < b.x + bw && b.x < a.x + aw && a.y < b.y + bh && b.y < a.y + ah;
+                assert!(
+                        !overlaps,
+                        "AABB overlap detected between {a_id} at ({}, {}) [{aw}x{ah}] and {b_id} at ({}, {}) [{bw}x{bh}]",
+                        a.x, a.y, b.x, b.y
+                    );
+            }
+        }
+
+        let s = &nodes[&screenshot_node];
+        let t = &nodes[&text_node];
+        let n = &nodes[&note_node];
+        let (_, sh) = sizes[&screenshot_node];
+        let (_, th) = sizes[&text_node];
+        assert!(
+            t.y - (s.y + sh) >= 16.0 - 1e-4,
+            "expected >= 16pt clearance between screenshot and text siblings, got {}",
+            t.y - (s.y + sh)
+        );
+        assert!(
+            n.y - (t.y + th) >= 16.0 - 1e-4,
+            "expected >= 16pt clearance between text and note siblings, got {}",
+            n.y - (t.y + th)
+        );
+    };
+
+    assert_zero_overlap_and_clearance(&ctrl, &sizes_initial);
+    let parent_y_after_initial = ctrl.state.snapshot().mindmap_nodes[&parent_node].y;
+
+    // 2. Silent incremental re-layout (record_undo = false) after note expands taller (256 x 260)
+    let mut sizes_expanded = sizes_initial.clone();
+    sizes_expanded.insert(note_node, (256.0_f32, 260.0_f32));
+    ctrl.status_message = None;
+    ctrl.status_undoable = false;
+
+    ctrl.handle_intent(UiIntent::AutoLayoutMindMapWithSizes {
+        node_sizes: sizes_expanded.clone(),
+        record_undo: false,
+    });
+    assert!(
+        ctrl.status_message.is_none(),
+        "silent incremental re-layout must not emit a status toast"
+    );
+    assert_zero_overlap_and_clearance(&ctrl, &sizes_expanded);
+    let parent_y_after_silent = ctrl.state.snapshot().mindmap_nodes[&parent_node].y;
+    assert!(
+        (parent_y_after_silent - parent_y_after_initial).abs() > 1.0,
+        "parent vertical centering should adjust when bottom sibling grows taller"
+    );
+
+    // 3. Single Undo must revert the explicit auto-layout back to pre-layout (10.0, 10.0),
+    //    proving the silent re-layout did NOT pollute the undo stack.
+    ctrl.handle_intent(UiIntent::Undo);
+    let parent_after_undo = &ctrl.state.snapshot().mindmap_nodes[&parent_node];
+    assert_eq!((parent_after_undo.x, parent_after_undo.y), (10.0, 10.0));
+}
+
+#[test]
+fn e2e_delete_card_permanently_clears_db_region_anchor_and_disk_png_blob() {
+    let temp = TempDirGuard::new("hard-delete-blob");
+    let vault_dir = temp.path.join("HardDeleteVault");
+    fs::create_dir_all(&vault_dir).unwrap();
+
+    let pdf_path = vault_dir.join("figure_paper.pdf");
+    fs::write(
+        &pdf_path,
+        create_minimal_test_pdf(&["GlossGraph Hard Delete Region Figure Page"]),
+    )
+    .unwrap();
+
+    let mut ctrl = AppController::open_vault_with_debounce(&vault_dir, 25).unwrap();
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "vault scan opens figure_paper.pdf",
+        |c| c.state.snapshot().documents.len() == 1 && !c.has_pending_background_work(),
+    );
+    let doc_id = *ctrl.state.snapshot().documents.keys().next().unwrap();
+
+    // Crop a region excerpt -> writes <vault>/.glossgraph/blobs/<hash>.png on disk.
+    ctrl.handle_intent(UiIntent::CropRegionExcerpt {
+        doc_id,
+        page_idx: 0,
+        norm_rect: NormRect::new(0.10, 0.05, 0.40, 0.18).unwrap(),
+        caption: "架构图摘录".to_owned(),
+        add_to_mindmap: true,
+    });
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "region excerpt created",
+        |c| c.state.snapshot().cards.len() == 1 && c.state.snapshot().anchors.len() == 1,
+    );
+
+    let card_id = *ctrl.state.snapshot().cards.keys().next().unwrap();
+    let anchor_id = *ctrl.state.snapshot().anchors.keys().next().unwrap();
+    let blob_hash = match &ctrl.state.snapshot().anchors[&anchor_id].payload {
+        AnchorPayload::Region {
+            image_blob_hash, ..
+        } => image_blob_hash.clone(),
+        other => panic!("expected Region anchor, got {other:?}"),
+    };
+    assert!(!blob_hash.is_empty());
+
+    // Decode the region preview so memory caches are populated before hard delete.
+    ctrl.request_all_card_region_previews();
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "region blob decoded into controller cache",
+        |c| {
+            c.pending_region_textures
+                .iter()
+                .any(|tex| tex.blob_hash == blob_hash)
+        },
+    );
+
+    let blob_png_path = vault_dir
+        .join(".glossgraph")
+        .join("blobs")
+        .join(format!("{blob_hash}.png"));
+    assert!(
+        blob_png_path.exists(),
+        "expected region PNG blob on disk at {blob_png_path:?}"
+    );
+
+    ctrl.flush_storage().unwrap();
+    let db_path = vault_dir.join(".glossgraph").join("glossgraph.db");
+    {
+        let reader = StorageEngine::open(&db_path).unwrap();
+        let persisted = reader.load_snapshot().unwrap();
+        assert_eq!(persisted.cards.len(), 1);
+        assert_eq!(persisted.mindmap_nodes.len(), 1);
+        assert_eq!(persisted.anchors.len(), 1);
+        assert!(matches!(
+            &persisted.anchors[&anchor_id].payload,
+            AnchorPayload::Region {
+                image_blob_hash, ..
+            } if image_blob_hash == &blob_hash
+        ));
+    }
+
+    // Hard-delete card permanently and flush storage -> DB records AND disk PNG must both be gone.
+    ctrl.handle_intent(UiIntent::DeleteCardPermanently { card_id });
+    ctrl.flush_storage().unwrap();
+
+    assert!(ctrl.state.snapshot().cards.is_empty());
+    assert!(ctrl.state.snapshot().mindmap_nodes.is_empty());
+    assert!(ctrl.state.snapshot().anchors.is_empty());
+    assert!(ctrl.pending_region_textures.is_empty());
+
+    {
+        let reader = StorageEngine::open(&db_path).unwrap();
+        let persisted = reader.load_snapshot().unwrap();
+        assert!(persisted.cards.is_empty(), "SQLite cards must be empty");
+        assert!(
+            persisted.mindmap_nodes.is_empty(),
+            "SQLite mindmap_nodes must be empty"
+        );
+        assert!(
+            persisted.anchors.is_empty(),
+            "SQLite region anchors must be empty"
+        );
+    }
+
+    assert!(
+        !blob_png_path.exists(),
+        "orphaned region PNG blob at {blob_png_path:?} must be synchronously deleted from disk"
+    );
+}

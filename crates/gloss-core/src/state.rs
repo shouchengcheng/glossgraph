@@ -923,6 +923,9 @@ impl WorkspaceState {
             Command::ApplyMindMapLayout { positions } => {
                 self.handle_apply_mindmap_layout(positions)
             }
+            Command::ApplyMindMapLayoutSilent { positions } => {
+                self.handle_apply_mindmap_layout_silent(positions)
+            }
             Command::ReparentMindMapNode {
                 node_id,
                 new_parent_id,
@@ -1884,6 +1887,32 @@ impl WorkspaceState {
             })
             .collect();
         self.history.push(UndoEntry::MoveNodes(deltas));
+        Ok(events)
+    }
+
+    fn handle_apply_mindmap_layout_silent(
+        &mut self,
+        positions: Vec<(MindMapNodeId, f32, f32)>,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        if positions.is_empty() {
+            return Ok(Vec::new());
+        }
+        const POS_TOLERANCE: f32 = 1e-3;
+        let mut events = Vec::new();
+        for (node_id, to_x, to_y) in positions {
+            if let Some(node) = self.snapshot.mindmap_nodes.get_mut(&node_id) {
+                if (node.x - to_x).abs() > POS_TOLERANCE || (node.y - to_y).abs() > POS_TOLERANCE {
+                    node.x = to_x;
+                    node.y = to_y;
+                    events.push(DomainEvent::MindMapNodeMoved {
+                        node_id,
+                        x: to_x,
+                        y: to_y,
+                        debounced: false,
+                    });
+                }
+            }
+        }
         Ok(events)
     }
 
@@ -5500,5 +5529,284 @@ mod tests {
         let restored = WorkspaceState::from_snapshot(decoded);
         assert_eq!(restored.snapshot().next_card_seq_no, 13);
         let _ = (n3, n4);
+    }
+
+    #[test]
+    fn apply_mindmap_layout_silent_updates_positions_without_polluting_undo_stack() {
+        let mut state = WorkspaceState::new();
+        let doc_id = register_sample_doc(&mut state);
+        let (_, _, n1) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 10.0,
+                y: 20.0,
+            }),
+        );
+        let n1 = n1.unwrap();
+        let (_, _, n2) = create_sample_text_excerpt(
+            &mut state,
+            doc_id,
+            Some(MindMapInsertSpec {
+                parent_id: Some(n1),
+                x: 250.0,
+                y: 40.0,
+            }),
+        );
+        let n2 = n2.unwrap();
+
+        // Restore from snapshot so undo/redo stack starts completely empty.
+        let mut state = WorkspaceState::from_snapshot(state.snapshot().clone());
+        assert!(!state.can_undo());
+        assert!(!state.can_redo());
+
+        // Apply silent layout: n1 moves > 1e-3, n2 moves within <= 1e-3 tolerance,
+        // and an unknown node id is gracefully ignored.
+        let missing_node = MindMapNodeId::new();
+        let events = state
+            .apply(Command::ApplyMindMapLayoutSilent {
+                positions: vec![
+                    (n1, 100.0, 200.0),
+                    (n2, 250.0005, 40.0005),
+                    (missing_node, 999.0, 999.0),
+                ],
+            })
+            .unwrap();
+
+        assert_eq!(
+            events,
+            vec![DomainEvent::MindMapNodeMoved {
+                node_id: n1,
+                x: 100.0,
+                y: 200.0,
+                debounced: false,
+            }]
+        );
+        assert_eq!(state.snapshot().mindmap_nodes[&n1].x, 100.0);
+        assert_eq!(state.snapshot().mindmap_nodes[&n1].y, 200.0);
+        // n2 stayed untouched because delta <= 1e-3.
+        assert_eq!(state.snapshot().mindmap_nodes[&n2].x, 250.0);
+        assert_eq!(state.snapshot().mindmap_nodes[&n2].y, 40.0);
+        // Undo/Redo stack remains untouched.
+        assert!(!state.can_undo());
+        assert!(!state.can_redo());
+        assert_eq!(state.apply(Command::Undo), Err(CoreError::NothingToUndo));
+
+        // Also verify silent layout preserves existing non-empty undo AND redo stacks.
+        state
+            .apply(Command::ToggleMindMapNodeCollapse { node_id: n1 })
+            .unwrap();
+        state
+            .apply(Command::ToggleMindMapNodeCollapse { node_id: n2 })
+            .unwrap();
+        state.apply(Command::Undo).unwrap();
+        assert!(state.can_undo());
+        assert!(state.can_redo());
+        let undo_len_before = state.history.undo_len();
+        let redo_len_before = state.history.redo_len();
+
+        let events2 = state
+            .apply(Command::ApplyMindMapLayoutSilent {
+                positions: vec![(n2, 320.0, 140.0)],
+            })
+            .unwrap();
+        assert_eq!(
+            events2,
+            vec![DomainEvent::MindMapNodeMoved {
+                node_id: n2,
+                x: 320.0,
+                y: 140.0,
+                debounced: false,
+            }]
+        );
+        assert_eq!(state.history.undo_len(), undo_len_before);
+        assert_eq!(state.history.redo_len(), redo_len_before);
+    }
+
+    #[test]
+    fn delete_card_permanently_removes_merged_region_anchors_and_preserves_shared_anchor() {
+        let mut state = WorkspaceState::new();
+        let doc_id = register_sample_doc(&mut state);
+
+        // Create region card 1 on mind map.
+        let ev1 = state
+            .apply(Command::CreateRegionExcerpt {
+                doc_id,
+                page_idx: 0,
+                norm_rect: NormRect::new(0.1, 0.1, 0.2, 0.2).unwrap(),
+                image_blob_hash: "region_blob_primary".to_string(),
+                caption: "Region 1".to_string(),
+                note_markdown: String::new(),
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: None,
+                    x: 0.0,
+                    y: 0.0,
+                }),
+                now_ms: 1_000,
+            })
+            .unwrap();
+        let a1 = match &ev1[0] {
+            DomainEvent::AnchorCreated(a) => a.id,
+            other => panic!("expected AnchorCreated, got {other:?}"),
+        };
+        let c1 = match &ev1[1] {
+            DomainEvent::CardCreated(c) => c.id,
+            other => panic!("expected CardCreated, got {other:?}"),
+        };
+        let n1 = match &ev1[2] {
+            DomainEvent::MindMapNodeCreated(n) => n.id,
+            other => panic!("expected MindMapNodeCreated, got {other:?}"),
+        };
+
+        // Create region card 2 on mind map and merge it into card 1.
+        let ev2 = state
+            .apply(Command::CreateRegionExcerpt {
+                doc_id,
+                page_idx: 0,
+                norm_rect: NormRect::new(0.4, 0.1, 0.2, 0.2).unwrap(),
+                image_blob_hash: "region_blob_extra".to_string(),
+                caption: "Region 2".to_string(),
+                note_markdown: String::new(),
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: None,
+                    x: 200.0,
+                    y: 0.0,
+                }),
+                now_ms: 1_010,
+            })
+            .unwrap();
+        let a2 = match &ev2[0] {
+            DomainEvent::AnchorCreated(a) => a.id,
+            other => panic!("expected AnchorCreated, got {other:?}"),
+        };
+        let n2 = match &ev2[2] {
+            DomainEvent::MindMapNodeCreated(n) => n.id,
+            other => panic!("expected MindMapNodeCreated, got {other:?}"),
+        };
+
+        state
+            .apply(Command::MergeCards {
+                source_node_id: n2,
+                target_node_id: n1,
+                now_ms: 1_020,
+            })
+            .unwrap();
+        assert_eq!(state.snapshot().cards[&c1].anchor_id, Some(a1));
+        assert_eq!(state.snapshot().cards[&c1].extra_anchor_ids, vec![a2]);
+
+        // Create region card 3 whose anchor a_shared will be shared with c1.
+        let ev3 = state
+            .apply(Command::CreateRegionExcerpt {
+                doc_id,
+                page_idx: 0,
+                norm_rect: NormRect::new(0.1, 0.5, 0.2, 0.2).unwrap(),
+                image_blob_hash: "region_blob_shared".to_string(),
+                caption: "Shared Region".to_string(),
+                note_markdown: String::new(),
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: Some(n1),
+                    x: 240.0,
+                    y: 120.0,
+                }),
+                now_ms: 1_030,
+            })
+            .unwrap();
+        let a_shared = match &ev3[0] {
+            DomainEvent::AnchorCreated(a) => a.id,
+            other => panic!("expected AnchorCreated, got {other:?}"),
+        };
+        let c_other = match &ev3[1] {
+            DomainEvent::CardCreated(c) => c.id,
+            other => panic!("expected CardCreated, got {other:?}"),
+        };
+        let n_child = match &ev3[2] {
+            DomainEvent::MindMapNodeCreated(n) => n.id,
+            other => panic!("expected MindMapNodeCreated, got {other:?}"),
+        };
+
+        // Attach a_shared to c1's extra_anchor_ids via snapshot to test shared-anchor preservation.
+        let mut snap = state.snapshot().clone();
+        snap.cards
+            .get_mut(&c1)
+            .unwrap()
+            .extra_anchor_ids
+            .push(a_shared);
+        let mut state = WorkspaceState::from_snapshot(snap);
+
+        // Create a card link between c1 and c_other.
+        let link_ev = state
+            .apply(Command::CreateCardLink {
+                source_id: c1,
+                target_id: c_other,
+                label: Some("relates".to_string()),
+                now_ms: 1_040,
+            })
+            .unwrap();
+        let link_id = match &link_ev[0] {
+            DomainEvent::CardLinkCreated(l) => l.id,
+            other => panic!("expected CardLinkCreated, got {other:?}"),
+        };
+
+        // Permanently delete c1.
+        let events = state
+            .apply(Command::DeleteCardPermanently { card_id: c1 })
+            .unwrap();
+
+        let pos_reparent = events
+            .iter()
+            .position(|e| {
+                matches!(e, DomainEvent::MindMapNodeUpdated(n) if n.id == n_child && n.parent_id.is_none())
+            })
+            .expect("child node should be reparented");
+        let pos_rm_node = events
+            .iter()
+            .position(|e| e == &DomainEvent::MindMapNodeRemoved(n1))
+            .expect("MindMapNodeRemoved expected");
+        let pos_rm_link = events
+            .iter()
+            .position(|e| e == &DomainEvent::CardLinkRemoved(link_id))
+            .expect("CardLinkRemoved expected");
+        let pos_rm_card = events
+            .iter()
+            .position(|e| e == &DomainEvent::CardRemoved(c1))
+            .expect("CardRemoved expected");
+        let pos_rm_a1 = events
+            .iter()
+            .position(|e| e == &DomainEvent::AnchorRemoved(a1))
+            .expect("primary region anchor must be removed");
+        let pos_rm_a2 = events
+            .iter()
+            .position(|e| e == &DomainEvent::AnchorRemoved(a2))
+            .expect("merged extra region anchor must be removed");
+
+        // Verify FK-safe ordering.
+        assert!(pos_reparent < pos_rm_node);
+        assert!(pos_rm_node < pos_rm_card);
+        assert!(pos_rm_link < pos_rm_card);
+        assert!(pos_rm_card < pos_rm_a1);
+        assert!(pos_rm_card < pos_rm_a2);
+
+        // Shared anchor MUST NOT be removed.
+        assert!(!events.contains(&DomainEvent::AnchorRemoved(a_shared)));
+        assert!(state.snapshot().anchors.contains_key(&a_shared));
+
+        // Exclusive anchors, card, node, and link are completely gone.
+        assert!(!state.snapshot().anchors.contains_key(&a1));
+        assert!(!state.snapshot().anchors.contains_key(&a2));
+        assert!(!state.snapshot().cards.contains_key(&c1));
+        assert!(!state.snapshot().mindmap_nodes.contains_key(&n1));
+        assert!(!state.snapshot().card_links.contains_key(&link_id));
+        assert_eq!(state.snapshot().mindmap_nodes[&n_child].parent_id, None);
+
+        // Undo restores all removed entities cleanly.
+        state.apply(Command::Undo).unwrap();
+        assert!(state.snapshot().anchors.contains_key(&a1));
+        assert!(state.snapshot().anchors.contains_key(&a2));
+        assert!(state.snapshot().anchors.contains_key(&a_shared));
+        assert!(state.snapshot().cards.contains_key(&c1));
+        assert!(state.snapshot().mindmap_nodes.contains_key(&n1));
+        assert!(state.snapshot().card_links.contains_key(&link_id));
+        assert_eq!(state.snapshot().mindmap_nodes[&n_child].parent_id, Some(n1));
     }
 }

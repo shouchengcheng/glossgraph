@@ -1849,3 +1849,248 @@ fn upgrades_v2_sqlite_file_on_disk_to_v3_backfilling_seq_no_and_custom_title() {
     assert_eq!(final_snap.next_card_seq_no, 4);
     assert_eq!(&final_snap, state_after_reopen.snapshot());
 }
+
+#[test]
+fn hard_delete_card_clears_db_region_anchors_and_deletes_disk_blob_files() {
+    let dir = TempDbDir::new("hard_delete_blobs");
+    let gloss_dir = dir.path(".glossgraph");
+    let db_path = gloss_dir.join("workspace.db");
+    let blobs_dir = gloss_dir.join("blobs");
+    let assets_dir = gloss_dir.join("assets");
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+    std::fs::create_dir_all(&assets_dir).unwrap();
+
+    let blob_hash = "region_hard_delete_hash_01";
+    let blob_file = blobs_dir.join(format!("{blob_hash}.png"));
+    let asset_file = assets_dir.join(format!("{blob_hash}.png"));
+    std::fs::write(&blob_file, b"fake-png-bytes-blob").unwrap();
+    std::fs::write(&asset_file, b"fake-png-bytes-asset").unwrap();
+    assert!(blob_file.exists());
+    assert!(asset_file.exists());
+
+    let mut engine = StorageEngine::open(&db_path).unwrap();
+    assert!(engine.foreign_keys_enabled().unwrap());
+
+    let mut state = WorkspaceState::new();
+    let ev = state
+        .apply(Command::RegisterDocument {
+            doc_id: None,
+            title: "Vault Paper".to_string(),
+            file_path: "/vault/paper.pdf".to_string(),
+            relative_path: Some("paper.pdf".to_string()),
+            page_count: 10,
+            fingerprint: sample_fingerprint("vault_paper"),
+            now_ms: 1_000,
+        })
+        .unwrap();
+    let doc_id = match &ev[0] {
+        DomainEvent::DocumentRegistered(d) => d.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    engine.apply_events_sync(&ev).unwrap();
+
+    // Create a region excerpt card with a mindmap node.
+    let ev = state
+        .apply(Command::CreateRegionExcerpt {
+            doc_id,
+            page_idx: 2,
+            norm_rect: NormRect::new(0.1, 0.2, 0.5, 0.3).unwrap(),
+            image_blob_hash: blob_hash.to_string(),
+            caption: "Key diagram".to_string(),
+            note_markdown: "Important figure".to_string(),
+            mindmap: Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 100.0,
+                y: 200.0,
+            }),
+            now_ms: 2_000,
+        })
+        .unwrap();
+    let region_card_id = match &ev[1] {
+        DomainEvent::CardCreated(c) => c.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    engine.apply_events_sync(&ev).unwrap();
+
+    // Create a peer card and link it to the region card so card_links is populated.
+    let ev = state
+        .apply(Command::CreateStandaloneCard {
+            title_or_excerpt: "Peer note".to_string(),
+            note_markdown: String::new(),
+            tags: vec![],
+            mindmap: Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 350.0,
+                y: 200.0,
+            }),
+            now_ms: 2_100,
+        })
+        .unwrap();
+    let peer_card_id = match &ev[0] {
+        DomainEvent::CardCreated(c) => c.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    engine.apply_events_sync(&ev).unwrap();
+
+    let ev = state
+        .apply(Command::CreateCardLink {
+            source_id: region_card_id,
+            target_id: peer_card_id,
+            label: Some("references".to_string()),
+            now_ms: 2_200,
+        })
+        .unwrap();
+    engine.apply_events_sync(&ev).unwrap();
+
+    // Hard-delete the region card.
+    let del_region_ev = state
+        .apply(Command::DeleteCardPermanently {
+            card_id: region_card_id,
+        })
+        .unwrap();
+    engine.apply_events_sync(&del_region_ev).unwrap();
+
+    // Both disk PNG files must be removed immediately after commit.
+    assert!(!blob_file.exists(), "blobs/<hash>.png must be deleted");
+    assert!(!asset_file.exists(), "assets/<hash>.png must be deleted");
+
+    // Hard-delete the peer card as well so all card/node/link tables reach zero.
+    let del_peer_ev = state
+        .apply(Command::DeleteCardPermanently {
+            card_id: peer_card_id,
+        })
+        .unwrap();
+    engine.apply_events_sync(&del_peer_ev).unwrap();
+    drop(engine);
+
+    // Verify via raw SQL connection that all tables are clean.
+    let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+    let count = |sql: &str| -> i64 {
+        raw_conn
+            .query_row(sql, [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(count("SELECT COUNT(*) FROM cards"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM mindmap_nodes"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM card_links"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM card_anchors"), 0);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM anchors WHERE kind = 'region'"),
+        0
+    );
+}
+
+#[test]
+fn hard_delete_card_preserves_shared_region_blob_file_when_referenced_by_another_card() {
+    let dir = TempDbDir::new("hard_delete_shared_blob");
+    let gloss_dir = dir.path(".glossgraph");
+    let db_path = gloss_dir.join("workspace.db");
+    let custom_blobs_dir = gloss_dir.join("blobs");
+    let custom_assets_dir = gloss_dir.join("assets");
+    std::fs::create_dir_all(&custom_blobs_dir).unwrap();
+    std::fs::create_dir_all(&custom_assets_dir).unwrap();
+
+    let shared_hash = "shared_region_blob_hash_42";
+    let blob_file = custom_blobs_dir.join(format!("{shared_hash}.png"));
+    let asset_file = custom_assets_dir.join(format!("{shared_hash}.png"));
+    std::fs::write(&blob_file, b"shared-png-blob").unwrap();
+    std::fs::write(&asset_file, b"shared-png-asset").unwrap();
+
+    let mut engine = StorageEngine::open_with_blob_dirs(
+        &db_path,
+        vec![custom_blobs_dir.clone(), custom_assets_dir.clone()],
+    )
+    .unwrap();
+    assert!(engine.foreign_keys_enabled().unwrap());
+
+    let mut state = WorkspaceState::new();
+    let ev = state
+        .apply(Command::RegisterDocument {
+            doc_id: None,
+            title: "Shared Doc".to_string(),
+            file_path: "/vault/shared.pdf".to_string(),
+            relative_path: Some("shared.pdf".to_string()),
+            page_count: 8,
+            fingerprint: sample_fingerprint("shared_doc"),
+            now_ms: 1_000,
+        })
+        .unwrap();
+    let doc_id = match &ev[0] {
+        DomainEvent::DocumentRegistered(d) => d.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    engine.apply_events_sync(&ev).unwrap();
+
+    // Two distinct region cards referencing the exact same image_blob_hash.
+    let ev1 = state
+        .apply(Command::CreateRegionExcerpt {
+            doc_id,
+            page_idx: 0,
+            norm_rect: NormRect::new(0.1, 0.1, 0.3, 0.3).unwrap(),
+            image_blob_hash: shared_hash.to_string(),
+            caption: "Card 1".to_string(),
+            note_markdown: String::new(),
+            mindmap: Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 0.0,
+                y: 0.0,
+            }),
+            now_ms: 2_000,
+        })
+        .unwrap();
+    let card1_id = match &ev1[1] {
+        DomainEvent::CardCreated(c) => c.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    engine.apply_events_sync(&ev1).unwrap();
+
+    let ev2 = state
+        .apply(Command::CreateRegionExcerpt {
+            doc_id,
+            page_idx: 0,
+            norm_rect: NormRect::new(0.1, 0.1, 0.3, 0.3).unwrap(),
+            image_blob_hash: shared_hash.to_string(),
+            caption: "Card 2".to_string(),
+            note_markdown: String::new(),
+            mindmap: Some(MindMapInsertSpec {
+                parent_id: None,
+                x: 250.0,
+                y: 0.0,
+            }),
+            now_ms: 2_100,
+        })
+        .unwrap();
+    let card2_id = match &ev2[1] {
+        DomainEvent::CardCreated(c) => c.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    engine.apply_events_sync(&ev2).unwrap();
+
+    // Delete only card 1 -> card 2 still references the blob hash, so disk files MUST survive.
+    let del1 = state
+        .apply(Command::DeleteCardPermanently { card_id: card1_id })
+        .unwrap();
+    engine.apply_events_sync(&del1).unwrap();
+    assert!(
+        blob_file.exists(),
+        "blobs/<hash>.png must be preserved while referenced by card 2"
+    );
+    assert!(
+        asset_file.exists(),
+        "assets/<hash>.png must be preserved while referenced by card 2"
+    );
+
+    // Now delete card 2 -> zero DB references remain, so both disk files MUST be deleted.
+    let del2 = state
+        .apply(Command::DeleteCardPermanently { card_id: card2_id })
+        .unwrap();
+    engine.apply_events_sync(&del2).unwrap();
+    assert!(
+        !blob_file.exists(),
+        "blobs/<hash>.png must be deleted after last referencing card is removed"
+    );
+    assert!(
+        !asset_file.exists(),
+        "assets/<hash>.png must be deleted after last referencing card is removed"
+    );
+}

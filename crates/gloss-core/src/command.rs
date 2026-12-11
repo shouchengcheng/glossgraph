@@ -125,6 +125,9 @@ pub enum Command {
     ApplyMindMapLayout {
         positions: Vec<(MindMapNodeId, f32, f32)>,
     },
+    ApplyMindMapLayoutSilent {
+        positions: Vec<(MindMapNodeId, f32, f32)>,
+    },
     ReparentMindMapNode {
         node_id: MindMapNodeId,
         new_parent_id: Option<MindMapNodeId>,

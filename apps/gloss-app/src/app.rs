@@ -358,6 +358,27 @@ impl GlossDesktopApp {
             }
         }
     }
+
+    fn evict_unreferenced_blob_textures(&mut self, candidate_hashes: &[String]) {
+        if candidate_hashes.is_empty() {
+            return;
+        }
+        let snapshot = self.controller.state.snapshot();
+        for hash in candidate_hashes {
+            let still_referenced = snapshot
+                .anchors
+                .values()
+                .any(|anchor| match &anchor.payload {
+                    AnchorPayload::Region {
+                        image_blob_hash, ..
+                    } => image_blob_hash == hash,
+                    _ => false,
+                });
+            if !still_referenced {
+                self.blob_tex_cache.remove(hash);
+            }
+        }
+    }
 }
 
 impl eframe::App for GlossDesktopApp {
@@ -450,6 +471,34 @@ impl eframe::App for GlossDesktopApp {
                         doc_id,
                         move_to_trash,
                     });
+                }
+                UiIntent::DeleteCardPermanently { card_id } => {
+                    let mut candidate_hashes = Vec::new();
+                    if let Some((hash, _)) = self.card_region_tex_cache.remove(&card_id) {
+                        candidate_hashes.push(hash);
+                    }
+                    {
+                        let snapshot = self.controller.state.snapshot();
+                        if let Some(card) = snapshot.cards.get(&card_id) {
+                            for aid in card.all_anchor_ids() {
+                                if let Some(anchor) = snapshot.anchors.get(&aid) {
+                                    if let AnchorPayload::Region {
+                                        image_blob_hash, ..
+                                    } = &anchor.payload
+                                    {
+                                        if !image_blob_hash.is_empty()
+                                            && !candidate_hashes.contains(image_blob_hash)
+                                        {
+                                            candidate_hashes.push(image_blob_hash.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.controller
+                        .handle_intent(UiIntent::DeleteCardPermanently { card_id });
+                    self.evict_unreferenced_blob_textures(&candidate_hashes);
                 }
                 other => self.controller.handle_intent(other),
             }

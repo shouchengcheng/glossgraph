@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use gloss_core::{
-    AnchorId, AnnotationColor, AnnotationStyle, CardId, DocumentId, LinkId, MindMapNodeId,
+    AnchorId, AnnotationColor, AnnotationStyle, Card, CardId, DocumentId, LinkId, MindMapNodeId,
     NormPoint, NormRect, WorkspaceSnapshot,
 };
 use gloss_graph::{ForestIndex, LinkIndex};
@@ -19,6 +19,15 @@ pub const MINDMAP_REGION_MAX_WIDTH: f32 = 240.0;
 
 /// Maximum logical height of an embedded region screenshot preview inside a mind map node.
 pub const MINDMAP_REGION_MAX_HEIGHT: f32 = 150.0;
+
+/// Maximum number of wrapped text excerpt lines rendered inside a mind map card body.
+pub const MINDMAP_EXCERPT_MAX_LINES: usize = 4;
+
+/// Maximum number of wrapped lines rendered inside a below-card note box.
+pub const MINDMAP_NOTE_MAX_LINES: usize = 4;
+
+/// World-space height of the collapsed `"▸ 批注"` badge below a card when global notes are enabled.
+pub const MINDMAP_NOTE_COLLAPSED_BADGE_HEIGHT: f32 = theme::FONT_CAPTION * 1.35 + theme::SPACE_XS;
 
 /// Minimum normalized width/height when resizing a PDF region anchor.
 pub const MIN_REGION_NORM_SIZE: f32 = 0.02;
@@ -490,6 +499,10 @@ pub enum UiIntent {
         reparent_children: bool,
     },
     AutoLayoutMindMap,
+    AutoLayoutMindMapWithSizes {
+        node_sizes: HashMap<MindMapNodeId, (f32, f32)>,
+        record_undo: bool,
+    },
     JumpToCardSource {
         card_id: CardId,
     },
@@ -681,6 +694,8 @@ pub struct UiLocalState {
     pub last_reader_pane_width: Option<f32>,
     pub last_reader_resize_time_secs: Option<f64>,
     pub last_synced_visible_pages: Option<SyncedVisiblePagesSignature>,
+    pub last_mindmap_size_signature: Vec<(MindMapNodeId, u32, u32)>,
+    pub mindmap_size_signature_initialized: bool,
 }
 
 /// Deduplication signature `(doc_id, center_page, [(page_idx, quantized_scale)])` for visible-page sync.
@@ -748,6 +763,8 @@ impl Default for UiLocalState {
             last_reader_pane_width: None,
             last_reader_resize_time_secs: None,
             last_synced_visible_pages: None,
+            last_mindmap_size_signature: Vec::new(),
+            mindmap_size_signature_initialized: false,
         }
     }
 }
@@ -1208,6 +1225,133 @@ pub fn compute_mindmap_node_size(has_region_img: Option<[u32; 2]>) -> (f32, f32)
     let width = (img.x + 2.0 * theme::SPACE_SM).max(NODE_WIDTH);
     let height = (img.y + header_and_padding).max(NODE_HEIGHT);
     (width, height)
+}
+
+/// Computes the exact world-space `(width, height)` of a mind map node's card body, accounting for
+/// optional `custom_title`, scaled region screenshot preview, or wrapped text excerpt lines.
+#[must_use]
+pub fn compute_mindmap_card_body_size(card: &Card, region_size_px: Option<[u32; 2]>) -> (f32, f32) {
+    use crate::mindmap_pane::{NODE_HEIGHT, NODE_WIDTH};
+
+    let has_title = card.custom_title_trimmed().is_some();
+    let pad_x = theme::SPACE_SM;
+    let pad_y = theme::SPACE_SM;
+    let footer_hint_h = theme::FONT_CAPTION * 1.4 + theme::SPACE_SM;
+
+    if let Some(size_px) = region_size_px {
+        let img = compute_mindmap_image_size(size_px);
+        let title_h = if has_title {
+            theme::FONT_BODY * 1.4 + theme::SPACE_SM + theme::SPACE_XS
+        } else {
+            0.0
+        };
+        let width = (img.x + 2.0 * pad_x).max(NODE_WIDTH);
+        let height = (pad_y * 2.0 + title_h + img.y + footer_hint_h).max(NODE_HEIGHT);
+        return (width, height);
+    }
+
+    let title_h = if has_title {
+        theme::FONT_BODY * 1.4 + theme::SPACE_SM
+    } else {
+        0.0
+    };
+    let excerpt = card.excerpt_text.trim();
+    let excerpt_h = if excerpt.is_empty() {
+        if has_title {
+            0.0
+        } else {
+            theme::FONT_BODY * 1.35
+        }
+    } else {
+        let avail_w = (NODE_WIDTH - 2.0 * pad_x).max(24.0);
+        let chars_per_line = (avail_w / (theme::FONT_BODY * 0.9)).max(8.0) as usize;
+        let preview = truncate_preview(excerpt, 80);
+        let est_lines = preview
+            .lines()
+            .map(|line| (line.chars().count().max(1)).div_ceil(chars_per_line))
+            .sum::<usize>()
+            .clamp(1, MINDMAP_EXCERPT_MAX_LINES);
+        (est_lines as f32) * (theme::FONT_BODY * 1.35)
+    };
+
+    let height = (pad_y * 2.0 + title_h + excerpt_h + footer_hint_h).max(NODE_HEIGHT);
+    (NODE_WIDTH, height)
+}
+
+/// Computes the extra world-space vertical height occupied below a mind map card by its note box
+/// (or collapsed `"▸ 批注"` badge), returning `0.0` when the note is empty or globally hidden.
+#[must_use]
+pub fn compute_mindmap_note_box_extra_height(
+    card: &Card,
+    card_width: f32,
+    show_node_notes: bool,
+    card_note_collapsed: bool,
+) -> f32 {
+    let note_text = card.note_markdown.trim();
+    if note_text.is_empty() || !show_node_notes {
+        return 0.0;
+    }
+    if card_note_collapsed {
+        return theme::SPACE_XS + MINDMAP_NOTE_COLLAPSED_BADGE_HEIGHT;
+    }
+    let note_pad_x = theme::SPACE_SM;
+    let note_pad_y = theme::SPACE_XS;
+    let avail_text_w = (card_width - note_pad_x * 2.0 - 16.0).max(24.0);
+    let chars_per_line = (avail_text_w / (theme::FONT_CAPTION * 0.9)).max(8.0) as usize;
+    let est_lines = note_text
+        .lines()
+        .map(|line| (line.chars().count().max(1)).div_ceil(chars_per_line))
+        .sum::<usize>()
+        .clamp(1, MINDMAP_NOTE_MAX_LINES);
+    let line_h = theme::FONT_CAPTION * 1.35;
+    theme::SPACE_XS + (est_lines as f32) * line_h + note_pad_y * 2.0
+}
+
+/// Computes the total world-space `(width, total_height)` bounding box of a mind map node,
+/// combining [`compute_mindmap_card_body_size`] and [`compute_mindmap_note_box_extra_height`].
+#[must_use]
+pub fn compute_mindmap_node_total_size(
+    card: &Card,
+    region_size_px: Option<[u32; 2]>,
+    show_node_notes: bool,
+    card_note_collapsed: bool,
+) -> (f32, f32) {
+    let (body_w, body_h) = compute_mindmap_card_body_size(card, region_size_px);
+    let note_extra_h =
+        compute_mindmap_note_box_extra_height(card, body_w, show_node_notes, card_note_collapsed);
+    (body_w, body_h + note_extra_h)
+}
+
+/// Collects the real world-space `(width, total_height)` bounding box for every node in
+/// `vm.snapshot.mindmap_nodes`.
+#[must_use]
+pub fn collect_mindmap_node_sizes(
+    vm: &UiViewModel<'_>,
+    local: &UiLocalState,
+) -> HashMap<MindMapNodeId, (f32, f32)> {
+    use crate::mindmap_pane::{NODE_HEIGHT, NODE_WIDTH};
+
+    let mut sizes = HashMap::with_capacity(vm.snapshot.mindmap_nodes.len());
+    for (&node_id, node) in &vm.snapshot.mindmap_nodes {
+        let size = match vm.snapshot.cards.get(&node.card_id) {
+            Some(card) => {
+                let region_size_px = vm
+                    .card_region_textures
+                    .get(&node.card_id)
+                    .map(|t| t.size_px);
+                let card_note_collapsed = local.hidden_note_card_ids.contains(&node.card_id);
+                compute_mindmap_node_total_size(
+                    card,
+                    region_size_px,
+                    local.show_node_notes,
+                    card_note_collapsed,
+                )
+            }
+            None => (NODE_WIDTH, NODE_HEIGHT),
+        };
+        sizes.insert(node_id, size);
+    }
+    sizes
 }
 
 #[cfg(test)]
@@ -1757,5 +1901,86 @@ mod tests {
         let (nw_tall, nh_tall) = compute_mindmap_node_size(Some([200, 600]));
         assert_eq!(nw_tall, NODE_WIDTH);
         assert!(nh_tall > 150.0);
+    }
+
+    #[test]
+    fn compute_mindmap_node_total_size_accounts_for_title_screenshot_text_wrap_and_note_states() {
+        use crate::mindmap_pane::{NODE_HEIGHT, NODE_WIDTH};
+        use gloss_core::Card;
+
+        let make_card = |title: Option<&str>, excerpt: &str, note: &str| Card {
+            id: CardId::new(),
+            seq_no: 1,
+            custom_title: title.map(str::to_owned),
+            anchor_id: None,
+            extra_anchor_ids: Vec::new(),
+            color: None,
+            excerpt_text: excerpt.to_owned(),
+            note_markdown: note.to_owned(),
+            tags: Vec::new(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+
+        // 1. Short text card without title stays at NODE_WIDTH x NODE_HEIGHT
+        let short_no_title = make_card(None, "简短摘录", "");
+        assert_eq!(
+            compute_mindmap_card_body_size(&short_no_title, None),
+            (NODE_WIDTH, NODE_HEIGHT)
+        );
+
+        // 2. Multi-line wrapped text excerpt expands card body beyond NODE_HEIGHT
+        let long_excerpt = "分布式一致性算法在网络分区发生时需要在可用性与强一致性之间进行权衡并保持状态机复制日志的安全持久化";
+        let long_no_title = make_card(None, long_excerpt, "");
+        let long_with_title = make_card(Some("共识算法"), long_excerpt, "");
+        let (w_long_no, h_long_no) = compute_mindmap_card_body_size(&long_no_title, None);
+        let (w_long_yes, h_long_yes) = compute_mindmap_card_body_size(&long_with_title, None);
+        assert_eq!(w_long_no, NODE_WIDTH);
+        assert_eq!(w_long_yes, NODE_WIDTH);
+        assert!(
+            h_long_no > NODE_HEIGHT,
+            "wrapped multi-line excerpt must expand height above NODE_HEIGHT, got {h_long_no}"
+        );
+        assert!(
+            h_long_yes > h_long_no,
+            "custom_title: Some must add title row height over custom_title: None"
+        );
+
+        // 3. Screenshot cards: wide (480x240) and tall (200x600) with None vs Some title
+        let img_no_title = make_card(None, "", "");
+        let img_with_title = make_card(Some("架构图"), "", "");
+        let (w_wide, h_wide_no) = compute_mindmap_card_body_size(&img_no_title, Some([480, 240]));
+        let (_, h_wide_yes) = compute_mindmap_card_body_size(&img_with_title, Some([480, 240]));
+        assert!((w_wide - (240.0 + 2.0 * theme::SPACE_SM)).abs() < 1e-4);
+        assert!(h_wide_no > 120.0);
+        assert!(h_wide_yes > h_wide_no);
+
+        let (w_tall, h_tall_no) = compute_mindmap_card_body_size(&img_no_title, Some([200, 600]));
+        assert_eq!(w_tall, NODE_WIDTH);
+        assert!(
+            h_tall_no > h_wide_no,
+            "tall screenshot (150pt) must be taller than wide screenshot (120pt)"
+        );
+
+        // 4. Note box states: globally hidden (0) < per-card collapsed < expanded multi-line
+        let noted_card = make_card(
+            None,
+            "核心概念",
+            "第一行详细批注内容\n第二行补充说明\n第三行总结要点",
+        );
+        let (_, body_h) = compute_mindmap_card_body_size(&noted_card, None);
+        let (_, h_hidden) = compute_mindmap_node_total_size(&noted_card, None, false, false);
+        let (_, h_collapsed) = compute_mindmap_node_total_size(&noted_card, None, true, true);
+        let (_, h_expanded) = compute_mindmap_node_total_size(&noted_card, None, true, false);
+
+        assert!((h_hidden - body_h).abs() < 1e-4);
+        assert!(
+            h_collapsed > h_hidden,
+            "per-card collapsed badge must add positive height over globally hidden notes"
+        );
+        assert!(
+            h_expanded > h_collapsed,
+            "expanded multi-line note box must be taller than collapsed badge"
+        );
     }
 }
