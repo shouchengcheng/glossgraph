@@ -1,8 +1,10 @@
 # [FCR-20261210-lazy-pdf-tabs-infinite-canvas-fuzzy] 修复显示截断、PDF 严格 Lazy 加载、顶部文档标签栏、无限脑图画布、Ctrl+K 模糊搜索与「定位脑图」全链路打通
 
 - **日期**：2026-12-10
-- **状态**：Draft
+- **状态**：Completed
 - **关联模块**：`gloss-core` / `gloss-storage` / `gloss-doc` / `gloss-graph` / `gloss-ui` / `gloss-app`
+- **主线提交**：`c71894e`
+- **Windows Release**：[GlossGraph Latest Windows Build (c71894e)](https://github.com/shouchengcheng/glossgraph/releases/tag/latest)（CI Run `#48750877448`）
 
 ---
 
@@ -111,14 +113,26 @@
 
 ---
 
-## 4. 验证记录（Verification）
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] `cargo test --workspace`
-- [ ] 折叠祖先自动展开 + 「定位脑图」居中坐标计算 + 空节点兜底测试
-- [ ] Lazy 扫描零提前解析 + 关闭标签清理 `gloss-doc` 实例与 GPU 纹理缓存测试
-- [ ] `Ctrl+K` 模糊匹配排序高亮 + 动态高度防裁切 + 无限画布视锥剔除测试
-- [ ] Phase 3 双重门禁审计 & Windows Release 自动发布验证
+## 4. 实际修改文件与验证记录（Verification）
+
+### 4.1 实际修改文件清单（`c71894e`）
+- **Workspace**：`Cargo.toml`、`Cargo.lock`（新增纯 Rust `nucleo-matcher`）
+- **`crates/gloss-core`**：`Cargo.toml`、`src/fuzzy.rs`（新增）、`src/command.rs`、`src/state.rs`、`src/lib.rs`
+- **`crates/gloss-storage`**：`src/repository.rs`、`tests/storage_integration.rs`
+- **`crates/gloss-doc`**：`src/fingerprint.rs`、`src/tile_cache.rs`、`src/worker.rs`
+- **`crates/gloss-graph`**：`src/camera.rs`（新增）、`src/lib.rs`
+- **`crates/gloss-ui`**：`src/view_model.rs`、`src/command_palette.rs`、`src/reader_pane.rs`、`src/mindmap_pane.rs`、`src/lib.rs`、`src/shortcuts.rs`、`src/help_overlay.rs`
+- **`apps/gloss-app`**：`src/controller.rs`、`src/app.rs`、`tests/e2e_closed_loop.rs`
+- **`docs` & 根目录**：`docs/architecture/ARCHITECTURE.md`、`README.md`、`docs/changes/FCR-20261210-lazy-pdf-tabs-infinite-canvas-fuzzy.md`
+
+### 4.2 门禁与发布验证
+- [x] `cargo fmt --all -- --check`（PASS，0 差异）
+- [x] `cargo clippy --workspace --all-targets -- -D warnings`（PASS，0 警告）
+- [x] `cargo test --workspace`（PASS，共 **163 项测试 100% 通过**：`gloss-core` 36 / `gloss-doc` 26 / `gloss-graph` 22 / `gloss-storage` 21 / `gloss-ui` 40 / `gloss-app` 18）
+- [x] 折叠祖先自动展开 + 「定位脑图」居中坐标计算 + 空节点兜底测试全绿（`compute_locate_node_plan_expands_collapsed_ancestors_exits_other_hoist_and_centers_camera`、`reader_popover_click_takes_priority_over_blank_click_and_emits_locate_anchor_in_mindmap`、`infinite_canvas_locate_node_centers_exits_hoist_restores_zoom_and_pulses`、`e2e_locate_anchor_in_mindmap_expands_collapsed_ancestors_and_handles_unmapped_card`）
+- [x] Lazy 扫描零提前解析 + 关闭标签清理 `gloss-doc` 实例与 GPU 纹理缓存测试全绿（`scan_vault_documents_is_strictly_lazy_and_does_not_parse_corrupt_pdf`、`close_document_destroys_backend_and_evicts_all_cpu_tiles`、`e2e_lazy_vault_scan_does_not_open_pdfs_and_close_tab_releases_memory`）
+- [x] `Ctrl+K` 模糊匹配排序高亮 + 动态高度防裁切 + 无限画布视锥剔除 + 标签/翻页快捷键测试全绿
+- [x] Phase 3 双重门禁审计（全 Workspace 零 `unsafe`、`crates/gloss-ui` 零硬编码颜色/圆角）& Windows Release 自动发布验证：CI Run `#48750877448` 全绿（含 Windows 测试），已发布 `gloss-app-windows-x86_64.exe`、`glossgraph-windows-x86_64.zip`、`SHA256SUMS.txt` 至 [`latest` Release](https://github.com/shouchengcheng/glossgraph/releases/tag/latest)
 
 ## 5. 回溯与回滚指引（Rollback）
-本变更无破坏性 SQLite Schema 变更；如需回滚，执行 `git revert` 对应提交即可无损恢复至基线（`5162a63`）。
+本变更无破坏性 SQLite Schema 变更；如需回滚，执行 `git revert c71894e` 即可无损恢复至基线（`5162a63`）。
