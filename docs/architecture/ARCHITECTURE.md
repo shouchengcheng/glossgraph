@@ -78,10 +78,14 @@ Document (1) ──< (N) Anchor (N) >── (1) Card (1) ──< (N) MindMapNode
   - `HayroPdfBackend`（`.pdf`）：`hayro` 纯 Rust 渲染；
   - `ImageDocBackend`（`.png/.jpg/.jpeg/.webp`）：`image` 纯 Rust 单页解码与等比重采样；
   - `ReflowTextBackend`（`.md/.txt/.epub`）：`pulldown-cmark` + 纯 Rust `zip`（`deflate`）+ `cosmic-text` 固定逻辑页宽（`595 × 842 pt`，页边距 `40 pt`）虚拟分页与 `SwashCache` 光栅化，确保窗口缩放与分栏拖拽时页数与归一化 `[0, 1] × [0, 1]` 锚点坐标零漂移。
-- **分栏防卡顿、Markdown 批注缓存与 `Ctrl+K` 模糊搜索（`gloss-core` & `gloss-ui`）**：
-  - 文档/脑图分栏保持 `1px` 视觉线 + `10pt` 交互热区（`[20%, 80%]`，双击重置 `50%/50%`），拖拽期间仅实时缩放已有 GPU 纹理预览，松手或 `120ms` 防抖后触发高清重渲染；
+- **分栏防卡顿、Markdown 批注缓存与 `M-x` 模糊搜索（`gloss-core` & `gloss-ui`）**：
+  - 文档/脑图分栏保持 `1px` 视觉线 + `10pt` 交互热区（`[20%, 80%]`，双击重置 `50%/50%`），支持三态全屏（`文档` / `分栏` / `脑图`）`220ms` Cubic Ease-Out 动画切换与自动回弹；拖拽与动画期间仅实时缩放已有 GPU 纹理预览，结束当帧触发高清重渲染；
   - 批注渲染通过 `pulldown-cmark` + `(内容哈希, 4pt 量化宽度)` 缓存（容量 256 项），60FPS 零每帧重解析；
-  - `Ctrl/Cmd + K` 命令面板基于纯 Rust `nucleo-matcher` 支持多词跳字模糊匹配、按得分排序与命中字符高亮，面板高度按结果数动态计算并受限于视口 `60%` 上限 + 内部滚动。
+  - `M-x`（兼容 `Ctrl/Cmd + K`）命令面板基于纯 Rust `nucleo-matcher` 支持多词跳字模糊匹配、按得分排序、命中字符高亮与全宽左对齐行容器，面板高度按结果数动态计算并受限于视口 `60%` 上限 + 内部滚动。
+- **截图摘录零重渲染与 `< 2ms` 乐观直通显存（`gloss-doc` & `gloss-app`）**：
+  - `AppController` 维护受控 `cached_page_rgba`（与可见页 ±2 同步淘汰、零拷贝共享 `Arc<[u8]>`），`TileCache::get_latest_for_page` 优先复用最高分辨率已渲染页缓冲，彻底消除 `hayro` 重复光栅化；
+  - 框选松手瞬间在主线程执行 `crop_rgba_raw`（行级 `memcpy` + `BLAKE3` 内容寻址），原始 `Arc<[u8]>` 直通 `ColorImage::from_rgba_unmultiplied` 上传 GPU 显存（零 PNG 编解码往返），乐观同帧建卡出图；
+  - 后台独立 `gloss-doc-blob-persist` 线程以 `CompressionType::Fast` + `FilterType::NoFilter` 异步原子落盘 `<hash>.png`，正常退出与切换工作区时依次 `flush_blobs()` + `storage.flush()` 排空防丢数，并通过 `tracing::debug!` 记录微秒级耗时。
 
 ```text
 [UI 主线程 (winit + wgpu + egui)]
