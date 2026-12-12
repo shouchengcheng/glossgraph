@@ -516,7 +516,9 @@ impl eframe::App for GlossDesktopApp {
             }
         }
 
-        if self.controller.has_pending_background_work()
+        if self.local.split_anim.is_some() {
+            ctx.request_repaint();
+        } else if self.controller.has_pending_background_work()
             || self.local.focus_pulse.is_some()
             || self.local.camera_focus_target.is_some()
             || self.local.node_focus_pulse.is_some()
@@ -527,6 +529,8 @@ impl eframe::App for GlossDesktopApp {
             || self.controller.scroll_to_target.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.local.pending_key_prefix.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
     }
 

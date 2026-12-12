@@ -1,66 +1,74 @@
-//! Centered floating shortcut & feature cheat-sheet overlay (`F1` / `Shift+?`).
+//! Centered floating shortcut & feature cheat-sheet overlay (`C-h ?` / `F1`).
 
 use crate::theme;
 use crate::view_model::{clamp_to_viewport, UiLocalState, VIEWPORT_CLAMP_MARGIN};
 
-const READER_ITEMS: &[(&str, &str)] = &[
-    ("拖拽框选 PDF", "弹出就地摘录浮层（高亮 / 下划线 / 截图）"),
-    ("H / U / R", "选区后一键高亮、下划线或区域截图"),
-    ("[ / ] 或 PgUp / PgDn", "上一页 / 下一页"),
-    ("Home / End", "快速跳转至文档首页 / 末页"),
-    ("Ctrl/Cmd + 滚轮", "平滑缩放 PDF 页面"),
-    ("拖拽截图框 8 控制柄", "实时调整区域截图范围并异步重裁"),
-    ("点击已选截图框色点", "5 色双向同步 PDF 边框与脑图卡片"),
+const GLOBAL_ITEMS: &[(&str, &str)] = &[
+    ("M-x（兼容 Ctrl/Cmd+K）", "打开 / 关闭命令与卡片快搜面板"),
+    (
+        "C-g（兼容 Esc）",
+        "万能取消（前缀 / 浮层 / 选区 / 专注模式）",
+    ),
+    ("C-/（兼容 Ctrl/Cmd+Z）", "撤销（支持彻底删除原子撤销）"),
+    ("C-S-/（兼容 Ctrl/Cmd+Shift+Z）", "重做"),
+    ("C-h ? / F1", "打开 / 关闭本快捷键速查面板"),
 ];
 
-const LINK_COLOR_ITEMS: &[(&str, &str)] = &[
-    ("1 ~ 5", "为选中卡片设置 5 组语义色（同步 PDF 批注）"),
-    ("Shift + 拖拽节点", "拖至目标节点松手，合并卡片与原文锚点"),
-    ("Alt + 拖拽节点", "拖至另一节点松手，建立跨分支双向链接"),
-    ("Ctrl/Cmd + L", "切换脑图跨分支双链虚线显隐"),
-    ("点击双链虚线", "平滑居中跳转至关联的另一端节点"),
-    ("Cmd/Ctrl + K → Shift+Enter", "在命令面板中快速建立双向链接"),
+const WINDOW_VIEW_ITEMS: &[(&str, &str)] = &[
+    ("C-x 1", "当前焦点面板（文档或脑图）动画全屏"),
+    ("C-x 2 / C-x 3", "动画恢复左右分栏"),
+    ("C-x o", "切换文档 / 脑图焦点（全屏态自动切回分栏）"),
+    ("C-x 0", "切换右侧检查器显示 / 隐藏"),
+    ("M-1 / M-2 / M-3", "动画直达 全屏文档 / 左右分栏 / 全屏脑图"),
+];
+
+const DOCUMENT_ITEMS: &[(&str, &str)] = &[
+    ("C-x C-f", "导入文档至当前工作文件夹"),
+    ("C-x b", "打开命令面板快速切换文档"),
+    ("C-x k", "关闭当前文档标签并释放 CPU/GPU 内存"),
+    ("C-x → / C-x ←", "切换下一个 / 上一个已打开文档标签"),
+    ("Ctrl/Cmd + 1 ~ 9", "直达第 1 ~ 9 个已打开文档标签"),
+    ("H / U / R", "选区后一键高亮、下划线或区域截图"),
+];
+
+const NAVIGATION_ITEMS: &[(&str, &str)] = &[
+    ("C-v / M-v", "文档下一页 / 上一页（兼容 PgDn / PgUp）"),
+    ("M-< / M->", "文档首页 / 末页（兼容 Home / End）"),
+    (
+        "C-n / C-p / C-f / C-b",
+        "命令面板上下选择 / 脑图节点下、上、右、左漫游",
+    ),
+    ("方向键 ↑ ↓ ← →", "在可见脑图节点间切换焦点"),
+    ("C-l", "脑图一键居中适图"),
+    ("Ctrl/Cmd + 0", "文档适宽 100% & 脑图自适应全图"),
 ];
 
 const MINDMAP_ITEMS: &[(&str, &str)] = &[
     (
-        "左键拖拽节点",
-        "自由调整节点坐标（修改父子关系请使用微胶囊「重挂」「脱离」或快捷键）",
+        "C-c g",
+        "双向回溯（文档选中摘录框 -> 定位脑图；脑图卡片 -> 回溯原文）",
     ),
-    ("Ctrl/Cmd + Shift + N", "一键显隐所有脑图卡片批注框"),
-    (
-        "空白处左键框选 / Shift+点击",
-        "框选或加选多个节点，批量成组/改色/移出",
-    ),
+    ("C-c f", "切换当前分支专注模式（Hoist）"),
+    ("C-c l", "切换跨分支双链虚线显隐"),
+    ("C-c a", "切换全局脑图卡片批注小框显隐"),
+    ("C-c r", "脑图自适应包围盒自动排版"),
+    ("C-c k", "从脑图移出当前选中节点（Shift+Delete 级联移出）"),
     ("Tab / Enter / F2", "新建子节点 / 新建同级节点 / 就地重命名"),
-    ("Space（短按 / 按住拖拽）", "折叠展开子树 / 平移画布"),
-    ("Ctrl/Cmd + G", "将选中节点收纳为新分组"),
-    (
-        "Ctrl/Cmd + Shift + F / D",
-        "专注当前分支子树 / 脱离为根节点",
-    ),
-    (
-        "Delete / Shift+Delete",
-        "移出节点（保留卡片）/ 级联移出子树",
-    ),
+    ("1 ~ 5 / Space", "设置 5 组语义色 / 短按折叠展开子树"),
 ];
 
-const GLOBAL_ITEMS: &[(&str, &str)] = &[
-    ("Ctrl/Cmd + O", "导入 / 打开本地文档"),
-    ("Ctrl + Tab / Shift+Tab", "顺 / 逆序循环切换已打开文档标签"),
-    ("Ctrl/Cmd + 1 ~ 9", "快速切换第 1 ~ 9 个已打开文档标签"),
-    ("Ctrl/Cmd + W", "关闭当前文档标签并立即释放内存缓存"),
-    ("Ctrl/Cmd + K", "打开命令与文档/卡片模糊快搜面板"),
-    ("Ctrl/Cmd + I", "展开/收起右侧「文档 / 卡片 / 详情」抽屉"),
-    ("G", "从当前卡片/节点一键回溯原文页帧"),
-    ("方向键 ↑ ↓ ← →", "在可见脑图节点间切换焦点"),
-    ("Ctrl/Cmd + 0", "文档适宽 & 脑图自适应全图"),
+const MOUSE_ITEMS: &[(&str, &str)] = &[
     (
-        "Ctrl/Cmd + Z / Shift+Z",
-        "撤销 / 重做（支持彻底删除原子撤销）",
+        "拖拽框选 PDF",
+        "弹出就地摘录浮层（全屏文档摘录自动回弹分栏）",
     ),
-    ("F1 或 Shift + ?", "打开/关闭本快捷键速查面板"),
-    ("Esc", "逐层关闭浮层、退出专注或取消编辑"),
+    ("拖拽截图框 8 控制柄", "实时调整区域截图范围并异步重裁"),
+    ("Ctrl/Cmd + 滚轮", "平滑缩放 PDF 页面或脑图画布"),
+    ("Space + 拖拽", "平移脑图画布"),
+    ("空白处框选 / Shift+点击", "框选或加选多个脑图节点"),
+    ("Shift + 拖拽节点", "拖至目标节点松手，合并卡片与原文锚点"),
+    ("Alt + 拖拽节点", "拖至另一节点松手，建立跨分支双向链接"),
+    ("双击中缝分割线", "恢复 50% / 50% 对称分栏"),
 ];
 
 fn render_group(ui: &mut egui::Ui, title: &str, items: &[(&str, &str)]) {
@@ -103,11 +111,11 @@ pub fn render_help_overlay(ctx: &egui::Context, local: &mut UiLocalState) {
 
     let viewport = ctx.content_rect();
     let safe_viewport = clamp_to_viewport(viewport, viewport, VIEWPORT_CLAMP_MARGIN);
-    let target_w = (safe_viewport.width() - theme::SPACE_XL).clamp(320.0, 760.0);
+    let target_w = (safe_viewport.width() - theme::SPACE_XL).clamp(320.0, 780.0);
     let area_id = egui::Id::unique("gloss_help_overlay");
     let est_h = ctx
         .memory(|m| m.area_rect(area_id))
-        .map_or(520.0, |r| r.height())
+        .map_or(540.0, |r| r.height())
         .min(safe_viewport.height());
 
     let desired = egui::Rect::from_min_size(
@@ -131,7 +139,7 @@ pub fn render_help_overlay(ctx: &egui::Context, local: &mut UiLocalState) {
 
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("快捷键与功能说明")
+                            egui::RichText::new("Emacs 风格快捷键与功能说明")
                                 .size(theme::FONT_TITLE)
                                 .color(theme::TEXT_PRIMARY)
                                 .strong(),
@@ -139,13 +147,13 @@ pub fn render_help_overlay(ctx: &egui::Context, local: &mut UiLocalState) {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .small_button("×")
-                                .on_hover_text("关闭说明面板 (Esc)")
+                                .on_hover_text("关闭说明面板 (C-g / Esc)")
                                 .clicked()
                             {
                                 local.help_overlay_open = false;
                             }
                             ui.label(
-                                egui::RichText::new("按 Esc 或点击外部关闭")
+                                egui::RichText::new("按 C-g / Esc 或点击外部关闭")
                                     .size(theme::FONT_CAPTION)
                                     .color(theme::TEXT_TERTIARY),
                             );
@@ -159,30 +167,39 @@ pub fn render_help_overlay(ctx: &egui::Context, local: &mut UiLocalState) {
                     let max_scroll_h = (safe_viewport.height() - 96.0).clamp(160.0, 560.0);
                     egui::ScrollArea::vertical()
                         .id_salt("gloss_help_overlay_scroll")
+                        .auto_shrink([false, false])
                         .max_height(max_scroll_h)
                         .show(ui, |ui| {
                             let use_two_cols = ui.available_width() >= 520.0;
                             if use_two_cols {
                                 ui.columns(2, |cols| {
                                     cols[0].vertical(|ui| {
-                                        render_group(ui, "文档阅读与摘录", READER_ITEMS);
+                                        render_group(ui, "全局", GLOBAL_ITEMS);
                                         ui.add_space(theme::SPACE_SM);
-                                        render_group(ui, "卡片合并、颜色与双链", LINK_COLOR_ITEMS);
+                                        render_group(ui, "窗口与视图", WINDOW_VIEW_ITEMS);
+                                        ui.add_space(theme::SPACE_SM);
+                                        render_group(ui, "文档", DOCUMENT_ITEMS);
                                     });
                                     cols[1].vertical(|ui| {
-                                        render_group(ui, "脑图操作与多选", MINDMAP_ITEMS);
+                                        render_group(ui, "导航", NAVIGATION_ITEMS);
                                         ui.add_space(theme::SPACE_SM);
-                                        render_group(ui, "导航与全局", GLOBAL_ITEMS);
+                                        render_group(ui, "脑图", MINDMAP_ITEMS);
+                                        ui.add_space(theme::SPACE_SM);
+                                        render_group(ui, "鼠标交互", MOUSE_ITEMS);
                                     });
                                 });
                             } else {
-                                render_group(ui, "文档阅读与摘录", READER_ITEMS);
+                                render_group(ui, "全局", GLOBAL_ITEMS);
                                 ui.add_space(theme::SPACE_SM);
-                                render_group(ui, "脑图操作与多选", MINDMAP_ITEMS);
+                                render_group(ui, "窗口与视图", WINDOW_VIEW_ITEMS);
                                 ui.add_space(theme::SPACE_SM);
-                                render_group(ui, "卡片合并、颜色与双链", LINK_COLOR_ITEMS);
+                                render_group(ui, "文档", DOCUMENT_ITEMS);
                                 ui.add_space(theme::SPACE_SM);
-                                render_group(ui, "导航与全局", GLOBAL_ITEMS);
+                                render_group(ui, "导航", NAVIGATION_ITEMS);
+                                ui.add_space(theme::SPACE_SM);
+                                render_group(ui, "脑图", MINDMAP_ITEMS);
+                                ui.add_space(theme::SPACE_SM);
+                                render_group(ui, "鼠标交互", MOUSE_ITEMS);
                             }
                         });
                 });

@@ -1,29 +1,110 @@
-//! Centralized single-hand PC keyboard shortcut parser with IME/text-input focus guard.
+//! Centralized Emacs-style PC keyboard shortcut parser with prefix-key state machine and IME/text-input focus guard.
 
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use gloss_core::{AnnotationColor, AnnotationStyle, CardId, MindMapNodeId};
 use gloss_graph::NavDirection;
 
 use crate::mindmap_pane::{NODE_HEIGHT, NODE_WIDTH};
-use crate::view_model::{world_to_screen, UiIntent, UiLocalState, UiViewModel};
+use crate::view_model::{
+    world_to_screen, KeyPrefix, PendingKeyPrefix, UiIntent, UiLocalState, UiViewModel,
+    WorkspaceFocusPane, WorkspaceLayoutMode, KEY_PREFIX_TIMEOUT_MS,
+};
+
+fn cycle_open_doc_tab(vm: &UiViewModel<'_>, prev: bool, intents: &mut Vec<UiIntent>) {
+    if vm.open_doc_tabs.is_empty() {
+        return;
+    }
+    let len = vm.open_doc_tabs.len();
+    let current_idx = vm
+        .active_doc_id
+        .and_then(|aid| vm.open_doc_tabs.iter().position(|&id| id == aid));
+    let target_idx = if prev {
+        current_idx.map_or(len - 1, |i| (i + len - 1) % len)
+    } else {
+        current_idx.map_or(0, |i| (i + 1) % len)
+    };
+    intents.push(UiIntent::SelectDocument(vm.open_doc_tabs[target_idx]));
+}
+
+fn candidate_source_card_id(
+    vm: &UiViewModel<'_>,
+    valid_selected_node: Option<MindMapNodeId>,
+) -> Option<CardId> {
+    let candidate = vm.selected_card_id.or_else(|| {
+        valid_selected_node
+            .and_then(|nid| vm.snapshot.mindmap_nodes.get(&nid))
+            .map(|n| n.card_id)
+    })?;
+    vm.snapshot
+        .cards
+        .get(&candidate)
+        .filter(|c| c.anchor_id.is_some())
+        .map(|c| c.id)
+}
+
+fn toggle_hoist(local: &mut UiLocalState, valid_selected_node: Option<MindMapNodeId>) {
+    if let Some(node_id) = valid_selected_node {
+        if local.hoist_root_node_id == Some(node_id) {
+            local.hoist_root_node_id = None;
+        } else {
+            local.hoist_root_node_id = Some(node_id);
+        }
+        local.pending_fit_to_view = true;
+    } else if local.hoist_root_node_id.is_some() {
+        local.hoist_root_node_id = None;
+        local.pending_fit_to_view = true;
+    }
+}
+
+fn remove_selected_nodes(
+    valid_selected_node: Option<MindMapNodeId>,
+    valid_multi_nodes: Vec<MindMapNodeId>,
+    cascade: bool,
+    intents: &mut Vec<UiIntent>,
+) {
+    if valid_multi_nodes.len() >= 2 {
+        intents.push(UiIntent::BatchRemoveMindMapNodes {
+            node_ids: valid_multi_nodes,
+            cascade,
+        });
+    } else if let Some(node_id) = valid_selected_node {
+        intents.push(UiIntent::RemoveMindMapNode {
+            node_id,
+            reparent_children: !cascade,
+        });
+    }
+}
 
 /// Processes global workspace keyboard shortcuts and emits pure [`UiIntent`]s or local view updates.
 ///
-/// When any text input or inline node title editor has keyboard focus, only `Esc`
-/// (layered cancel) and `Cmd/Ctrl + K` (toggle command palette) are intercepted; all other
+/// When any text input or inline node title editor has keyboard focus, only `C-g` / `Esc`
+/// (universal cancel) and `M-x` / `Cmd+K` (toggle command palette) are intercepted; all other
 /// shortcuts yield cleanly to Chinese IME / Markdown input.
+#[allow(clippy::too_many_lines)]
 pub fn process_global_shortcuts(
     ctx: &egui::Context,
     vm: &UiViewModel<'_>,
     local: &mut UiLocalState,
     intents: &mut Vec<UiIntent>,
 ) {
+    let now = Instant::now();
+    if let Some(pending) = local.pending_key_prefix {
+        if now
+            .saturating_duration_since(pending.started_at)
+            .as_millis()
+            >= u128::from(KEY_PREFIX_TIMEOUT_MS)
+        {
+            local.pending_key_prefix = None;
+        }
+    }
+
     let wants_text_input = ctx.egui_wants_keyboard_input() || local.inline_edit_node_id.is_some();
 
-    let (escape, cmd_k) = ctx.input(|i| {
-        let mut esc = false;
-        let mut k = false;
+    let (cancel_pressed, toggle_palette) = ctx.input(|i| {
+        let mut cancel = false;
+        let mut palette = false;
         for event in &i.events {
             if let egui::Event::Key {
                 key,
@@ -33,18 +114,24 @@ pub fn process_global_shortcuts(
             } = event
             {
                 let m = *modifiers | i.modifiers;
-                if *key == egui::Key::Escape {
-                    esc = true;
+                let ctrl_only = (m.ctrl || m.command) && !m.alt && !m.shift;
+                let alt_only = m.alt && !m.ctrl && !m.command && !m.shift;
+                if *key == egui::Key::Escape || (*key == egui::Key::G && ctrl_only) {
+                    cancel = true;
                 }
-                if *key == egui::Key::K && m.command && !m.alt {
-                    k = true;
+                if (*key == egui::Key::X && alt_only) || (*key == egui::Key::K && ctrl_only) {
+                    palette = true;
                 }
             }
         }
-        (esc, k)
+        (cancel, palette)
     });
 
-    if escape {
+    if cancel_pressed {
+        if local.pending_key_prefix.is_some() {
+            local.pending_key_prefix = None;
+            return;
+        }
         if local.help_overlay_open {
             local.help_overlay_open = false;
         } else if local.pending_delete_doc_id.is_some() {
@@ -73,7 +160,8 @@ pub fn process_global_shortcuts(
         return;
     }
 
-    if cmd_k {
+    if toggle_palette {
+        local.pending_key_prefix = None;
         local.command_palette_open = !local.command_palette_open;
         if local.command_palette_open {
             local.command_palette_query.clear();
@@ -82,36 +170,191 @@ pub fn process_global_shortcuts(
         return;
     }
 
-    if !wants_text_input && !local.command_palette_open && !local.doc_library_open {
-        let toggle_help = ctx.input(|i| {
-            i.events.iter().any(|ev| match ev {
+    if wants_text_input || local.command_palette_open || local.doc_library_open {
+        return;
+    }
+
+    let valid_selected_node = vm
+        .selected_node_id
+        .filter(|id| vm.snapshot.mindmap_nodes.contains_key(id));
+
+    let valid_multi_nodes: Vec<MindMapNodeId> = local
+        .selected_node_ids
+        .iter()
+        .copied()
+        .filter(|id| vm.snapshot.mindmap_nodes.contains_key(id))
+        .collect();
+
+    // Handle second key of an active Emacs prefix chord (C-x / C-c / C-h)
+    if let Some(pending) = local.pending_key_prefix {
+        let next_key = ctx.input(|i| {
+            i.events.iter().find_map(|ev| match ev {
                 egui::Event::Key {
                     key,
                     pressed: true,
                     modifiers,
                     ..
-                } => {
-                    let m = *modifiers | i.modifiers;
-                    let no_mods = !m.command && !m.alt && !m.ctrl && !m.shift;
-                    let shift_only = m.shift && !m.command && !m.alt && !m.ctrl;
-                    (*key == egui::Key::F1 && no_mods)
-                        || ((*key == egui::Key::Questionmark || *key == egui::Key::Slash)
-                            && shift_only)
-                }
-                _ => false,
+                } => Some((*key, *modifiers | i.modifiers)),
+                _ => None,
             })
         });
-        if toggle_help {
-            local.help_overlay_open = !local.help_overlay_open;
+        if let Some((key, m)) = next_key {
+            local.pending_key_prefix = None;
+            let no_mods = !m.command && !m.alt && !m.ctrl && !m.shift;
+            let ctrl_only = (m.ctrl || m.command) && !m.alt && !m.shift;
+            let shift_only = m.shift && !m.command && !m.alt && !m.ctrl;
+            match pending.prefix {
+                KeyPrefix::CtrlX => match key {
+                    egui::Key::Num1 if no_mods => {
+                        let target = match local.active_focus_pane {
+                            WorkspaceFocusPane::Document => WorkspaceLayoutMode::DocumentOnly,
+                            WorkspaceFocusPane::MindMap => WorkspaceLayoutMode::MindMapOnly,
+                        };
+                        local.transition_layout_mode(target, now);
+                    }
+                    egui::Key::Num2 | egui::Key::Num3 if no_mods => {
+                        local.transition_layout_mode(WorkspaceLayoutMode::Split, now);
+                    }
+                    egui::Key::O if no_mods => {
+                        local.active_focus_pane = match local.active_focus_pane {
+                            WorkspaceFocusPane::Document => WorkspaceFocusPane::MindMap,
+                            WorkspaceFocusPane::MindMap => WorkspaceFocusPane::Document,
+                        };
+                        if local.layout_mode != WorkspaceLayoutMode::Split {
+                            local.transition_layout_mode(WorkspaceLayoutMode::Split, now);
+                        }
+                    }
+                    egui::Key::Num0 if no_mods => {
+                        local.inspector_open = !local.inspector_open;
+                    }
+                    egui::Key::F if ctrl_only => {
+                        intents.push(UiIntent::RequestOpenDocumentDialog);
+                    }
+                    egui::Key::B if no_mods => {
+                        local.command_palette_open = true;
+                        local.command_palette_query.clear();
+                        local.command_palette_selected_idx = 0;
+                    }
+                    egui::Key::K if no_mods => {
+                        if let Some(doc_id) = vm.active_doc_id {
+                            intents.push(UiIntent::CloseDocumentTab(doc_id));
+                        }
+                    }
+                    egui::Key::ArrowRight if no_mods => {
+                        cycle_open_doc_tab(vm, false, intents);
+                    }
+                    egui::Key::ArrowLeft if no_mods => {
+                        cycle_open_doc_tab(vm, true, intents);
+                    }
+                    _ => {}
+                },
+                KeyPrefix::CtrlC => match key {
+                    egui::Key::G if no_mods => {
+                        if local.active_focus_pane == WorkspaceFocusPane::Document {
+                            if let Some(anchor_id) = local.selected_anchor_id {
+                                intents.push(UiIntent::LocateAnchorInMindMap { anchor_id });
+                            } else if let Some(card_id) =
+                                candidate_source_card_id(vm, valid_selected_node)
+                            {
+                                intents.push(UiIntent::JumpToCardSource { card_id });
+                            }
+                        } else if let Some(card_id) =
+                            candidate_source_card_id(vm, valid_selected_node)
+                        {
+                            intents.push(UiIntent::JumpToCardSource { card_id });
+                        } else if let Some(anchor_id) = local.selected_anchor_id {
+                            intents.push(UiIntent::LocateAnchorInMindMap { anchor_id });
+                        }
+                    }
+                    egui::Key::F if no_mods => {
+                        toggle_hoist(local, valid_selected_node);
+                    }
+                    egui::Key::L if no_mods => {
+                        local.show_mindmap_links = !local.show_mindmap_links;
+                    }
+                    egui::Key::A if no_mods => {
+                        local.show_node_notes = !local.show_node_notes;
+                    }
+                    egui::Key::R if no_mods => {
+                        intents.push(UiIntent::AutoLayoutMindMap);
+                    }
+                    egui::Key::K if no_mods || shift_only => {
+                        remove_selected_nodes(
+                            valid_selected_node,
+                            valid_multi_nodes,
+                            m.shift,
+                            intents,
+                        );
+                    }
+                    _ => {}
+                },
+                KeyPrefix::CtrlH => {
+                    let is_question =
+                        (key == egui::Key::Questionmark && !m.ctrl && !m.command && !m.alt)
+                            || (key == egui::Key::Slash && shift_only);
+                    if is_question {
+                        local.help_overlay_open = !local.help_overlay_open;
+                    }
+                }
+            }
             return;
         }
+        return;
     }
 
-    if wants_text_input
-        || local.command_palette_open
-        || local.help_overlay_open
-        || local.doc_library_open
-    {
+    // Check F1 / Shift+? help toggle and C-h prefix (works even when help overlay is open)
+    let (toggle_help, entered_prefix) = ctx.input(|i| {
+        let mut help = false;
+        let mut prefix: Option<KeyPrefix> = None;
+        for ev in &i.events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = ev
+            {
+                let m = *modifiers | i.modifiers;
+                let no_mods = !m.command && !m.alt && !m.ctrl && !m.shift;
+                let shift_only = m.shift && !m.command && !m.alt && !m.ctrl;
+                let ctrl_only = (m.ctrl || m.command) && !m.alt && !m.shift;
+                if (*key == egui::Key::F1 && no_mods)
+                    || ((*key == egui::Key::Questionmark || *key == egui::Key::Slash) && shift_only)
+                {
+                    help = true;
+                } else if ctrl_only {
+                    match *key {
+                        egui::Key::X => prefix = Some(KeyPrefix::CtrlX),
+                        egui::Key::C => prefix = Some(KeyPrefix::CtrlC),
+                        egui::Key::H => prefix = Some(KeyPrefix::CtrlH),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        (help, prefix)
+    });
+
+    if toggle_help {
+        local.help_overlay_open = !local.help_overlay_open;
+        return;
+    }
+
+    if local.help_overlay_open {
+        if entered_prefix == Some(KeyPrefix::CtrlH) {
+            local.pending_key_prefix = Some(PendingKeyPrefix {
+                prefix: KeyPrefix::CtrlH,
+                started_at: now,
+            });
+        }
+        return;
+    }
+
+    if let Some(prefix) = entered_prefix {
+        local.pending_key_prefix = Some(PendingKeyPrefix {
+            prefix,
+            started_at: now,
+        });
         return;
     }
 
@@ -133,6 +376,8 @@ pub fn process_global_shortcuts(
             let cmd_shift = m.command && m.shift && !m.alt;
             let ctrl_or_cmd_only = (m.ctrl || m.command) && !m.shift && !m.alt;
             let ctrl_or_cmd_shift = (m.ctrl || m.command) && m.shift && !m.alt;
+            let alt_only = m.alt && !m.ctrl && !m.command && !m.shift;
+            let alt_shift = m.alt && m.shift && !m.ctrl && !m.command;
             let no_mods = !m.command && !m.alt && !m.ctrl && !m.shift;
 
             if *key == egui::Key::Space {
@@ -149,11 +394,33 @@ pub fn process_global_shortcuts(
             }
 
             match *key {
+                // Emacs direct bindings
+                egui::Key::Slash if ctrl_or_cmd_shift => snap.cmd_redo = true,
+                egui::Key::Questionmark if (m.ctrl || m.command) && !m.alt => snap.cmd_redo = true,
+                egui::Key::Slash if ctrl_or_cmd_only => snap.cmd_undo = true,
+                egui::Key::Num1 if alt_only => {
+                    snap.layout_mode_target = Some(WorkspaceLayoutMode::DocumentOnly);
+                }
+                egui::Key::Num2 if alt_only => {
+                    snap.layout_mode_target = Some(WorkspaceLayoutMode::Split);
+                }
+                egui::Key::Num3 if alt_only => {
+                    snap.layout_mode_target = Some(WorkspaceLayoutMode::MindMapOnly);
+                }
+                egui::Key::V if ctrl_or_cmd_only => snap.next_page = true,
+                egui::Key::V if alt_only => snap.prev_page = true,
+                egui::Key::Comma if alt_shift => snap.first_page = true,
+                egui::Key::Period if alt_shift => snap.last_page = true,
+                egui::Key::N if ctrl_or_cmd_only => snap.nav_dir = Some(NavDirection::Down),
+                egui::Key::P if ctrl_or_cmd_only => snap.nav_dir = Some(NavDirection::Up),
+                egui::Key::F if ctrl_or_cmd_only => snap.nav_dir = Some(NavDirection::Right),
+                egui::Key::B if ctrl_or_cmd_only => snap.nav_dir = Some(NavDirection::Left),
+                egui::Key::L if ctrl_or_cmd_only => snap.fit_mindmap_only = true,
+                // Preserved non-conflicting shortcuts
                 egui::Key::I if cmd_only => snap.cmd_i = true,
                 egui::Key::O if cmd_only => snap.cmd_o = true,
                 egui::Key::W if cmd_only => snap.cmd_w = true,
-                egui::Key::G if cmd_only => snap.cmd_g = true,
-                egui::Key::L if cmd_only => snap.cmd_l = true,
+                egui::Key::G if cmd_shift => snap.cmd_group = true,
                 egui::Key::F if cmd_shift => snap.cmd_shift_f = true,
                 egui::Key::D if cmd_shift => snap.cmd_shift_d = true,
                 egui::Key::N if cmd_shift => snap.cmd_shift_n = true,
@@ -202,6 +469,10 @@ pub fn process_global_shortcuts(
         snap
     });
 
+    if let Some(target_mode) = snapshot.layout_mode_target {
+        local.transition_layout_mode(target_mode, now);
+    }
+
     if snapshot.cmd_i {
         local.inspector_open = !local.inspector_open;
     }
@@ -214,6 +485,11 @@ pub fn process_global_shortcuts(
         }
     } else if snapshot.cmd_undo && vm.can_undo {
         intents.push(UiIntent::Undo);
+    }
+
+    if snapshot.fit_mindmap_only {
+        local.pending_fit_to_view = true;
+        local.camera_focus_target = None;
     }
 
     if snapshot.cmd_fit_view {
@@ -231,17 +507,8 @@ pub fn process_global_shortcuts(
         }
     }
 
-    if (snapshot.tab_next || snapshot.tab_prev) && !vm.open_doc_tabs.is_empty() {
-        let len = vm.open_doc_tabs.len();
-        let current_idx = vm
-            .active_doc_id
-            .and_then(|aid| vm.open_doc_tabs.iter().position(|&id| id == aid));
-        let target_idx = if snapshot.tab_prev {
-            current_idx.map_or(len - 1, |i| (i + len - 1) % len)
-        } else {
-            current_idx.map_or(0, |i| (i + 1) % len)
-        };
-        intents.push(UiIntent::SelectDocument(vm.open_doc_tabs[target_idx]));
+    if snapshot.tab_next || snapshot.tab_prev {
+        cycle_open_doc_tab(vm, snapshot.tab_prev, intents);
     }
 
     if let Some(tab_idx) = snapshot.cmd_tab_index {
@@ -252,10 +519,6 @@ pub fn process_global_shortcuts(
             local.canvas_zoom = 1.0;
             local.camera_focus_target = None;
         }
-    }
-
-    if snapshot.cmd_l {
-        local.show_mindmap_links = !local.show_mindmap_links;
     }
 
     if snapshot.cmd_shift_n {
@@ -320,17 +583,6 @@ pub fn process_global_shortcuts(
         }
     }
 
-    let valid_selected_node = vm
-        .selected_node_id
-        .filter(|id| vm.snapshot.mindmap_nodes.contains_key(id));
-
-    let valid_multi_nodes: Vec<MindMapNodeId> = local
-        .selected_node_ids
-        .iter()
-        .copied()
-        .filter(|id| vm.snapshot.mindmap_nodes.contains_key(id))
-        .collect();
-
     // Space short-press tap toggles collapse; Space + Drag pans without toggling
     if snapshot.space_pressed {
         local.space_pressed_for_tap = true;
@@ -346,7 +598,7 @@ pub fn process_global_shortcuts(
         local.space_dragged = false;
     }
 
-    if snapshot.cmd_g {
+    if snapshot.cmd_group {
         let group_nodes = if !valid_multi_nodes.is_empty() {
             valid_multi_nodes.clone()
         } else if let Some(node_id) = valid_selected_node {
@@ -363,17 +615,7 @@ pub fn process_global_shortcuts(
     }
 
     if snapshot.cmd_shift_f {
-        if let Some(node_id) = valid_selected_node {
-            if local.hoist_root_node_id == Some(node_id) {
-                local.hoist_root_node_id = None;
-            } else {
-                local.hoist_root_node_id = Some(node_id);
-            }
-            local.pending_fit_to_view = true;
-        } else if local.hoist_root_node_id.is_some() {
-            local.hoist_root_node_id = None;
-            local.pending_fit_to_view = true;
-        }
+        toggle_hoist(local, valid_selected_node);
     }
 
     if snapshot.cmd_shift_d {
@@ -481,34 +723,17 @@ pub fn process_global_shortcuts(
     }
 
     if snapshot.key_delete {
-        if valid_multi_nodes.len() >= 2 {
-            intents.push(UiIntent::BatchRemoveMindMapNodes {
-                node_ids: valid_multi_nodes,
-                cascade: snapshot.shift_held,
-            });
-        } else if let Some(node_id) = valid_selected_node {
-            intents.push(UiIntent::RemoveMindMapNode {
-                node_id,
-                reparent_children: !snapshot.shift_held,
-            });
-        }
+        remove_selected_nodes(
+            valid_selected_node,
+            valid_multi_nodes,
+            snapshot.shift_held,
+            intents,
+        );
     }
 
     if snapshot.key_g {
-        let candidate_card = vm.selected_card_id.or_else(|| {
-            valid_selected_node
-                .and_then(|nid| vm.snapshot.mindmap_nodes.get(&nid))
-                .map(|n| n.card_id)
-        });
-        if let Some(card_id) = candidate_card {
-            if vm
-                .snapshot
-                .cards
-                .get(&card_id)
-                .is_some_and(|c| c.anchor_id.is_some())
-            {
-                intents.push(UiIntent::JumpToCardSource { card_id });
-            }
+        if let Some(card_id) = candidate_source_card_id(vm, valid_selected_node) {
+            intents.push(UiIntent::JumpToCardSource { card_id });
         }
     }
 }
@@ -516,11 +741,12 @@ pub fn process_global_shortcuts(
 #[derive(Default)]
 #[allow(clippy::struct_excessive_bools)]
 struct ShortcutSnapshot {
+    layout_mode_target: Option<WorkspaceLayoutMode>,
+    fit_mindmap_only: bool,
     cmd_i: bool,
     cmd_o: bool,
     cmd_w: bool,
-    cmd_g: bool,
-    cmd_l: bool,
+    cmd_group: bool,
     cmd_shift_f: bool,
     cmd_shift_d: bool,
     cmd_shift_n: bool,
@@ -1024,12 +1250,15 @@ mod tests {
                 if card_ids.len() == 2 && card_ids.contains(&root_card) && card_ids.contains(&child_a_card)
         )));
 
-        // Ctrl+G groups selected nodes
+        // Ctrl+Shift+G groups selected nodes (C-g is reserved for Emacs universal cancel)
         let group_intents = run_shortcut_frame(
             &ctx,
             &vm,
             &mut local,
-            vec![key_event(egui::Key::G, egui::Modifiers::COMMAND)],
+            vec![key_event(
+                egui::Key::G,
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            )],
             false,
         );
         assert!(group_intents.iter().any(|i| matches!(
@@ -1062,13 +1291,30 @@ mod tests {
             UiIntent::BatchRemoveMindMapNodes { node_ids, cascade: true } if node_ids.len() == 2
         )));
 
-        // Ctrl+L toggles dashed links; Ctrl+Shift+F toggles hoist; Ctrl+Shift+D detaches
+        // C-c l toggles dashed links; C-l fits mind map; Ctrl+Shift+F toggles hoist; Ctrl+Shift+D detaches
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::C, egui::Modifiers::CTRL)],
+            false,
+        );
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::L, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(!local.show_mindmap_links);
+
+        local.pending_fit_to_view = false;
         let toggle_intents = run_shortcut_frame(
             &ctx,
             &vm,
             &mut local,
             vec![
-                key_event(egui::Key::L, egui::Modifiers::COMMAND),
+                key_event(egui::Key::L, egui::Modifiers::CTRL),
                 key_event(
                     egui::Key::F,
                     egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -1080,7 +1326,6 @@ mod tests {
             ],
             false,
         );
-        assert!(!local.show_mindmap_links);
         assert_eq!(local.hoist_root_node_id, Some(root_node));
         assert!(local.pending_fit_to_view);
         assert!(toggle_intents.contains(&UiIntent::DetachMindMapNode { node_id: root_node }));
@@ -1415,5 +1660,426 @@ mod tests {
             false,
         );
         assert!(end.contains(&UiIntent::SetPage(9)));
+    }
+
+    #[test]
+    fn emacs_prefix_state_machine_handles_cx_cc_ch_timeout_cg_cancel_and_input_guard() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let mut state = WorkspaceState::new();
+        let doc_a = match &state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "论文甲".to_owned(),
+                file_path: "/tmp/a.pdf".to_owned(),
+                relative_path: Some("a.pdf".to_owned()),
+                format: gloss_core::DocumentFormat::Pdf,
+                page_count: 6,
+                fingerprint: DocumentFingerprint {
+                    file_size: 100,
+                    head_tail_blake3: "ha".to_owned(),
+                },
+                now_ms: 1,
+            })
+            .unwrap()[0]
+        {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+        let doc_b = match &state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "论文乙".to_owned(),
+                file_path: "/tmp/b.pdf".to_owned(),
+                relative_path: Some("b.pdf".to_owned()),
+                format: gloss_core::DocumentFormat::Pdf,
+                page_count: 8,
+                fingerprint: DocumentFingerprint {
+                    file_size: 200,
+                    head_tail_blake3: "hb".to_owned(),
+                },
+                now_ms: 2,
+            })
+            .unwrap()[0]
+        {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+        let excerpt_ev = state
+            .apply(Command::CreateTextExcerpt {
+                doc_id: doc_a,
+                page_idx: 2,
+                char_start: 0,
+                char_end: 8,
+                quad_points: vec![NormQuad::from_rect(
+                    NormRect::new(0.1, 0.2, 0.3, 0.05).unwrap(),
+                )],
+                style: AnnotationStyle::Highlight {
+                    color: AnnotationColor::Yellow,
+                },
+                excerpt_text: "Emacs 快捷键".to_owned(),
+                note_markdown: String::new(),
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: None,
+                    x: 0.0,
+                    y: 0.0,
+                }),
+                now_ms: 3,
+            })
+            .unwrap();
+        let anchor_id = match &excerpt_ev[0] {
+            DomainEvent::AnchorCreated(a) => a.id,
+            _ => unreachable!(),
+        };
+        let card_id = match &excerpt_ev[1] {
+            DomainEvent::CardCreated(c) => c.id,
+            _ => unreachable!(),
+        };
+        let node_id = match &excerpt_ev[2] {
+            DomainEvent::MindMapNodeCreated(n) => n.id,
+            _ => unreachable!(),
+        };
+
+        let open_tabs = [doc_a, doc_b];
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_a),
+            open_doc_tabs: &open_tabs,
+            active_page_idx: 2,
+            active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &[],
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: Some(anchor_id),
+            selected_card_id: Some(card_id),
+            selected_node_id: Some(node_id),
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: true,
+            can_redo: true,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let mut local = UiLocalState::new();
+
+        // 1. C-x 1 fullscreens focused pane (Document -> DocumentOnly), C-x 2 restores Split
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::X, egui::Modifiers::CTRL)],
+            false,
+        );
+        assert_eq!(
+            local.pending_key_prefix.map(|p| p.prefix),
+            Some(KeyPrefix::CtrlX)
+        );
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Num1, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(local.pending_key_prefix.is_none());
+        assert_eq!(local.layout_mode, WorkspaceLayoutMode::DocumentOnly);
+        assert!(local.split_anim.is_some());
+
+        // C-x o toggles focus pane and bounces back to Split
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::X, egui::Modifiers::CTRL)],
+            false,
+        );
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::O, egui::Modifiers::NONE)],
+            false,
+        );
+        assert_eq!(local.active_focus_pane, WorkspaceFocusPane::MindMap);
+        assert_eq!(local.layout_mode, WorkspaceLayoutMode::Split);
+
+        // C-x 0 toggles inspector, C-x C-f imports doc, C-x k closes tab, C-x ArrowRight cycles tab
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::X, egui::Modifiers::CTRL)],
+            false,
+        );
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Num0, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(local.inspector_open);
+
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::X, egui::Modifiers::CTRL)],
+            false,
+        );
+        let open_intents = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::F, egui::Modifiers::CTRL)],
+            false,
+        );
+        assert!(open_intents.contains(&UiIntent::RequestOpenDocumentDialog));
+
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::X, egui::Modifiers::CTRL)],
+            false,
+        );
+        let next_tab_intents = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::ArrowRight, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(next_tab_intents.contains(&UiIntent::SelectDocument(doc_b)));
+
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::X, egui::Modifiers::CTRL)],
+            false,
+        );
+        let close_tab_intents = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::K, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(close_tab_intents.contains(&UiIntent::CloseDocumentTab(doc_a)));
+
+        // 2. C-c g bidirectional jump: MindMap -> JumpToCardSource; Document with anchor -> LocateAnchorInMindMap
+        local.active_focus_pane = WorkspaceFocusPane::MindMap;
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::C, egui::Modifiers::CTRL)],
+            false,
+        );
+        let jump_src = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::G, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(jump_src.contains(&UiIntent::JumpToCardSource { card_id }));
+
+        local.active_focus_pane = WorkspaceFocusPane::Document;
+        local.selected_anchor_id = Some(anchor_id);
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::C, egui::Modifiers::CTRL)],
+            false,
+        );
+        let locate_mm = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::G, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(locate_mm.contains(&UiIntent::LocateAnchorInMindMap { anchor_id }));
+
+        // C-c r emits AutoLayoutMindMap, C-c a toggles node notes, C-c k removes node
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::C, egui::Modifiers::CTRL)],
+            false,
+        );
+        let layout_intents = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::R, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(layout_intents.contains(&UiIntent::AutoLayoutMindMap));
+
+        assert!(local.show_node_notes);
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::C, egui::Modifiers::CTRL)],
+            false,
+        );
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::A, egui::Modifiers::NONE)],
+            false,
+        );
+        assert!(!local.show_node_notes);
+
+        // 3. C-h ? toggles help overlay open and closed
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::H, egui::Modifiers::CTRL)],
+            false,
+        );
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Questionmark, egui::Modifiers::SHIFT)],
+            false,
+        );
+        assert!(local.help_overlay_open);
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::G, egui::Modifiers::CTRL)],
+            false,
+        );
+        assert!(!local.help_overlay_open);
+
+        // 4. C-g cancels active pending prefix without closing inspector
+        local.inspector_open = true;
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::X, egui::Modifiers::CTRL)],
+            false,
+        );
+        assert!(local.pending_key_prefix.is_some());
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::G, egui::Modifiers::CTRL)],
+            false,
+        );
+        assert!(local.pending_key_prefix.is_none());
+        assert!(
+            local.inspector_open,
+            "C-g on pending prefix must only clear prefix"
+        );
+
+        // 5. Prefix 2000ms timeout auto-expires pending_key_prefix
+        local.pending_key_prefix = Some(PendingKeyPrefix {
+            prefix: KeyPrefix::CtrlX,
+            started_at: Instant::now()
+                .checked_sub(std::time::Duration::from_millis(KEY_PREFIX_TIMEOUT_MS + 50))
+                .unwrap_or_else(Instant::now),
+        });
+        let _ = run_shortcut_frame(&ctx, &vm, &mut local, vec![], false);
+        assert!(local.pending_key_prefix.is_none());
+
+        // 6. Direct Emacs bindings: M-x, C-/, C-S-/, C-v, M-v, M-<, M->, M-1/M-2/M-3
+        let direct_intents = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![
+                key_event(egui::Key::Slash, egui::Modifiers::CTRL),
+                key_event(egui::Key::V, egui::Modifiers::CTRL),
+                key_event(egui::Key::Num3, egui::Modifiers::ALT),
+            ],
+            false,
+        );
+        assert!(direct_intents.contains(&UiIntent::Undo));
+        assert!(direct_intents.contains(&UiIntent::SetPage(3)));
+        assert_eq!(local.layout_mode, WorkspaceLayoutMode::MindMapOnly);
+
+        let redo_and_first = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![
+                key_event(
+                    egui::Key::Slash,
+                    egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                ),
+                key_event(
+                    egui::Key::Comma,
+                    egui::Modifiers::ALT | egui::Modifiers::SHIFT,
+                ),
+            ],
+            false,
+        );
+        assert!(redo_and_first.contains(&UiIntent::Redo));
+        assert!(redo_and_first.contains(&UiIntent::SetPage(0)));
+
+        // 7. Input focus guard: C-x must NOT enter prefix while text input focused, but M-x & C-g work
+        let _ = run_shortcut_frame(&ctx, &vm, &mut local, vec![], true);
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::X, egui::Modifiers::CTRL)],
+            true,
+        );
+        assert!(
+            local.pending_key_prefix.is_none(),
+            "C-x must yield while text input has focus"
+        );
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::X, egui::Modifiers::ALT)],
+            true,
+        );
+        assert!(local.command_palette_open, "M-x must open command palette");
+        let _ = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::G, egui::Modifiers::CTRL)],
+            true,
+        );
+        assert!(
+            !local.command_palette_open,
+            "C-g must close command palette even while input focused"
+        );
     }
 }

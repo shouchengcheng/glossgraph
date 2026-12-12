@@ -587,7 +587,14 @@ fn maybe_sync_visible_pages(
     local: &mut UiLocalState,
     intents: &mut Vec<UiIntent>,
 ) {
-    // During split-divider drag, keep scaling existing GPU textures at 60FPS without re-rasterizing.
+    // During split-divider drag or fullscreen layout transition animation, keep scaling existing
+    // GPU textures at 60FPS without triggering per-frame PDF re-rasterization.
+    if local.split_anim.is_some() {
+        local.last_reader_pane_width = Some(pane_width);
+        local.last_reader_resize_time_secs = None;
+        return;
+    }
+
     if local.is_dragging_divider {
         local.last_reader_pane_width = Some(pane_width);
         local.last_reader_resize_time_secs = None;
@@ -695,7 +702,7 @@ pub fn render_reader_pane(
             ui.add_space(theme::SPACE_SM);
             ui.label(
                 egui::RichText::new(
-                    "选择工作文件夹、按 Ctrl+O 导入文档，或直接拖拽 PDF/图片/MD/TXT/EPUB 至窗口。",
+                    "选择工作文件夹、按 C-x C-f 导入文档，或直接拖拽 PDF/图片/MD/TXT/EPUB 至窗口。",
                 )
                 .size(theme::FONT_BODY)
                 .color(theme::TEXT_SECONDARY),
@@ -705,7 +712,7 @@ pub fn render_reader_pane(
                 if ui.button("选择工作文件夹").clicked() {
                     intents.push(UiIntent::RequestOpenVaultFolderDialog);
                 }
-                if ui.button("导入文档 (Ctrl+O)").clicked() {
+                if ui.button("导入文档 (C-x C-f)").clicked() {
                     intents.push(UiIntent::RequestOpenDocumentDialog);
                 }
             });

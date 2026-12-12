@@ -32,6 +32,65 @@ pub const MIN_SPLIT_RATIO: f32 = 0.20;
 /// Maximum left reader pane split ratio.
 pub const MAX_SPLIT_RATIO: f32 = 0.80;
 
+/// Default duration (in milliseconds) for fullscreen/split layout transitions.
+pub const SPLIT_ANIM_DURATION_MS: u64 = 220;
+
+/// Timeout duration (in milliseconds) before an incomplete Emacs key prefix auto-cancels.
+pub const KEY_PREFIX_TIMEOUT_MS: u64 = 2000;
+
+/// Workspace tri-state layout mode between split view and single-pane focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkspaceLayoutMode {
+    #[default]
+    Split,
+    DocumentOnly,
+    MindMapOnly,
+}
+
+/// Last interacted primary workspace pane used by `C-x 1`, `C-x o`, and `C-c g`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkspaceFocusPane {
+    #[default]
+    Document,
+    MindMap,
+}
+
+/// Active `220ms` Cubic Ease-Out split ratio transition animation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplitAnimation {
+    pub from: f32,
+    pub to: f32,
+    pub started_at: Instant,
+    pub duration_ms: u64,
+}
+
+/// Emacs-style prefix key currently awaiting its second chord key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyPrefix {
+    CtrlX,
+    CtrlC,
+    CtrlH,
+}
+
+impl KeyPrefix {
+    /// Returns the compact status pill text displayed in the bottom-left corner.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CtrlX => "C-x -",
+            Self::CtrlC => "C-c -",
+            Self::CtrlH => "C-h -",
+        }
+    }
+}
+
+/// Pending Emacs key prefix together with its start timestamp for `2000ms` auto-expiration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingKeyPrefix {
+    pub prefix: KeyPrefix,
+    pub started_at: Instant,
+}
+
 /// Clamps finite split ratios to `[0.20, 0.80]`, returning `0.45` for non-finite inputs.
 #[must_use]
 pub fn clamp_split_ratio(ratio: f32) -> f32 {
@@ -40,6 +99,41 @@ pub fn clamp_split_ratio(ratio: f32) -> f32 {
     } else {
         DEFAULT_SPLIT_RATIO
     }
+}
+
+/// Samples a Cubic Ease-Out (`e(t) = 1 - (1 - t)^3`) split ratio transition.
+///
+/// Returns `(current_ratio, finished)`.
+#[must_use]
+pub fn sample_split_animation(
+    from: f32,
+    to: f32,
+    elapsed_ms: f32,
+    duration_ms: f32,
+) -> (f32, bool) {
+    let safe_from = if from.is_finite() {
+        from.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_SPLIT_RATIO
+    };
+    let safe_to = if to.is_finite() {
+        to.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_SPLIT_RATIO
+    };
+    if !duration_ms.is_finite() || duration_ms <= 0.0 || !elapsed_ms.is_finite() {
+        return (safe_to, true);
+    }
+    let clamped_elapsed = elapsed_ms.max(0.0);
+    let finished = clamped_elapsed >= duration_ms;
+    let t = (clamped_elapsed / duration_ms).clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - t).powi(3);
+    let ratio = if finished {
+        safe_to
+    } else {
+        safe_from + (safe_to - safe_from) * eased
+    };
+    (ratio, finished)
 }
 
 /// Maximum logical width of an embedded region screenshot preview inside a mind map node.
@@ -802,6 +896,11 @@ pub struct UiLocalState {
     pub inspector_note_editing: bool,
     pub inspector_note_just_opened: bool,
     pub split_ratio: f32,
+    pub layout_mode: WorkspaceLayoutMode,
+    pub last_split_ratio: f32,
+    pub split_anim: Option<SplitAnimation>,
+    pub active_focus_pane: WorkspaceFocusPane,
+    pub pending_key_prefix: Option<PendingKeyPrefix>,
     pub is_dragging_divider: bool,
     pub divider_last_drag_at: Option<Instant>,
     pub divider_render_pending: bool,
@@ -882,6 +981,11 @@ impl Default for UiLocalState {
             inspector_note_editing: false,
             inspector_note_just_opened: false,
             split_ratio: DEFAULT_SPLIT_RATIO,
+            layout_mode: WorkspaceLayoutMode::Split,
+            last_split_ratio: DEFAULT_SPLIT_RATIO,
+            split_anim: None,
+            active_focus_pane: WorkspaceFocusPane::Document,
+            pending_key_prefix: None,
             is_dragging_divider: false,
             divider_last_drag_at: None,
             divider_render_pending: false,
@@ -902,6 +1006,58 @@ impl UiLocalState {
     pub fn reset_view(&mut self) {
         self.pan_offset = DEFAULT_PAN_OFFSET;
         self.canvas_zoom = 1.0;
+    }
+
+    /// Returns the effective left-pane split ratio in `[0.0, 1.0]` at timestamp `now`.
+    #[must_use]
+    pub fn current_effective_split_ratio(&self, now: Instant) -> f32 {
+        if let Some(anim) = self.split_anim {
+            let elapsed_ms = now.saturating_duration_since(anim.started_at).as_secs_f32() * 1000.0;
+            sample_split_animation(anim.from, anim.to, elapsed_ms, anim.duration_ms as f32).0
+        } else {
+            match self.layout_mode {
+                WorkspaceLayoutMode::Split => clamp_split_ratio(self.split_ratio),
+                WorkspaceLayoutMode::DocumentOnly => 1.0,
+                WorkspaceLayoutMode::MindMapOnly => 0.0,
+            }
+        }
+    }
+
+    /// Transitions workspace layout mode to `target` with a `220ms` Cubic Ease-Out animation.
+    pub fn transition_layout_mode(&mut self, target: WorkspaceLayoutMode, now: Instant) {
+        if self.layout_mode == WorkspaceLayoutMode::Split && target != WorkspaceLayoutMode::Split {
+            self.last_split_ratio = clamp_split_ratio(self.split_ratio);
+        }
+        let from = self.current_effective_split_ratio(now);
+        let to = match target {
+            WorkspaceLayoutMode::DocumentOnly => 1.0,
+            WorkspaceLayoutMode::MindMapOnly => 0.0,
+            WorkspaceLayoutMode::Split => clamp_split_ratio(self.last_split_ratio),
+        };
+        self.layout_mode = target;
+        match target {
+            WorkspaceLayoutMode::DocumentOnly => {
+                self.active_focus_pane = WorkspaceFocusPane::Document;
+            }
+            WorkspaceLayoutMode::MindMapOnly => {
+                self.active_focus_pane = WorkspaceFocusPane::MindMap;
+            }
+            WorkspaceLayoutMode::Split => {}
+        }
+        self.is_dragging_divider = false;
+        if (to - from).abs() > 1.0e-4 {
+            self.split_anim = Some(SplitAnimation {
+                from,
+                to,
+                started_at: now,
+                duration_ms: SPLIT_ANIM_DURATION_MS,
+            });
+        } else {
+            self.split_anim = None;
+            if target == WorkspaceLayoutMode::Split {
+                self.split_ratio = to;
+            }
+        }
     }
 
     /// Starts a 1.2s focus pulse animation whenever `focused_anchor_id` transitions to a new anchor.

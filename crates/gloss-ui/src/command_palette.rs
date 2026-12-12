@@ -57,21 +57,21 @@ pub struct MatchedPaletteCard<'a> {
 }
 
 const ALL_BUILTIN_COMMANDS: &[(BuiltinPaletteAction, &str, &str)] = &[
-    (BuiltinPaletteAction::OpenPdf, "导入文档", "Ctrl+O"),
-    (BuiltinPaletteAction::AutoLayout, "脑图自动排版", ""),
+    (BuiltinPaletteAction::OpenPdf, "导入文档", "C-x C-f"),
+    (BuiltinPaletteAction::AutoLayout, "脑图自动排版", "C-c r"),
     (
         BuiltinPaletteAction::ToggleInspector,
         "切换卡片检查器",
-        "Ctrl+I",
+        "C-x 0",
     ),
     (BuiltinPaletteAction::NewRootCard, "新建脑图根节点", "Enter"),
     (
         BuiltinPaletteAction::ResetMindMapView,
         "重置脑图视图",
-        "Ctrl+0",
+        "C-l",
     ),
-    (BuiltinPaletteAction::Undo, "撤销", "Ctrl+Z"),
-    (BuiltinPaletteAction::Redo, "重做", "Ctrl+Shift+Z"),
+    (BuiltinPaletteAction::Undo, "撤销", "C-/"),
+    (BuiltinPaletteAction::Redo, "重做", "C-S-/"),
 ];
 
 /// Builds an [`egui::text::LayoutJob`] that highlights characters at `matched_char_indices`
@@ -439,10 +439,11 @@ pub fn render_command_palette(
         local.command_palette_selected_idx = total_items - 1;
     }
 
-    let (arrow_up, arrow_down, enter_pressed, shift_held) = ctx.input(|i| {
+    let (arrow_up, arrow_down, enter_pressed, shift_held, cancel_pressed) = ctx.input(|i| {
         let mut up = false;
         let mut down = false;
         let mut enter = false;
+        let mut cancel = false;
         let mut shift = i.modifiers.shift;
         for event in &i.events {
             if let egui::Event::Key {
@@ -452,9 +453,15 @@ pub fn render_command_palette(
                 ..
             } = event
             {
+                let m = *modifiers | i.modifiers;
+                let ctrl_only = (m.ctrl || m.command) && !m.alt && !m.shift;
                 match *key {
                     egui::Key::ArrowUp => up = true,
                     egui::Key::ArrowDown => down = true,
+                    egui::Key::P if ctrl_only => up = true,
+                    egui::Key::N if ctrl_only => down = true,
+                    egui::Key::G if ctrl_only => cancel = true,
+                    egui::Key::Escape => cancel = true,
                     egui::Key::Enter => {
                         enter = true;
                         shift |= modifiers.shift;
@@ -463,8 +470,13 @@ pub fn render_command_palette(
                 }
             }
         }
-        (up, down, enter, shift)
+        (up, down, enter, shift, cancel)
     });
+
+    if cancel_pressed {
+        local.command_palette_open = false;
+        return;
+    }
 
     if total_items > 0 {
         if arrow_up {
@@ -541,7 +553,7 @@ pub fn render_command_palette(
                             .id(input_id)
                             .desired_width(f32::INFINITY)
                             .hint_text(
-                                "搜索文档、卡片或执行命令…（Enter 打开/跳转 · Shift+Enter 链接当前卡片）",
+                                "搜索文档、卡片或执行命令…（C-n/C-p 选择 · Enter 打开 · Shift+Enter 双链）",
                             ),
                     );
                     if !search_resp.has_focus() {
@@ -556,165 +568,211 @@ pub fn render_command_palette(
 
                     egui::ScrollArea::vertical()
                         .id_salt("gloss_command_palette_scroll")
+                        .auto_shrink([false, false])
                         .max_height(max_scroll_h)
                         .show(ui, |ui| {
-                        if !documents.is_empty() {
-                            ui.label(
-                                egui::RichText::new("文档")
-                                    .size(theme::FONT_CAPTION)
-                                    .color(theme::TEXT_TERTIARY),
-                            );
-                            for (offset, entry) in documents.iter().enumerate() {
-                                let doc = entry.doc;
-                                let is_selected = local.command_palette_selected_idx == offset;
-                                let path_ok = vm
-                                    .doc_path_exists
-                                    .get(&doc.id)
-                                    .copied()
-                                    .unwrap_or(true);
-                                ui.horizontal(|ui| {
-                                    egui::Frame::NONE
-                                        .fill(theme::SURFACE_SECONDARY)
-                                        .corner_radius(theme::corner_sm())
-                                        .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
-                                        .inner_margin(egui::Margin::symmetric(
-                                            theme::SPACE_XS as i8,
-                                            1,
-                                        ))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                egui::RichText::new(doc.format.badge_label())
-                                                    .size(theme::FONT_CAPTION)
-                                                    .color(theme::ACCENT)
-                                                    .strong(),
-                                            );
-                                        });
+                            let row_w = ui.available_width();
+                            ui.set_min_width(row_w);
 
-                                    let (title_text, suffix_opt) = match doc
-                                        .relative_path
-                                        .as_deref()
-                                        .filter(|p| !p.trim().is_empty())
-                                    {
-                                        Some(rel) => (
-                                            truncate_preview(&doc.title, 22),
-                                            Some(format!("  ·  {}", truncate_preview(rel, 20))),
-                                        ),
-                                        None => (truncate_preview(&doc.title, 32), None),
-                                    };
+                            if !documents.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("文档")
+                                        .size(theme::FONT_CAPTION)
+                                        .color(theme::TEXT_TERTIARY),
+                                );
+                                for (offset, entry) in documents.iter().enumerate() {
+                                    let doc = entry.doc;
+                                    let is_selected = local.command_palette_selected_idx == offset;
+                                    let path_ok = vm
+                                        .doc_path_exists
+                                        .get(&doc.id)
+                                        .copied()
+                                        .unwrap_or(true);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(row_w, 24.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(row_w);
+                                            egui::Frame::NONE
+                                                .fill(theme::SURFACE_SECONDARY)
+                                                .corner_radius(theme::corner_sm())
+                                                .stroke(egui::Stroke::new(
+                                                    1.0,
+                                                    theme::BORDER_STRONG,
+                                                ))
+                                                .inner_margin(egui::Margin::symmetric(
+                                                    theme::SPACE_XS as i8,
+                                                    1,
+                                                ))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            doc.format.badge_label(),
+                                                        )
+                                                        .size(theme::FONT_CAPTION)
+                                                        .color(theme::ACCENT)
+                                                        .strong(),
+                                                    );
+                                                });
+
+                                            let (title_text, suffix_opt) = match doc
+                                                .relative_path
+                                                .as_deref()
+                                                .filter(|p| !p.trim().is_empty())
+                                            {
+                                                Some(rel) => (
+                                                    truncate_preview(&doc.title, 22),
+                                                    Some(format!(
+                                                        "  ·  {}",
+                                                        truncate_preview(rel, 20)
+                                                    )),
+                                                ),
+                                                None => (truncate_preview(&doc.title, 32), None),
+                                            };
+                                            let row_job = build_highlighted_layout_job(
+                                                &title_text,
+                                                &entry.title_indices,
+                                                suffix_opt.as_deref(),
+                                                theme::TEXT_PRIMARY,
+                                                theme::FONT_BODY,
+                                            );
+                                            let reserve_w = if path_ok { 0.0 } else { 36.0 };
+                                            let btn_w = (ui.available_width() - reserve_w).max(60.0);
+                                            if ui
+                                                .add(
+                                                    egui::Button::selectable(is_selected, row_job)
+                                                        .min_size(egui::vec2(btn_w, 22.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                intents.push(UiIntent::SelectDocument(doc.id));
+                                                local.command_palette_open = false;
+                                            }
+
+                                            if !path_ok {
+                                                ui.label(
+                                                    egui::RichText::new("缺失")
+                                                        .size(theme::FONT_CAPTION)
+                                                        .color(theme::STATUS_WARNING),
+                                                );
+                                            }
+                                        },
+                                    );
+                                }
+                                ui.add_space(theme::SPACE_XS);
+                            }
+
+                            if !cards.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("卡片")
+                                        .size(theme::FONT_CAPTION)
+                                        .color(theme::TEXT_TERTIARY),
+                                );
+                                for (offset, entry) in cards.iter().enumerate() {
+                                    let card = entry.card;
+                                    let idx = documents.len() + offset;
+                                    let is_selected = local.command_palette_selected_idx == idx;
+                                    let in_deg = vm.link_index.in_degree(card.id);
+                                    let suffix = format!("  ·  {in_deg} 反链");
                                     let row_job = build_highlighted_layout_job(
-                                        &title_text,
-                                        &entry.title_indices,
-                                        suffix_opt.as_deref(),
+                                        &entry.display_label,
+                                        &entry.label_indices,
+                                        Some(&suffix),
                                         theme::TEXT_PRIMARY,
                                         theme::FONT_BODY,
                                     );
-                                    if ui
-                                        .add(egui::Button::selectable(is_selected, row_job))
-                                        .clicked()
-                                    {
-                                        intents.push(UiIntent::SelectDocument(doc.id));
-                                        local.command_palette_open = false;
-                                    }
+                                    let link_source =
+                                        vm.selected_card_id.filter(|&sid| sid != card.id);
 
-                                    if !path_ok {
-                                        ui.label(
-                                            egui::RichText::new("缺失")
-                                                .size(theme::FONT_CAPTION)
-                                                .color(theme::STATUS_WARNING),
-                                        );
-                                    }
-                                });
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(row_w, 24.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(row_w);
+                                            let reserve_w = if link_source.is_some() {
+                                                48.0
+                                            } else {
+                                                0.0
+                                            };
+                                            let btn_w = (ui.available_width() - reserve_w).max(60.0);
+                                            if ui
+                                                .add(
+                                                    egui::Button::selectable(is_selected, row_job)
+                                                        .min_size(egui::vec2(btn_w, 22.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                select_card_from_palette(card, vm, local, intents);
+                                            }
+
+                                            if let Some(source_id) = link_source {
+                                                if ui
+                                                    .small_button("双链")
+                                                    .on_hover_text(
+                                                        "链接当前选中卡片 (Shift+Enter)",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    intents.push(UiIntent::CreateCardLink {
+                                                        source_id,
+                                                        target_id: card.id,
+                                                        label: None,
+                                                    });
+                                                    local.command_palette_open = false;
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
+                                ui.add_space(theme::SPACE_XS);
                             }
-                            ui.add_space(theme::SPACE_XS);
-                        }
 
-                        if !cards.is_empty() {
-                            ui.label(
-                                egui::RichText::new("卡片")
-                                    .size(theme::FONT_CAPTION)
-                                    .color(theme::TEXT_TERTIARY),
-                            );
-                            for (offset, entry) in cards.iter().enumerate() {
-                                let card = entry.card;
-                                let idx = documents.len() + offset;
-                                let is_selected = local.command_palette_selected_idx == idx;
-                                let in_deg = vm.link_index.in_degree(card.id);
-                                let suffix = format!("  ·  {in_deg} 反链");
-                                let row_job = build_highlighted_layout_job(
-                                    &entry.display_label,
-                                    &entry.label_indices,
-                                    Some(&suffix),
-                                    theme::TEXT_PRIMARY,
-                                    theme::FONT_BODY,
+                            if !commands.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("命令")
+                                        .size(theme::FONT_CAPTION)
+                                        .color(theme::TEXT_TERTIARY),
                                 );
-
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .add(egui::Button::selectable(is_selected, row_job))
-                                        .clicked()
-                                    {
-                                        select_card_from_palette(card, vm, local, intents);
-                                    }
-
-                                    if let Some(source_id) =
-                                        vm.selected_card_id.filter(|&sid| sid != card.id)
-                                    {
-                                        if ui
-                                            .small_button("双链")
-                                            .on_hover_text("链接当前选中卡片 (Shift+Enter)")
-                                            .clicked()
-                                        {
-                                            intents.push(UiIntent::CreateCardLink {
-                                                source_id,
-                                                target_id: card.id,
-                                                label: None,
-                                            });
-                                            local.command_palette_open = false;
-                                        }
-                                    }
-                                });
-                            }
-                            ui.add_space(theme::SPACE_XS);
-                        }
-
-                        if !commands.is_empty() {
-                            ui.label(
-                                egui::RichText::new("命令")
-                                    .size(theme::FONT_CAPTION)
-                                    .color(theme::TEXT_TERTIARY),
-                            );
-                            for (offset, cmd) in commands.iter().enumerate() {
-                                let idx = documents.len() + cards.len() + offset;
-                                let is_selected = local.command_palette_selected_idx == idx;
-                                let suffix = if cmd.shortcut_hint.is_empty() {
-                                    None
-                                } else {
-                                    Some(format!("   [{}]", cmd.shortcut_hint))
-                                };
-                                let row_job = build_highlighted_layout_job(
-                                    cmd.label,
-                                    &cmd.label_indices,
-                                    suffix.as_deref(),
-                                    theme::TEXT_PRIMARY,
-                                    theme::FONT_BODY,
-                                );
-                                let resp = ui.add_enabled(
-                                    cmd.enabled,
-                                    egui::Button::selectable(is_selected, row_job),
-                                );
-                                if resp.clicked() {
-                                    execute_builtin_action(cmd.action, local, intents);
+                                for (offset, cmd) in commands.iter().enumerate() {
+                                    let idx = documents.len() + cards.len() + offset;
+                                    let is_selected = local.command_palette_selected_idx == idx;
+                                    let suffix = if cmd.shortcut_hint.is_empty() {
+                                        None
+                                    } else {
+                                        Some(format!("   [{}]", cmd.shortcut_hint))
+                                    };
+                                    let row_job = build_highlighted_layout_job(
+                                        cmd.label,
+                                        &cmd.label_indices,
+                                        suffix.as_deref(),
+                                        theme::TEXT_PRIMARY,
+                                        theme::FONT_BODY,
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(row_w, 24.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(row_w);
+                                            let resp = ui.add_enabled(
+                                                cmd.enabled,
+                                                egui::Button::selectable(is_selected, row_job)
+                                                    .min_size(egui::vec2(row_w, 22.0)),
+                                            );
+                                            if resp.clicked() {
+                                                execute_builtin_action(cmd.action, local, intents);
+                                            }
+                                        },
+                                    );
                                 }
                             }
-                        }
 
-                        if documents.is_empty() && cards.is_empty() && commands.is_empty() {
-                            ui.label(
-                                egui::RichText::new("未找到匹配的文档、卡片或命令")
-                                    .size(theme::FONT_BODY)
-                                    .color(theme::TEXT_SECONDARY),
-                            );
-                        }
+                            if documents.is_empty() && cards.is_empty() && commands.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("未找到匹配的文档、卡片或命令")
+                                        .size(theme::FONT_BODY)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                            }
                         });
                 });
             });
@@ -1178,5 +1236,107 @@ mod tests {
             area_rect.height(),
             compact_viewport_h * COMMAND_PALETTE_MAX_HEIGHT_RATIO
         );
+    }
+
+    #[test]
+    fn command_palette_emacs_cn_cp_cg_navigation_and_full_width_rows() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let state = WorkspaceState::new();
+        let forest = ForestIndex::new();
+        let links = LinkIndex::new();
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: None,
+            open_doc_tabs: &[],
+            active_page_idx: 0,
+            active_page_size_pt: None,
+            active_doc_page_sizes_pt: &[],
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: true,
+            can_redo: true,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let mut local = UiLocalState::new();
+        local.command_palette_open = true;
+        local.command_palette_selected_idx = 0;
+
+        let run_key = |local: &mut UiLocalState, key: egui::Key, modifiers: egui::Modifiers| {
+            let mut intents = Vec::new();
+            let out = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(1000.0, 700.0),
+                    )),
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| render_command_palette(ctx, &vm, local, &mut intents),
+            );
+            out.drop_without_applying_deltas();
+            intents
+        };
+
+        // C-n moves selection down (0 -> 1)
+        let _ = run_key(&mut local, egui::Key::N, egui::Modifiers::CTRL);
+        assert_eq!(local.command_palette_selected_idx, 1);
+
+        // Verify area width expands to full configured COMMAND_PALETTE_WIDTH
+        let area_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("gloss_command_palette")))
+            .expect("command palette area rect must exist");
+        assert!(
+            area_rect.width() >= theme::COMMAND_PALETTE_WIDTH - 2.0,
+            "palette area width {} should fill full COMMAND_PALETTE_WIDTH ({})",
+            area_rect.width(),
+            theme::COMMAND_PALETTE_WIDTH
+        );
+
+        // C-p moves selection up (1 -> 0)
+        let _ = run_key(&mut local, egui::Key::P, egui::Modifiers::CTRL);
+        assert_eq!(local.command_palette_selected_idx, 0);
+
+        // C-g closes the command palette cleanly
+        let _ = run_key(&mut local, egui::Key::G, egui::Modifiers::CTRL);
+        assert!(!local.command_palette_open);
+
+        // Verify Emacs shortcut hints are exposed in built-in commands
+        let cmds = filter_builtin_commands("", true, true);
+        assert!(cmds.iter().any(|c| c.shortcut_hint == "C-x C-f"));
+        assert!(cmds.iter().any(|c| c.shortcut_hint == "C-c r"));
+        assert!(cmds.iter().any(|c| c.shortcut_hint == "C-x 0"));
+        assert!(cmds.iter().any(|c| c.shortcut_hint == "C-l"));
+        assert!(cmds.iter().any(|c| c.shortcut_hint == "C-/"));
+        assert!(cmds.iter().any(|c| c.shortcut_hint == "C-S-/"));
     }
 }

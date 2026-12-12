@@ -32,14 +32,16 @@ pub use view_model::{
     compute_reader_page_layout, compute_visible_page_window, eval_cubic_bezier,
     hit_test_marquee_nodes, mindmap_node_pulse_intensity, node_focus_pulse_intensity,
     norm_rect_to_screen, point_to_cubic_bezier_dist_sq, position_popover_outside_rect,
-    screen_rect_to_norm, screen_to_world, truncate_preview, world_to_screen, ActiveBatchDrag,
-    ActiveNodeDrag, ActiveRegionResize, AnchorPulse, CardPoolFilter, CardRegionTexture,
-    ContinuousDocLayout, InspectorTab, PageLayoutSlot, PageTextureView, PendingReaderSelection,
-    ReaderPageLayout, ReaderToolMode, RegionPreview, RegionResizeHandle, UiIntent, UiLocalState,
-    UiViewModel, ANCHOR_PULSE_DURATION_SECS, DEFAULT_PAGE_SIZE_PT, DEFAULT_SPLIT_RATIO,
-    DIVIDER_DEBOUNCE_MS, DIVIDER_HIT_WIDTH_PT, MAX_SPLIT_RATIO, MIN_READER_PAGE_WIDTH_PT,
-    MIN_SPLIT_RATIO, PAGE_VERTICAL_GAP_PT, READER_BOTTOM_PADDING_PT, READER_HORIZONTAL_MARGIN_PT,
-    VIEWPORT_CLAMP_MARGIN,
+    sample_split_animation, screen_rect_to_norm, screen_to_world, truncate_preview,
+    world_to_screen, ActiveBatchDrag, ActiveNodeDrag, ActiveRegionResize, AnchorPulse,
+    CardPoolFilter, CardRegionTexture, ContinuousDocLayout, InspectorTab, KeyPrefix,
+    PageLayoutSlot, PageTextureView, PendingKeyPrefix, PendingReaderSelection, ReaderPageLayout,
+    ReaderToolMode, RegionPreview, RegionResizeHandle, SplitAnimation, UiIntent, UiLocalState,
+    UiViewModel, WorkspaceFocusPane, WorkspaceLayoutMode, ANCHOR_PULSE_DURATION_SECS,
+    DEFAULT_PAGE_SIZE_PT, DEFAULT_SPLIT_RATIO, DIVIDER_DEBOUNCE_MS, DIVIDER_HIT_WIDTH_PT,
+    KEY_PREFIX_TIMEOUT_MS, MAX_SPLIT_RATIO, MIN_READER_PAGE_WIDTH_PT, MIN_SPLIT_RATIO,
+    PAGE_VERTICAL_GAP_PT, READER_BOTTOM_PADDING_PT, READER_HORIZONTAL_MARGIN_PT,
+    SPLIT_ANIM_DURATION_MS, VIEWPORT_CLAMP_MARGIN,
 };
 
 /// Projects `vm` onto the root `egui::Context` and collects user intents for this frame.
@@ -260,7 +262,7 @@ pub fn render_workspace_ui(
                             local.pending_delete_doc_id = None;
                             local.delete_doc_move_to_trash = false;
                         }
-                        if ui.button("导入文档 (Ctrl+O)").clicked() {
+                        if ui.button("导入文档 (C-x C-f)").clicked() {
                             intents.push(UiIntent::RequestOpenDocumentDialog);
                         }
                         if let Some(doc) = active_doc {
@@ -281,19 +283,75 @@ pub fn render_workspace_ui(
                 }
                 local.pdf_dropdown_was_open = dropdown_open;
 
+                ui.separator();
+
+                // Compact Apple-HIG 3-segment view switcher (文档 | 分栏 | 脑图)
+                let now_bar = std::time::Instant::now();
+                egui::Frame::NONE
+                    .fill(theme::SURFACE_SECONDARY)
+                    .corner_radius(theme::corner_sm())
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(2, 1))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+                        ui.horizontal(|ui| {
+                            for (mode, label, tip) in [
+                                (
+                                    WorkspaceLayoutMode::DocumentOnly,
+                                    "文档",
+                                    "全屏文档视图 (M-1 / C-x 1)",
+                                ),
+                                (
+                                    WorkspaceLayoutMode::Split,
+                                    "分栏",
+                                    "左右分栏视图 (M-2 / C-x 2)",
+                                ),
+                                (
+                                    WorkspaceLayoutMode::MindMapOnly,
+                                    "脑图",
+                                    "全屏脑图视图 (M-3 / C-x 1)",
+                                ),
+                            ] {
+                                let active = local.layout_mode == mode;
+                                let mut btn = egui::Button::new(
+                                    egui::RichText::new(label).size(theme::FONT_CAPTION).color(
+                                        if active {
+                                            theme::TEXT_PRIMARY
+                                        } else {
+                                            theme::TEXT_SECONDARY
+                                        },
+                                    ),
+                                )
+                                .corner_radius(theme::corner_sm())
+                                .small();
+                                if active {
+                                    btn = btn
+                                        .fill(theme::ACCENT_SOFT)
+                                        .stroke(egui::Stroke::new(1.0, theme::ACCENT));
+                                } else {
+                                    btn = btn.fill(theme::TRANSPARENT).stroke(egui::Stroke::NONE);
+                                }
+                                if ui.add(btn).on_hover_text(tip).clicked() && !active {
+                                    local.transition_layout_mode(mode, now_bar);
+                                    ctx.request_repaint();
+                                }
+                            }
+                        });
+                    });
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let help_resp = ui.add(egui::Button::selectable(local.help_overlay_open, "?"));
                     if help_resp
-                        .on_hover_text("快捷键与功能说明 (F1 / Shift+?)")
+                        .on_hover_text("快捷键与功能说明 (C-h ? / F1)")
                         .clicked()
                     {
                         local.help_overlay_open = !local.help_overlay_open;
                     }
 
                     let inspector_resp =
-                        ui.add(egui::Button::selectable(local.inspector_open, "检查器 ⌘I"));
+                        ui.add(egui::Button::selectable(local.inspector_open, "检查器"));
                     if inspector_resp
-                        .on_hover_text("展开/收起右侧卡片详情与双链抽屉 (Ctrl+I)")
+                        .on_hover_text("展开/收起右侧卡片详情与双链抽屉 (C-x 0 / Ctrl+I)")
                         .clicked()
                     {
                         local.inspector_open = !local.inspector_open;
@@ -301,15 +359,15 @@ pub fn render_workspace_ui(
 
                     if ui
                         .button("自动排版")
-                        .on_hover_text("对脑图森林执行自动树形排版")
+                        .on_hover_text("对脑图森林执行自动树形排版 (C-c r)")
                         .clicked()
                     {
                         intents.push(UiIntent::AutoLayoutMindMap);
                     }
 
                     if ui
-                        .button("命令 ⌘K")
-                        .on_hover_text("打开命令与卡片/双链快搜面板 (Ctrl+K)")
+                        .button("命令 M-x")
+                        .on_hover_text("打开命令与卡片/双链快搜面板 (M-x / Ctrl+K)")
                         .clicked()
                     {
                         local.command_palette_open = !local.command_palette_open;
@@ -321,7 +379,7 @@ pub fn render_workspace_ui(
 
                     if ui
                         .add_enabled(vm.can_redo, egui::Button::new("重做"))
-                        .on_hover_text("重做 (Ctrl+Shift+Z)")
+                        .on_hover_text("重做 (C-S-/ / Ctrl+Shift+Z)")
                         .clicked()
                     {
                         intents.push(UiIntent::Redo);
@@ -329,7 +387,7 @@ pub fn render_workspace_ui(
 
                     if ui
                         .add_enabled(vm.can_undo, egui::Button::new("撤销"))
-                        .on_hover_text("撤销 (Ctrl+Z)")
+                        .on_hover_text("撤销 (C-/ / Ctrl+Z)")
                         .clicked()
                     {
                         intents.push(UiIntent::Undo);
@@ -419,7 +477,9 @@ pub fn render_workspace_ui(
                                                     )
                                                     .frame(false),
                                                 )
-                                                .on_hover_text("关闭标签并释放内存 (Ctrl+W)")
+                                                .on_hover_text(
+                                                    "关闭标签并释放内存 (C-x k / Ctrl+W)",
+                                                )
                                                 .clicked()
                                             {
                                                 intents.push(UiIntent::CloseDocumentTab(doc_id));
@@ -461,142 +521,227 @@ pub fn render_workspace_ui(
             });
     }
 
-    // Controlled two-column split (Left Reader + 1px visual / 10pt hit divider + Right Mind Map)
+    // Controlled two-column split with tri-state fullscreen mode & 220ms Cubic Ease-Out animation
+    let frame_now = std::time::Instant::now();
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(theme::SURFACE_CANVAS))
         .show(ui, |ui| {
             let main_rect = ui.available_rect_before_wrap();
-            let now = std::time::Instant::now();
+            let now = frame_now;
             local.split_ratio = clamp_split_ratio(local.split_ratio);
 
-            let prev_divider_x = (main_rect.min.x + main_rect.width() * local.split_ratio).clamp(
-                main_rect.min.x + 1.0,
-                (main_rect.max.x - 1.0).max(main_rect.min.x + 1.0),
-            );
-            let prev_hit_rect = egui::Rect::from_center_size(
-                egui::pos2(prev_divider_x, main_rect.center().y),
-                egui::vec2(DIVIDER_HIT_WIDTH_PT, main_rect.height().max(1.0)),
-            );
+            // Advance 220ms Cubic Ease-Out layout animation if active
+            let mut effective_ratio = if let Some(anim) = local.split_anim {
+                let elapsed_ms =
+                    now.saturating_duration_since(anim.started_at).as_secs_f32() * 1000.0;
+                let (ratio, finished) =
+                    sample_split_animation(anim.from, anim.to, elapsed_ms, anim.duration_ms as f32);
+                if finished {
+                    local.split_anim = None;
+                    local.divider_render_pending = true;
+                    if local.layout_mode == WorkspaceLayoutMode::Split {
+                        local.split_ratio = clamp_split_ratio(anim.to);
+                        local.last_split_ratio = local.split_ratio;
+                    }
+                    anim.to
+                } else {
+                    ctx.request_repaint();
+                    ratio
+                }
+            } else {
+                match local.layout_mode {
+                    WorkspaceLayoutMode::Split => local.split_ratio,
+                    WorkspaceLayoutMode::DocumentOnly => 1.0,
+                    WorkspaceLayoutMode::MindMapOnly => 0.0,
+                }
+            };
 
-            // Pre-sync divider drag/release state before rendering reader_pane so SyncVisiblePages
-            // is suppressed on the very first drag frame and fires immediately on release.
-            let (primary_down, press_origin_opt, latest_pos_opt) = ctx.input(|i| {
-                (
-                    i.pointer.primary_down(),
-                    i.pointer.press_origin(),
-                    i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
-                )
-            });
-            if local.is_dragging_divider {
-                if !primary_down {
-                    local.is_dragging_divider = false;
-                } else if main_rect.width() > 1.0 {
-                    if let Some(ptr) = latest_pos_opt {
-                        local.split_ratio =
-                            clamp_split_ratio((ptr.x - main_rect.min.x) / main_rect.width());
-                        local.divider_last_drag_at = Some(now);
-                        local.divider_render_pending = true;
+            let show_divider =
+                local.layout_mode == WorkspaceLayoutMode::Split && local.split_anim.is_none();
+
+            let (primary_pressed, primary_down, press_origin_opt, latest_pos_opt) =
+                ctx.input(|i| {
+                    (
+                        i.pointer.primary_pressed(),
+                        i.pointer.primary_down(),
+                        i.pointer.press_origin(),
+                        i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+                    )
+                });
+
+            if show_divider {
+                let prev_divider_x = (main_rect.min.x + main_rect.width() * local.split_ratio)
+                    .clamp(
+                        main_rect.min.x + 1.0,
+                        (main_rect.max.x - 1.0).max(main_rect.min.x + 1.0),
+                    );
+                let prev_hit_rect = egui::Rect::from_center_size(
+                    egui::pos2(prev_divider_x, main_rect.center().y),
+                    egui::vec2(DIVIDER_HIT_WIDTH_PT, main_rect.height().max(1.0)),
+                );
+
+                // Pre-sync divider drag/release state before rendering reader_pane so
+                // SyncVisiblePages is suppressed on the very first drag frame and fires on release.
+                if local.is_dragging_divider {
+                    if !primary_down {
+                        local.is_dragging_divider = false;
+                    } else if main_rect.width() > 1.0 {
+                        if let Some(ptr) = latest_pos_opt {
+                            local.split_ratio =
+                                clamp_split_ratio((ptr.x - main_rect.min.x) / main_rect.width());
+                            local.last_split_ratio = local.split_ratio;
+                            local.divider_last_drag_at = Some(now);
+                            local.divider_render_pending = true;
+                        }
+                    }
+                } else if primary_down
+                    && press_origin_opt.is_some_and(|p| prev_hit_rect.contains(p))
+                {
+                    if let (Some(origin), Some(curr)) = (press_origin_opt, latest_pos_opt) {
+                        if (curr.x - origin.x).abs() >= 1.0 && main_rect.width() > 1.0 {
+                            local.split_ratio =
+                                clamp_split_ratio((curr.x - main_rect.min.x) / main_rect.width());
+                            local.last_split_ratio = local.split_ratio;
+                            local.is_dragging_divider = true;
+                            local.divider_last_drag_at = Some(now);
+                            local.divider_render_pending = true;
+                        }
                     }
                 }
-            } else if primary_down && press_origin_opt.is_some_and(|p| prev_hit_rect.contains(p)) {
-                if let (Some(origin), Some(curr)) = (press_origin_opt, latest_pos_opt) {
-                    if (curr.x - origin.x).abs() >= 1.0 && main_rect.width() > 1.0 {
-                        local.split_ratio =
-                            clamp_split_ratio((curr.x - main_rect.min.x) / main_rect.width());
-                        local.is_dragging_divider = true;
-                        local.divider_last_drag_at = Some(now);
-                        local.divider_render_pending = true;
-                    }
-                }
+                effective_ratio = clamp_split_ratio(local.split_ratio);
+            } else {
+                local.is_dragging_divider = false;
             }
 
-            let final_ratio = clamp_split_ratio(local.split_ratio);
-            let divider_x = (main_rect.min.x + main_rect.width() * final_ratio).clamp(
-                main_rect.min.x + 1.0,
-                (main_rect.max.x - 1.0).max(main_rect.min.x + 1.0),
-            );
+            let clamped_eff = effective_ratio.clamp(0.0, 1.0);
+            let show_reader = clamped_eff > 0.005;
+            let show_mindmap = clamped_eff < 0.995;
 
-            let reader_rect =
-                egui::Rect::from_min_max(main_rect.min, egui::pos2(divider_x, main_rect.max.y));
-            let mindmap_rect =
-                egui::Rect::from_min_max(egui::pos2(divider_x, main_rect.min.y), main_rect.max);
+            let divider_x = if show_reader && show_mindmap {
+                (main_rect.min.x + main_rect.width() * clamped_eff).clamp(
+                    main_rect.min.x + 1.0,
+                    (main_rect.max.x - 1.0).max(main_rect.min.x + 1.0),
+                )
+            } else if show_reader {
+                main_rect.max.x
+            } else {
+                main_rect.min.x
+            };
 
-            let mut reader_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt("gloss_reader_split_pane")
-                    .max_rect(reader_rect)
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-            );
-            reader_ui.shrink_clip_rect(reader_rect);
-            reader_pane::render_reader_pane(&mut reader_ui, vm, local, &mut intents);
+            let reader_rect = if show_reader && !show_mindmap {
+                main_rect
+            } else {
+                egui::Rect::from_min_max(main_rect.min, egui::pos2(divider_x, main_rect.max.y))
+            };
+            let mindmap_rect = if show_mindmap && !show_reader {
+                main_rect
+            } else {
+                egui::Rect::from_min_max(egui::pos2(divider_x, main_rect.min.y), main_rect.max)
+            };
 
-            let mut mindmap_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt("gloss_mindmap_split_pane")
-                    .max_rect(mindmap_rect)
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-            );
-            mindmap_ui.shrink_clip_rect(mindmap_rect);
-            mindmap_pane::render_mindmap_pane(&mut mindmap_ui, vm, local, &mut intents);
-
-            // Interact divider AFTER child panes so the 10pt hit rect sits on top in z-order.
             let hit_rect = egui::Rect::from_center_size(
                 egui::pos2(divider_x, main_rect.center().y),
                 egui::vec2(DIVIDER_HIT_WIDTH_PT, main_rect.height().max(1.0)),
             );
-            let divider_resp = ui.interact(
-                hit_rect,
-                ui.make_persistent_id("gloss_split_divider"),
-                egui::Sense::click_and_drag(),
-            );
 
-            if divider_resp.double_clicked() {
-                local.split_ratio = 0.50;
-                local.is_dragging_divider = false;
-                local.divider_last_drag_at = None;
-                local.divider_render_pending = true;
-            } else if divider_resp.dragged_by(egui::PointerButton::Primary) {
-                if main_rect.width() > 1.0 {
-                    if let Some(ptr) = divider_resp
-                        .interact_pointer_pos()
-                        .or_else(|| ctx.pointer_latest_pos())
-                    {
-                        local.split_ratio =
-                            clamp_split_ratio((ptr.x - main_rect.min.x) / main_rect.width());
+            // Track active_focus_pane on primary mouse press inside reader or mindmap pane
+            if primary_pressed
+                && !local.command_palette_open
+                && !local.help_overlay_open
+                && !local.doc_library_open
+            {
+                if let Some(pos) = press_origin_opt.or(latest_pos_opt) {
+                    let on_divider = show_divider && hit_rect.contains(pos);
+                    if !on_divider {
+                        if show_reader && reader_rect.contains(pos) {
+                            local.active_focus_pane = WorkspaceFocusPane::Document;
+                        } else if show_mindmap && mindmap_rect.contains(pos) {
+                            local.active_focus_pane = WorkspaceFocusPane::MindMap;
+                        }
                     }
                 }
-                local.is_dragging_divider = true;
-                local.divider_last_drag_at = Some(now);
-                local.divider_render_pending = true;
-            } else if divider_resp.drag_stopped_by(egui::PointerButton::Primary) {
-                local.is_dragging_divider = false;
-            } else if local.is_dragging_divider {
-                let debounce_elapsed = local.divider_last_drag_at.is_some_and(|t| {
-                    now.saturating_duration_since(t)
-                        >= std::time::Duration::from_millis(DIVIDER_DEBOUNCE_MS)
-                });
-                if !primary_down || debounce_elapsed {
+            }
+
+            if show_reader {
+                let mut reader_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("gloss_reader_split_pane")
+                        .max_rect(reader_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                reader_ui.shrink_clip_rect(reader_rect);
+                reader_pane::render_reader_pane(&mut reader_ui, vm, local, &mut intents);
+            }
+
+            if show_mindmap {
+                let mut mindmap_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("gloss_mindmap_split_pane")
+                        .max_rect(mindmap_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                mindmap_ui.shrink_clip_rect(mindmap_rect);
+                mindmap_pane::render_mindmap_pane(&mut mindmap_ui, vm, local, &mut intents);
+            }
+
+            if show_divider {
+                // Interact divider AFTER child panes so the 10pt hit rect sits on top in z-order.
+                let divider_resp = ui.interact(
+                    hit_rect,
+                    ui.make_persistent_id("gloss_split_divider"),
+                    egui::Sense::click_and_drag(),
+                );
+
+                if divider_resp.double_clicked() {
+                    local.split_ratio = 0.50;
+                    local.last_split_ratio = 0.50;
                     local.is_dragging_divider = false;
+                    local.divider_last_drag_at = None;
+                    local.divider_render_pending = true;
+                } else if divider_resp.dragged_by(egui::PointerButton::Primary) {
+                    if main_rect.width() > 1.0 {
+                        if let Some(ptr) = divider_resp
+                            .interact_pointer_pos()
+                            .or_else(|| ctx.pointer_latest_pos())
+                        {
+                            local.split_ratio =
+                                clamp_split_ratio((ptr.x - main_rect.min.x) / main_rect.width());
+                            local.last_split_ratio = local.split_ratio;
+                        }
+                    }
+                    local.is_dragging_divider = true;
+                    local.divider_last_drag_at = Some(now);
+                    local.divider_render_pending = true;
+                } else if divider_resp.drag_stopped_by(egui::PointerButton::Primary) {
+                    local.is_dragging_divider = false;
+                } else if local.is_dragging_divider {
+                    let debounce_elapsed = local.divider_last_drag_at.is_some_and(|t| {
+                        now.saturating_duration_since(t)
+                            >= std::time::Duration::from_millis(DIVIDER_DEBOUNCE_MS)
+                    });
+                    if !primary_down || debounce_elapsed {
+                        local.is_dragging_divider = false;
+                    }
                 }
-            }
 
-            let divider_active =
-                divider_resp.hovered() || divider_resp.dragged() || local.is_dragging_divider;
-            if divider_active {
-                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-            }
+                let divider_active =
+                    divider_resp.hovered() || divider_resp.dragged() || local.is_dragging_divider;
+                if divider_active {
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
 
-            // Crisp 1px visual divider line
-            let line_color = if divider_active {
-                theme::ACCENT
-            } else {
-                theme::BORDER_SUBTLE
-            };
-            ui.painter().vline(
-                divider_x,
-                main_rect.y_range(),
-                egui::Stroke::new(1.0, line_color),
-            );
+                // Crisp 1px visual divider line
+                let line_color = if divider_active {
+                    theme::ACCENT
+                } else {
+                    theme::BORDER_SUBTLE
+                };
+                ui.painter().vline(
+                    divider_x,
+                    main_rect.y_range(),
+                    egui::Stroke::new(1.0, line_color),
+                );
+            }
         });
 
     // Floating overlays
@@ -604,6 +749,66 @@ pub fn render_workspace_ui(
     help_overlay::render_help_overlay(&ctx, local);
     doc_library::render_doc_library_overlay(&ctx, vm, local, &mut intents);
     toast::render_toast_overlay(&ctx, &mut local.toast, vm.can_undo, &mut intents);
+
+    // Auto-Bounce Back to Split on cross-pane actions from fullscreen modes
+    if local.layout_mode == WorkspaceLayoutMode::DocumentOnly
+        && intents.iter().any(|i| {
+            matches!(
+                i,
+                UiIntent::ExtractTextExcerpt { .. }
+                    | UiIntent::CropRegionExcerpt { .. }
+                    | UiIntent::LocateAnchorInMindMap { .. }
+            )
+        })
+    {
+        local.transition_layout_mode(WorkspaceLayoutMode::Split, frame_now);
+        local.active_focus_pane = WorkspaceFocusPane::MindMap;
+        ctx.request_repaint();
+    } else if local.layout_mode == WorkspaceLayoutMode::MindMapOnly
+        && intents
+            .iter()
+            .any(|i| matches!(i, UiIntent::JumpToCardSource { .. }))
+    {
+        local.transition_layout_mode(WorkspaceLayoutMode::Split, frame_now);
+        local.active_focus_pane = WorkspaceFocusPane::Document;
+        ctx.request_repaint();
+    }
+
+    // Minimal bottom-left floating pill echoing active Emacs key prefix (C-x - / C-c - / C-h -)
+    if let Some(pending) = local.pending_key_prefix {
+        let elapsed_ms = frame_now
+            .saturating_duration_since(pending.started_at)
+            .as_millis() as u64;
+        let remaining_ms = KEY_PREFIX_TIMEOUT_MS.saturating_sub(elapsed_ms).max(1);
+        ctx.request_repaint_after(std::time::Duration::from_millis(remaining_ms));
+
+        let viewport = ctx.content_rect();
+        let pill_size = egui::vec2(72.0, 26.0);
+        let desired = egui::Rect::from_min_size(
+            egui::pos2(
+                viewport.min.x + VIEWPORT_CLAMP_MARGIN,
+                viewport.max.y - pill_size.y - VIEWPORT_CLAMP_MARGIN,
+            ),
+            pill_size,
+        );
+        let clamped = clamp_to_viewport(desired, viewport, VIEWPORT_CLAMP_MARGIN);
+        let safe_viewport = clamp_to_viewport(viewport, viewport, VIEWPORT_CLAMP_MARGIN);
+        egui::Area::new(egui::Id::unique("gloss_emacs_prefix_pill"))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .fixed_pos(clamped.min)
+            .constrain_to(safe_viewport)
+            .show(&ctx, |ui| {
+                theme::compact_pill_frame().show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(pending.prefix.label())
+                            .size(theme::FONT_CAPTION)
+                            .color(theme::ACCENT)
+                            .strong(),
+                    );
+                });
+            });
+    }
 
     // Normalize manual AutoLayoutMindMap intents to carry real per-node bounding boxes,
     // and trigger automatic incremental re-layout when an existing node's real size changes.
@@ -2053,5 +2258,341 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn split_animation_ease_out_samples_endpoints_and_suppresses_rerender_during_anim() {
+        // Verify Cubic Ease-Out formula: e(t) = 1 - (1 - t)^3
+        let (r0, done0) = sample_split_animation(0.45, 1.0, 0.0, 220.0);
+        assert!((r0 - 0.45).abs() < 1e-6);
+        assert!(!done0);
+
+        let (r_mid, done_mid) = sample_split_animation(0.45, 1.0, 110.0, 220.0);
+        let expected_mid = 0.45 + (1.0 - 0.45) * (1.0 - 0.5_f32.powi(3)); // 0.45 + 0.55 * 0.875
+        assert!((r_mid - expected_mid).abs() < 1e-5);
+        assert!(!done_mid);
+
+        let (r_end, done_end) = sample_split_animation(0.45, 1.0, 220.0, 220.0);
+        assert!((r_end - 1.0).abs() < 1e-6);
+        assert!(done_end);
+
+        // Verify SyncVisiblePages is suppressed during active split_anim, then fires once finished
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        apply_theme(&ctx);
+
+        let mut state = WorkspaceState::new();
+        let doc_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "动画测试文档".to_owned(),
+                file_path: "/tmp/anim.pdf".to_owned(),
+                relative_path: Some("anim.pdf".to_owned()),
+                format: gloss_core::DocumentFormat::Pdf,
+                page_count: 3,
+                fingerprint: DocumentFingerprint {
+                    file_size: 512,
+                    head_tail_blake3: "anim_hash".to_owned(),
+                },
+                now_ms: 1,
+            })
+            .unwrap();
+        let doc_id = match &doc_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+        let forest = ForestIndex::new();
+        let links = LinkIndex::new();
+        let page_sizes = [[595.0, 842.0]; 3];
+        let empty_page_tex = std::collections::HashMap::new();
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
+            active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &page_sizes,
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let mut local = UiLocalState::new();
+        let mut shaper = TextShaper::new();
+        local.transition_layout_mode(WorkspaceLayoutMode::DocumentOnly, std::time::Instant::now());
+        assert!(local.split_anim.is_some());
+
+        let mut intents_during = Vec::new();
+        let out_during = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| intents_during = render_workspace(ctx, &vm, &mut local, &mut shaper),
+        );
+        out_during.drop_without_applying_deltas();
+        assert!(
+            !intents_during
+                .iter()
+                .any(|i| matches!(i, UiIntent::SyncVisiblePages { .. })),
+            "SyncVisiblePages must be suppressed while split_anim is active"
+        );
+
+        // Simulate animation completion by backdating started_at beyond SPLIT_ANIM_DURATION_MS
+        if let Some(anim) = &mut local.split_anim {
+            anim.started_at = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(
+                    SPLIT_ANIM_DURATION_MS + 50,
+                ))
+                .unwrap_or_else(std::time::Instant::now);
+        }
+        let mut intents_after = Vec::new();
+        let out_after = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| intents_after = render_workspace(ctx, &vm, &mut local, &mut shaper),
+        );
+        out_after.drop_without_applying_deltas();
+        assert!(
+            local.split_anim.is_none(),
+            "split_anim must clear once duration elapses"
+        );
+        assert!(
+            intents_after
+                .iter()
+                .any(|i| matches!(i, UiIntent::SyncVisiblePages { .. })),
+            "SyncVisiblePages must fire once animation finishes"
+        );
+    }
+
+    #[test]
+    fn fullscreen_auto_bounces_to_split_on_excerpt_locate_and_jump_to_source() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        apply_theme(&ctx);
+
+        let mut state = WorkspaceState::new();
+        let doc_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "回弹测试论文".to_owned(),
+                file_path: "/tmp/bounce.pdf".to_owned(),
+                relative_path: Some("bounce.pdf".to_owned()),
+                format: gloss_core::DocumentFormat::Pdf,
+                page_count: 4,
+                fingerprint: DocumentFingerprint {
+                    file_size: 256,
+                    head_tail_blake3: "bounce_hash".to_owned(),
+                },
+                now_ms: 1,
+            })
+            .unwrap();
+        let doc_id = match &doc_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+        let excerpt_ev = state
+            .apply(Command::CreateTextExcerpt {
+                doc_id,
+                page_idx: 0,
+                char_start: 0,
+                char_end: 10,
+                quad_points: vec![NormQuad::from_rect(
+                    NormRect::new(0.1, 0.2, 0.3, 0.05).unwrap(),
+                )],
+                style: AnnotationStyle::Highlight {
+                    color: AnnotationColor::Yellow,
+                },
+                excerpt_text: "自动回弹摘录".to_owned(),
+                note_markdown: String::new(),
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: None,
+                    x: 0.0,
+                    y: 0.0,
+                }),
+                now_ms: 2,
+            })
+            .unwrap();
+        let anchor_id = match &excerpt_ev[0] {
+            DomainEvent::AnchorCreated(a) => a.id,
+            _ => unreachable!(),
+        };
+        let card_id = match &excerpt_ev[1] {
+            DomainEvent::CardCreated(c) => c.id,
+            _ => unreachable!(),
+        };
+        let node_id = match &excerpt_ev[2] {
+            DomainEvent::MindMapNodeCreated(n) => n.id,
+            _ => unreachable!(),
+        };
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let page_sizes = [[595.0, 842.0]; 4];
+        let empty_page_tex = std::collections::HashMap::new();
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
+            active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &page_sizes,
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: Some(anchor_id),
+            selected_card_id: Some(card_id),
+            selected_node_id: Some(node_id),
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let mut local = UiLocalState::new();
+        let mut shaper = TextShaper::new();
+
+        // Case 1: DocumentOnly + pending_reader_selection + press H -> ExtractTextExcerpt auto-bounces to Split
+        local.layout_mode = WorkspaceLayoutMode::DocumentOnly;
+        local.last_split_ratio = 0.42;
+        local.pending_reader_selection = Some(PendingReaderSelection {
+            doc_id,
+            page_idx: 0,
+            norm_rect: NormRect::new(0.1, 0.2, 0.2, 0.1).unwrap(),
+            anchor_screen_pos: egui::pos2(200.0, 200.0),
+        });
+        let mut excerpt_intents = Vec::new();
+        let out1 = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1200.0, 800.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::H,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| excerpt_intents = render_workspace(ctx, &vm, &mut local, &mut shaper),
+        );
+        out1.drop_without_applying_deltas();
+        assert!(excerpt_intents
+            .iter()
+            .any(|i| matches!(i, UiIntent::ExtractTextExcerpt { .. })));
+        assert_eq!(local.layout_mode, WorkspaceLayoutMode::Split);
+        assert_eq!(local.active_focus_pane, WorkspaceFocusPane::MindMap);
+        assert!(local.split_anim.is_some());
+
+        // Case 2: DocumentOnly + C-c g -> LocateAnchorInMindMap auto-bounces to Split
+        local.layout_mode = WorkspaceLayoutMode::DocumentOnly;
+        local.split_anim = None;
+        local.active_focus_pane = WorkspaceFocusPane::Document;
+        local.selected_anchor_id = Some(anchor_id);
+        local.pending_key_prefix = Some(PendingKeyPrefix {
+            prefix: KeyPrefix::CtrlC,
+            started_at: std::time::Instant::now(),
+        });
+        let mut locate_intents = Vec::new();
+        let out2 = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1200.0, 800.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::G,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| locate_intents = render_workspace(ctx, &vm, &mut local, &mut shaper),
+        );
+        out2.drop_without_applying_deltas();
+        assert!(locate_intents.contains(&UiIntent::LocateAnchorInMindMap { anchor_id }));
+        assert_eq!(local.layout_mode, WorkspaceLayoutMode::Split);
+        assert_eq!(local.active_focus_pane, WorkspaceFocusPane::MindMap);
+        assert!(local.split_anim.is_some());
+
+        // Case 3: MindMapOnly + C-c g -> JumpToCardSource auto-bounces to Split
+        local.layout_mode = WorkspaceLayoutMode::MindMapOnly;
+        local.split_anim = None;
+        local.active_focus_pane = WorkspaceFocusPane::MindMap;
+        local.pending_key_prefix = Some(PendingKeyPrefix {
+            prefix: KeyPrefix::CtrlC,
+            started_at: std::time::Instant::now(),
+        });
+        let mut jump_intents = Vec::new();
+        let out3 = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1200.0, 800.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::G,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| jump_intents = render_workspace(ctx, &vm, &mut local, &mut shaper),
+        );
+        out3.drop_without_applying_deltas();
+        assert!(jump_intents.contains(&UiIntent::JumpToCardSource { card_id }));
+        assert_eq!(local.layout_mode, WorkspaceLayoutMode::Split);
+        assert_eq!(local.active_focus_pane, WorkspaceFocusPane::Document);
+        assert!(local.split_anim.is_some());
     }
 }
