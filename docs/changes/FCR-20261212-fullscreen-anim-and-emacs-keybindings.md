@@ -1,8 +1,10 @@
 # [FCR-20261212-fullscreen-anim-and-emacs-keybindings] 命令面板滚动条贴边修复、全屏视图动画切换与 Emacs 风格快捷键重构
 
 - **日期**：2026-12-12
-- **状态**：Draft
+- **状态**：Completed
 - **关联模块**：`gloss-ui` / `gloss-app`（底层 `gloss-core` / `gloss-storage` / `gloss-doc` / `gloss-graph` 严格 0 改动）
+- **主线提交**：`004e97a`
+- **Windows Release**：[GlossGraph Latest Windows Build (004e97a)](https://github.com/shouchengcheng/glossgraph/releases/tag/latest)（CI Run `#48915617065`）
 
 ---
 
@@ -105,12 +107,20 @@
 
 ---
 
-## 4. 验证记录（Verification）
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] `cargo test --workspace`
-- [ ] Phase 3 双重门禁审计（零 `unsafe`、零硬编码颜色/圆角、底层 4 Crate 0 改动）
-- [ ] Windows Release 自动构建与发布验证
+## 4. 实际修改文件与验证记录（Verification）
+
+### 4.1 实际修改文件清单（`004e97a`）
+- **`crates/gloss-ui`**：`src/view_model.rs`、`src/command_palette.rs`、`src/reader_pane.rs`、`src/shortcuts.rs`、`src/help_overlay.rs`、`src/lib.rs`
+- **`apps/gloss-app`**：`src/app.rs`
+- **`gloss-core` / `gloss-storage` / `gloss-doc` / `gloss-graph`**：**0 改动**
+- **文档**：`README.md`、`docs/changes/FCR-20261212-fullscreen-anim-and-emacs-keybindings.md`
+
+### 4.2 门禁与发布验证
+- [x] `cargo fmt --all -- --check`（PASS，0 差异）
+- [x] `cargo clippy --workspace --all-targets -- -D warnings`（PASS，0 警告）
+- [x] `cargo test --workspace`（PASS，共 **170 项测试 100% 通过**：`gloss-core` 36 / `gloss-doc` 26 / `gloss-graph` 22 / `gloss-storage` 21 / `gloss-ui` 47 / `gloss-app` 18）
+- [x] Phase 3 双重门禁审计：全 Workspace 零 `unsafe`、`crates/gloss-ui` 零硬编码颜色/圆角、底层 4 Crate 严格 0 改动
+- [x] Windows Release 自动构建与发布验证：CI Run `#48915617065` 全绿（3m13s，含 Windows 测试），已发布 `gloss-app-windows-x86_64.exe`、`glossgraph-windows-x86_64.zip`、`SHA256SUMS.txt` 至 [`latest` Release](https://github.com/shouchengcheng/glossgraph/releases/tag/latest)
 
 ## 5. 回溯与回滚指引（Rollback）
-纯 UI 交互、动画与快捷键重构，零数据模型与持久化变更；如需回滚，执行 `git revert` 对应提交即可无损恢复至基线（`57c936b`）。
+纯 UI 交互、动画与快捷键重构，零数据模型与持久化变更；如需回滚，执行 `git revert 004e97a` 即可无损恢复至基线（`57c936b`）。
