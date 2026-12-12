@@ -3,3 +3,18 @@
 *.db-wal
 *.db-shm
 .DS_Store
+
+# Android build artifacts
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+
+# Web preview & tooling
+node_modules/
+dist/
+.playwright-cli/
+.aistudio/
+bun.lock

@@ -1,0 +1,374 @@
+package com.glossgraph.android.data
+
+import android.content.Context
+import androidx.room.ColumnInfo
+import androidx.room.Dao
+import androidx.room.Database
+import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Index
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.PrimaryKey
+import androidx.room.Query
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.room.Transaction
+import com.glossgraph.android.core.*
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+@Entity(
+    tableName = "documents",
+    indices = [
+        Index(value = ["file_path"], unique = true),
+        Index(value = ["relative_path"])
+    ]
+)
+data class DocumentEntity(
+    @PrimaryKey val id: String,
+    val title: String,
+    @ColumnInfo(name = "file_path") val filePath: String,
+    @ColumnInfo(name = "relative_path") val relativePath: String?,
+    val format: String = "Pdf",
+    @ColumnInfo(name = "page_count") val pageCount: Int,
+    @ColumnInfo(name = "file_size") val fileSize: Long,
+    @ColumnInfo(name = "head_tail_blake3") val headTailBlake3: String,
+    @ColumnInfo(name = "created_at_ms") val createdAtMs: Long
+)
+
+@Entity(
+    tableName = "anchors",
+    foreignKeys = [
+        ForeignKey(
+            entity = DocumentEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["doc_id"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index(value = ["doc_id", "page_idx"])]
+)
+data class AnchorEntity(
+    @PrimaryKey val id: String,
+    @ColumnInfo(name = "doc_id") val docId: String,
+    @ColumnInfo(name = "page_idx") val pageIdx: Int,
+    val kind: String,
+    @ColumnInfo(name = "payload_json") val payloadJson: String,
+    @ColumnInfo(name = "created_at_ms") val createdAtMs: Long
+)
+
+@Entity(
+    tableName = "cards",
+    foreignKeys = [
+        ForeignKey(
+            entity = AnchorEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["anchor_id"],
+            onDelete = ForeignKey.SET_NULL
+        )
+    ],
+    indices = [Index(value = ["anchor_id"])]
+)
+data class CardEntity(
+    @PrimaryKey val id: String,
+    @ColumnInfo(name = "seq_no") val seqNo: Long,
+    @ColumnInfo(name = "anchor_id") val anchorId: String?,
+    @ColumnInfo(name = "custom_title") val customTitle: String?,
+    val color: String?,
+    @ColumnInfo(name = "excerpt_text") val excerptText: String,
+    @ColumnInfo(name = "note_markdown") val noteMarkdown: String,
+    @ColumnInfo(name = "tags_json") val tagsJson: String,
+    @ColumnInfo(name = "created_at_ms") val createdAtMs: Long,
+    @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long
+)
+
+@Entity(
+    tableName = "card_anchors",
+    primaryKeys = ["card_id", "anchor_id"],
+    foreignKeys = [
+        ForeignKey(entity = CardEntity::class, parentColumns = ["id"], childColumns = ["card_id"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(entity = AnchorEntity::class, parentColumns = ["id"], childColumns = ["anchor_id"], onDelete = ForeignKey.CASCADE)
+    ],
+    indices = [Index(value = ["anchor_id"])]
+)
+data class CardAnchorEntity(
+    @ColumnInfo(name = "card_id") val cardId: String,
+    @ColumnInfo(name = "anchor_id") val anchorId: String,
+    @ColumnInfo(name = "sort_order") val sortOrder: Int
+)
+
+@Entity(
+    tableName = "mindmap_nodes",
+    foreignKeys = [
+        ForeignKey(entity = CardEntity::class, parentColumns = ["id"], childColumns = ["card_id"], onDelete = ForeignKey.CASCADE)
+    ],
+    indices = [Index(value = ["card_id"]), Index(value = ["parent_id"])]
+)
+data class MindMapNodeEntity(
+    @PrimaryKey val id: String,
+    @ColumnInfo(name = "card_id") val cardId: String,
+    @ColumnInfo(name = "parent_id") val parentId: String?,
+    val x: Float,
+    val y: Float,
+    val collapsed: Int,
+    @ColumnInfo(name = "order_index") val orderIndex: Int
+)
+
+@Entity(
+    tableName = "card_links",
+    foreignKeys = [
+        ForeignKey(entity = CardEntity::class, parentColumns = ["id"], childColumns = ["source_id"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(entity = CardEntity::class, parentColumns = ["id"], childColumns = ["target_id"], onDelete = ForeignKey.CASCADE)
+    ],
+    indices = [
+        Index(value = ["source_id", "target_id"], unique = true),
+        Index(value = ["target_id"])
+    ]
+)
+data class CardLinkEntity(
+    @PrimaryKey val id: String,
+    @ColumnInfo(name = "source_id") val sourceId: String,
+    @ColumnInfo(name = "target_id") val targetId: String,
+    val label: String?,
+    @ColumnInfo(name = "created_at_ms") val createdAtMs: Long
+)
+
+@Entity(tableName = "workspace_meta")
+data class WorkspaceMetaEntity(
+    @PrimaryKey val key: String,
+    val value: String
+)
+
+@Dao
+interface GlossGraphDao {
+    @Query("SELECT * FROM documents")
+    suspend fun getAllDocuments(): List<DocumentEntity>
+
+    @Query("SELECT * FROM anchors")
+    suspend fun getAllAnchors(): List<AnchorEntity>
+
+    @Query("SELECT * FROM cards")
+    suspend fun getAllCards(): List<CardEntity>
+
+    @Query("SELECT * FROM card_anchors ORDER BY sort_order ASC")
+    suspend fun getAllCardAnchors(): List<CardAnchorEntity>
+
+    @Query("SELECT * FROM mindmap_nodes")
+    suspend fun getAllNodes(): List<MindMapNodeEntity>
+
+    @Query("SELECT * FROM card_links")
+    suspend fun getAllLinks(): List<CardLinkEntity>
+
+    @Query("SELECT value FROM workspace_meta WHERE key = :key")
+    suspend fun getMeta(key: String): String?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertDocuments(items: List<DocumentEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAnchors(items: List<AnchorEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCards(items: List<CardEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCardAnchors(items: List<CardAnchorEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertNodes(items: List<MindMapNodeEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertLinks(items: List<CardLinkEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMeta(meta: WorkspaceMetaEntity)
+
+    @Query("DELETE FROM card_links") suspend fun clearLinks()
+    @Query("DELETE FROM mindmap_nodes") suspend fun clearNodes()
+    @Query("DELETE FROM card_anchors") suspend fun clearCardAnchors()
+    @Query("DELETE FROM cards") suspend fun clearCards()
+    @Query("DELETE FROM anchors") suspend fun clearAnchors()
+    @Query("DELETE FROM documents") suspend fun clearDocuments()
+
+    @Transaction
+    suspend fun replaceWorkspaceSnapshot(
+        documents: List<DocumentEntity>,
+        anchors: List<AnchorEntity>,
+        cards: List<CardEntity>,
+        cardAnchors: List<CardAnchorEntity>,
+        nodes: List<MindMapNodeEntity>,
+        links: List<CardLinkEntity>,
+        nextSeqNo: Long
+    ) {
+        clearLinks()
+        clearNodes()
+        clearCardAnchors()
+        clearCards()
+        clearAnchors()
+        clearDocuments()
+        upsertDocuments(documents)
+        upsertAnchors(anchors)
+        upsertCards(cards)
+        upsertCardAnchors(cardAnchors)
+        upsertNodes(nodes)
+        upsertLinks(links)
+        upsertMeta(WorkspaceMetaEntity("next_card_seq_no", nextSeqNo.toString()))
+    }
+}
+
+@Database(
+    entities = [
+        DocumentEntity::class,
+        AnchorEntity::class,
+        CardEntity::class,
+        CardAnchorEntity::class,
+        MindMapNodeEntity::class,
+        CardLinkEntity::class,
+        WorkspaceMetaEntity::class
+    ],
+    version = 4,
+    exportSchema = false
+)
+abstract class GlossGraphDatabase : RoomDatabase() {
+    abstract fun dao(): GlossGraphDao
+
+    companion object {
+        fun open(context: Context, dbName: String = "glossgraph.db"): GlossGraphDatabase =
+            Room.databaseBuilder(context.applicationContext, GlossGraphDatabase::class.java, dbName)
+                .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
+                .build()
+    }
+}
+
+class WorkspaceRepository(private val dao: GlossGraphDao) {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    suspend fun loadSnapshot(): WorkspaceSnapshot {
+        val docs = dao.getAllDocuments().associate { e ->
+            e.id to Document(
+                id = e.id,
+                title = e.title,
+                filePath = e.filePath,
+                relativePath = e.relativePath,
+                format = DocumentFormat.fromStorageKey(e.format),
+                pageCount = e.pageCount,
+                fingerprint = DocumentFingerprint(e.fileSize, e.headTailBlake3),
+                createdAtMs = e.createdAtMs
+            )
+        }
+        val anchors = dao.getAllAnchors().associate { e ->
+            e.id to Anchor(
+                id = e.id,
+                docId = e.docId,
+                pageIdx = e.pageIdx,
+                payload = json.decodeFromString(AnchorPayload.serializer(), e.payloadJson),
+                createdAtMs = e.createdAtMs
+            )
+        }
+        val extraByCard = dao.getAllCardAnchors().groupBy({ it.cardId }, { it.anchorId })
+        val cards = dao.getAllCards().associate { e ->
+            e.id to Card(
+                id = e.id,
+                seqNo = e.seqNo,
+                anchorId = e.anchorId,
+                extraAnchorIds = extraByCard[e.id].orEmpty().filter { it != e.anchorId },
+                customTitle = e.customTitle,
+                color = e.color?.let { name -> AnnotationColor.entries.firstOrNull { it.name == name } },
+                excerptText = e.excerptText,
+                noteMarkdown = e.noteMarkdown,
+                tags = runCatching { json.decodeFromString<List<String>>(e.tagsJson) }.getOrDefault(emptyList()),
+                createdAtMs = e.createdAtMs,
+                updatedAtMs = e.updatedAtMs
+            )
+        }
+        val nodes = dao.getAllNodes().associate { e ->
+            e.id to MindMapNode(
+                id = e.id,
+                cardId = e.cardId,
+                parentId = e.parentId,
+                x = e.x,
+                y = e.y,
+                collapsed = e.collapsed != 0,
+                orderIndex = e.orderIndex
+            )
+        }
+        val links = dao.getAllLinks().associate { e ->
+            e.id to CardLink(
+                id = e.id,
+                sourceId = e.sourceId,
+                targetId = e.targetId,
+                label = e.label,
+                createdAtMs = e.createdAtMs
+            )
+        }
+        val nextSeq = dao.getMeta("next_card_seq_no")?.toLongOrNull() ?: 1L
+        return WorkspaceSnapshot(docs, anchors, cards, nodes, links, nextSeq)
+    }
+
+    suspend fun saveSnapshot(snapshot: WorkspaceSnapshot) {
+        val docEntities = snapshot.documents.values.map { d ->
+            DocumentEntity(
+                id = d.id,
+                title = d.title,
+                filePath = d.filePath,
+                relativePath = d.relativePath,
+                format = d.format.storageKey,
+                pageCount = d.pageCount,
+                fileSize = d.fingerprint.fileSize,
+                headTailBlake3 = d.fingerprint.headTailBlake3,
+                createdAtMs = d.createdAtMs
+            )
+        }
+        val anchorEntities = snapshot.anchors.values.map { a ->
+            AnchorEntity(
+                id = a.id,
+                docId = a.docId,
+                pageIdx = a.pageIdx,
+                kind = if (a.payload is AnchorPayload.Text) "text" else "region",
+                payloadJson = json.encodeToString(AnchorPayload.serializer(), a.payload),
+                createdAtMs = a.createdAtMs
+            )
+        }
+        val cardEntities = snapshot.cards.values.map { c ->
+            CardEntity(
+                id = c.id,
+                seqNo = c.seqNo,
+                anchorId = c.anchorId,
+                customTitle = c.customTitle,
+                color = c.color?.name,
+                excerptText = c.excerptText,
+                noteMarkdown = c.noteMarkdown,
+                tagsJson = json.encodeToString(c.tags),
+                createdAtMs = c.createdAtMs,
+                updatedAtMs = c.updatedAtMs
+            )
+        }
+        val cardAnchors = snapshot.cards.values.flatMap { c ->
+            c.allAnchorIds().mapIndexed { idx, aid -> CardAnchorEntity(c.id, aid, idx) }
+        }
+        val nodeEntities = snapshot.mindMapNodes.values.map { n ->
+            MindMapNodeEntity(
+                id = n.id,
+                cardId = n.cardId,
+                parentId = n.parentId,
+                x = n.x,
+                y = n.y,
+                collapsed = if (n.collapsed) 1 else 0,
+                orderIndex = n.orderIndex
+            )
+        }
+        val linkEntities = snapshot.cardLinks.values.map { l ->
+            CardLinkEntity(l.id, l.sourceId, l.targetId, l.label, l.createdAtMs)
+        }
+        dao.replaceWorkspaceSnapshot(
+            documents = docEntities,
+            anchors = anchorEntities,
+            cards = cardEntities,
+            cardAnchors = cardAnchors,
+            nodes = nodeEntities,
+            links = linkEntities,
+            nextSeqNo = snapshot.nextCardSeqNo
+        )
+    }
+}
