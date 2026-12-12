@@ -318,16 +318,28 @@ impl GlossDesktopApp {
             self.page_textures.clear();
         }
 
-        for pending in self.controller.pending_region_textures.drain(..) {
+        for pending in self.controller.take_pending_region_textures() {
             let tex_name = format!("gloss_region_{}", pending.blob_hash);
+            let width = pending.width;
+            let height = pending.height;
+            let rgba = pending.rgba;
             self.blob_tex_cache
                 .entry(pending.blob_hash)
                 .or_insert_with(|| {
+                    let t_tex = std::time::Instant::now();
                     let image = egui::ColorImage::from_rgba_unmultiplied(
-                        [pending.width as usize, pending.height as usize],
-                        &pending.rgba,
+                        [width as usize, height as usize],
+                        &rgba,
                     );
-                    ctx.load_texture(tex_name, image, egui::TextureOptions::LINEAR)
+                    let handle = ctx.load_texture(tex_name, image, egui::TextureOptions::LINEAR);
+                    tracing::debug!(
+                        target: "gloss_app::perf",
+                        tex_upload_us = t_tex.elapsed().as_micros(),
+                        width,
+                        height,
+                        "uploaded raw RGBA region texture directly to GPU"
+                    );
+                    handle
                 });
         }
 
@@ -584,7 +596,7 @@ mod tests {
                 blob_hash: "deadbeef".to_owned(),
                 width: 2,
                 height: 2,
-                rgba: vec![128u8; 2 * 2 * 4],
+                rgba: std::sync::Arc::from(vec![128u8; 2 * 2 * 4]),
             });
 
         let screen_rect = Some(egui::Rect::from_min_size(

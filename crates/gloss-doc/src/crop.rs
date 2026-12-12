@@ -1,17 +1,27 @@
 //! Rectangular region cropping, PNG encoding, BLAKE3 content addressing, and blob loading.
 
 use std::fs::{self, OpenOptions};
-use std::io::{Cursor, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gloss_core::NormRect;
-use image::{ImageBuffer, ImageFormat, Rgba};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ColorType, ImageEncoder, ImageFormat};
 
 use crate::coords::norm_rect_to_pixel;
 use crate::error::DocError;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Raw cropped RGBA bitmap with deterministic `BLAKE3` content hash (no PNG encoding or disk I/O).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawCroppedRgba {
+    pub hash: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
 
 /// Content-addressed PNG image blob produced from a rectangular document excerpt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,15 +33,7 @@ pub struct CroppedBlob {
     pub path: PathBuf,
 }
 
-/// Crops `rect` from an RGBA page buffer, encodes it to PNG, hashes it with `BLAKE3`,
-/// and atomically writes `<blob_dir>/<hash>.png`.
-pub fn crop_rgba_to_png_blob(
-    rgba: &[u8],
-    img_w: u32,
-    img_h: u32,
-    rect: NormRect,
-    blob_dir: &Path,
-) -> Result<CroppedBlob, DocError> {
+fn validate_rgba_dimensions(rgba: &[u8], img_w: u32, img_h: u32) -> Result<(), DocError> {
     if img_w == 0 || img_h == 0 {
         return Err(DocError::InvalidNormRect(
             "cannot crop from empty image dimensions".to_string(),
@@ -51,6 +53,65 @@ pub fn crop_rgba_to_png_blob(
             expected_len
         )));
     }
+    Ok(())
+}
+
+fn validate_blob_hash(hash: &str) -> Result<(), DocError> {
+    if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(DocError::InvalidNormRect(format!(
+            "invalid blob hash '{hash}'"
+        )));
+    }
+    Ok(())
+}
+
+fn encode_rgba_png_fast(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, DocError> {
+    let mut png_bytes = Vec::with_capacity((rgba.len() / 2).max(256));
+    let encoder =
+        PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Fast, FilterType::NoFilter);
+    encoder.write_image(rgba, width, height, ColorType::Rgba8.into())?;
+    Ok(png_bytes)
+}
+
+fn write_png_blob_atomic(
+    blob_dir: &Path,
+    hash: &str,
+    png_bytes: &[u8],
+) -> Result<PathBuf, DocError> {
+    fs::create_dir_all(blob_dir)?;
+    let final_path = blob_dir.join(format!("{hash}.png"));
+
+    if !final_path.exists() {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = blob_dir.join(format!(".{hash}.{}.{seq}.tmp", std::process::id()));
+        {
+            let mut tmp_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            tmp_file.write_all(png_bytes)?;
+        }
+        if let Err(err) = fs::rename(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            if !final_path.exists() {
+                return Err(DocError::Io(err));
+            }
+        }
+    }
+
+    Ok(final_path)
+}
+
+/// Crops `rect` from an RGBA page buffer using fast row-wise slice copies (`memcpy`) and computes
+/// a deterministic `BLAKE3` content hash over `(width_le, height_le, rgba)` without PNG encoding
+/// or disk I/O.
+pub fn crop_rgba_raw(
+    rgba: &[u8],
+    img_w: u32,
+    img_h: u32,
+    rect: NormRect,
+) -> Result<RawCroppedRgba, DocError> {
+    validate_rgba_dimensions(rgba, img_w, img_h)?;
 
     let valid_rect = NormRect::new(rect.x, rect.y, rect.width, rect.height)
         .map_err(|err| DocError::InvalidNormRect(err.to_string()))?;
@@ -63,56 +124,84 @@ pub fn crop_rgba_to_png_blob(
         let start = (row as usize) * src_stride + (px as usize) * 4;
         cropped_raw.extend_from_slice(&rgba[start..start + crop_row_bytes]);
     }
-    let cropped =
-        ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(pw, ph, cropped_raw).ok_or_else(|| {
-            DocError::InvalidNormRect("failed to construct cropped RGBA image".to_string())
-        })?;
-    let crop_w = cropped.width();
-    let crop_h = cropped.height();
 
-    let mut png_bytes = Vec::new();
-    cropped.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&pw.to_le_bytes());
+    hasher.update(&ph.to_le_bytes());
+    hasher.update(&cropped_raw);
+    let hash = hasher.finalize().to_hex().to_string();
 
-    let hash = blake3::hash(&png_bytes).to_hex().to_string();
+    Ok(RawCroppedRgba {
+        hash,
+        width: pw,
+        height: ph,
+        rgba: cropped_raw,
+    })
+}
+
+/// Encodes `rgba` as a fast-compression PNG (`CompressionType::Fast`, `FilterType::NoFilter`) and
+/// atomically persists it to `<blob_dir>/<hash>.png` via temp file + rename.
+///
+/// If `<blob_dir>/<hash>.png` already exists on disk, encoding and writing are skipped cleanly.
+pub fn encode_and_persist_png_fast(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    hash: &str,
+    blob_dir: &Path,
+) -> Result<PathBuf, DocError> {
+    validate_blob_hash(hash)?;
+    validate_rgba_dimensions(rgba, width, height)?;
 
     fs::create_dir_all(blob_dir)?;
     let final_path = blob_dir.join(format!("{hash}.png"));
-
-    if !final_path.exists() {
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = blob_dir.join(format!(".{hash}.{}.{seq}.tmp", std::process::id()));
-        {
-            let mut tmp_file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            tmp_file.write_all(&png_bytes)?;
-            tmp_file.sync_all()?;
-        }
-        if let Err(err) = fs::rename(&tmp_path, &final_path) {
-            let _ = fs::remove_file(&tmp_path);
-            if !final_path.exists() {
-                return Err(DocError::Io(err));
-            }
-        }
+    if final_path.exists() {
+        return Ok(final_path);
     }
+
+    let png_bytes = encode_rgba_png_fast(rgba, width, height)?;
+    write_png_blob_atomic(blob_dir, hash, &png_bytes)
+}
+
+/// Crops `rect` from an RGBA page buffer, encodes it to PNG using fast compression, hashes it with
+/// `BLAKE3`, and atomically writes `<blob_dir>/<hash>.png`.
+pub fn crop_rgba_to_png_blob(
+    rgba: &[u8],
+    img_w: u32,
+    img_h: u32,
+    rect: NormRect,
+    blob_dir: &Path,
+) -> Result<CroppedBlob, DocError> {
+    validate_rgba_dimensions(rgba, img_w, img_h)?;
+
+    let valid_rect = NormRect::new(rect.x, rect.y, rect.width, rect.height)
+        .map_err(|err| DocError::InvalidNormRect(err.to_string()))?;
+
+    let (px, py, pw, ph) = norm_rect_to_pixel(valid_rect, img_w, img_h);
+    let src_stride = (img_w as usize) * 4;
+    let crop_row_bytes = (pw as usize) * 4;
+    let mut cropped_raw = Vec::with_capacity(crop_row_bytes * (ph as usize));
+    for row in py..(py + ph) {
+        let start = (row as usize) * src_stride + (px as usize) * 4;
+        cropped_raw.extend_from_slice(&rgba[start..start + crop_row_bytes]);
+    }
+
+    let png_bytes = encode_rgba_png_fast(&cropped_raw, pw, ph)?;
+    let hash = blake3::hash(&png_bytes).to_hex().to_string();
+    let final_path = write_png_blob_atomic(blob_dir, &hash, &png_bytes)?;
 
     Ok(CroppedBlob {
         hash,
         png_bytes,
-        width: crop_w,
-        height: crop_h,
+        width: pw,
+        height: ph,
         path: final_path,
     })
 }
 
 /// Loads `<blob_dir>/<hash>.png` and decodes it to `(width, height, rgba_bytes)`.
 pub fn load_blob_rgba(blob_dir: &Path, hash: &str) -> Result<(u32, u32, Vec<u8>), DocError> {
-    if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(DocError::InvalidNormRect(format!(
-            "invalid blob hash '{hash}'"
-        )));
-    }
+    validate_blob_hash(hash)?;
 
     let blob_path = blob_dir.join(format!("{hash}.png"));
     let bytes = fs::read(blob_path)?;
@@ -123,6 +212,8 @@ pub fn load_blob_rgba(blob_dir: &Path, hash: &str) -> Result<(u32, u32, Vec<u8>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
     use gloss_core::DocumentId;
 
     fn temp_test_dir(tag: &str) -> PathBuf {
@@ -172,6 +263,67 @@ mod tests {
         // Path traversal / invalid hash rejected
         assert!(load_blob_rgba(&dir, "../evil").is_err());
         assert!(load_blob_rgba(&dir, "").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crop_rgba_raw_fast_memcpy_and_encode_persist_png_fast_roundtrip() {
+        let dir = temp_test_dir("crop-raw-fast");
+        let w = 1920u32;
+        let h = 1080u32;
+        let mut rgba = vec![240u8; (w * h * 4) as usize];
+
+        // Paint a distinct pattern inside the target region [x: 480..960, y: 270..540]
+        for y in 270..540u32 {
+            for x in 480..960u32 {
+                let idx = ((y * w + x) * 4) as usize;
+                rgba[idx] = (x & 0xFF) as u8;
+                rgba[idx + 1] = (y & 0xFF) as u8;
+                rgba[idx + 2] = ((x ^ y) & 0xFF) as u8;
+                rgba[idx + 3] = 255;
+            }
+        }
+
+        let rect = NormRect::new(0.25, 0.25, 0.25, 0.25).unwrap();
+        let started = Instant::now();
+        let raw = crop_rgba_raw(&rgba, w, h, rect).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(raw.width, 480);
+        assert_eq!(raw.height, 270);
+        assert_eq!(raw.rgba.len(), (480 * 270 * 4) as usize);
+        assert!(!raw.hash.is_empty());
+        // Even in debug builds, raw row-memcpy + BLAKE3 on 480x270 should complete well under 50ms
+        assert!(
+            elapsed.as_millis() < 50,
+            "crop_rgba_raw took unexpectedly long: {elapsed:?}"
+        );
+
+        // Deterministic hash across repeated calls
+        let raw2 = crop_rgba_raw(&rgba, w, h, rect).unwrap();
+        assert_eq!(raw.hash, raw2.hash);
+
+        // Fast PNG encode + atomic persist
+        let persisted_path =
+            encode_and_persist_png_fast(&raw.rgba, raw.width, raw.height, &raw.hash, &dir).unwrap();
+        assert!(persisted_path.exists());
+        assert_eq!(persisted_path, dir.join(format!("{}.png", raw.hash)));
+
+        // Calling again when file already exists succeeds idempotently
+        let persisted_again =
+            encode_and_persist_png_fast(&raw.rgba, raw.width, raw.height, &raw.hash, &dir).unwrap();
+        assert_eq!(persisted_again, persisted_path);
+
+        // Decoded PNG must match raw RGBA pixels exactly
+        let (dec_w, dec_h, dec_rgba) = load_blob_rgba(&dir, &raw.hash).unwrap();
+        assert_eq!((dec_w, dec_h), (raw.width, raw.height));
+        assert_eq!(dec_rgba, raw.rgba);
+
+        // Invalid hash rejected
+        assert!(
+            encode_and_persist_png_fast(&raw.rgba, raw.width, raw.height, "../bad", &dir).is_err()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

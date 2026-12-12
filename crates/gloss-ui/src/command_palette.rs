@@ -588,11 +588,13 @@ pub fn render_command_palette(
                                         .get(&doc.id)
                                         .copied()
                                         .unwrap_or(true);
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(row_w, 24.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
+                                    let clicked = render_palette_row(
+                                        ui,
+                                        ("palette_doc_row", doc.id),
+                                        row_w,
+                                        is_selected,
+                                        true,
                                         |ui| {
-                                            ui.set_min_width(row_w);
                                             egui::Frame::NONE
                                                 .fill(theme::SURFACE_SECONDARY)
                                                 .corner_radius(theme::corner_sm())
@@ -605,13 +607,16 @@ pub fn render_command_palette(
                                                     1,
                                                 ))
                                                 .show(ui, |ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(
-                                                            doc.format.badge_label(),
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(
+                                                                doc.format.badge_label(),
+                                                            )
+                                                            .size(theme::FONT_CAPTION)
+                                                            .color(theme::ACCENT)
+                                                            .strong(),
                                                         )
-                                                        .size(theme::FONT_CAPTION)
-                                                        .color(theme::ACCENT)
-                                                        .strong(),
+                                                        .selectable(false),
                                                     );
                                                 });
 
@@ -636,28 +641,41 @@ pub fn render_command_palette(
                                                 theme::TEXT_PRIMARY,
                                                 theme::FONT_BODY,
                                             );
-                                            let reserve_w = if path_ok { 0.0 } else { 36.0 };
-                                            let btn_w = (ui.available_width() - reserve_w).max(60.0);
-                                            if ui
-                                                .add(
-                                                    egui::Button::selectable(is_selected, row_job)
-                                                        .min_size(egui::vec2(btn_w, 22.0)),
-                                                )
-                                                .clicked()
-                                            {
-                                                intents.push(UiIntent::SelectDocument(doc.id));
-                                                local.command_palette_open = false;
-                                            }
 
-                                            if !path_ok {
-                                                ui.label(
-                                                    egui::RichText::new("缺失")
-                                                        .size(theme::FONT_CAPTION)
-                                                        .color(theme::STATUS_WARNING),
-                                                );
-                                            }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if !path_ok {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new("缺失")
+                                                                    .size(theme::FONT_CAPTION)
+                                                                    .color(theme::STATUS_WARNING),
+                                                            )
+                                                            .selectable(false),
+                                                        );
+                                                    }
+                                                    ui.with_layout(
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(row_job)
+                                                                    .selectable(false)
+                                                                    .truncate(),
+                                                            );
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                            (false, false)
                                         },
                                     );
+                                    if clicked {
+                                        intents.push(UiIntent::SelectDocument(doc.id));
+                                        local.command_palette_open = false;
+                                    }
                                 }
                                 ui.add_space(theme::SPACE_XS);
                             }
@@ -684,45 +702,57 @@ pub fn render_command_palette(
                                     let link_source =
                                         vm.selected_card_id.filter(|&sid| sid != card.id);
 
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(row_w, 24.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
+                                    let clicked = render_palette_row(
+                                        ui,
+                                        ("palette_card_row", card.id),
+                                        row_w,
+                                        is_selected,
+                                        true,
                                         |ui| {
-                                            ui.set_min_width(row_w);
-                                            let reserve_w = if link_source.is_some() {
-                                                48.0
-                                            } else {
-                                                0.0
-                                            };
-                                            let btn_w = (ui.available_width() - reserve_w).max(60.0);
-                                            if ui
-                                                .add(
-                                                    egui::Button::selectable(is_selected, row_job)
-                                                        .min_size(egui::vec2(btn_w, 22.0)),
-                                                )
-                                                .clicked()
-                                            {
-                                                select_card_from_palette(card, vm, local, intents);
-                                            }
-
-                                            if let Some(source_id) = link_source {
-                                                if ui
-                                                    .small_button("双链")
-                                                    .on_hover_text(
-                                                        "链接当前选中卡片 (Shift+Enter)",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    intents.push(UiIntent::CreateCardLink {
-                                                        source_id,
-                                                        target_id: card.id,
-                                                        label: None,
-                                                    });
-                                                    local.command_palette_open = false;
-                                                }
-                                            }
+                                            let mut link_hovered = false;
+                                            let mut link_clicked = false;
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if let Some(source_id) = link_source {
+                                                        let link_resp = ui
+                                                            .small_button("双链")
+                                                            .on_hover_text(
+                                                                "链接当前选中卡片 (Shift+Enter)",
+                                                            );
+                                                        link_hovered = link_resp.hovered();
+                                                        if link_resp.clicked() {
+                                                            link_clicked = true;
+                                                            intents.push(
+                                                                UiIntent::CreateCardLink {
+                                                                    source_id,
+                                                                    target_id: card.id,
+                                                                    label: None,
+                                                                },
+                                                            );
+                                                            local.command_palette_open = false;
+                                                        }
+                                                    }
+                                                    ui.with_layout(
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(row_job)
+                                                                    .selectable(false)
+                                                                    .truncate(),
+                                                            );
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                            (link_hovered, link_clicked)
                                         },
                                     );
+                                    if clicked {
+                                        select_card_from_palette(card, vm, local, intents);
+                                    }
                                 }
                                 ui.add_space(theme::SPACE_XS);
                             }
@@ -741,28 +771,36 @@ pub fn render_command_palette(
                                     } else {
                                         Some(format!("   [{}]", cmd.shortcut_hint))
                                     };
+                                    let base_color = if cmd.enabled {
+                                        theme::TEXT_PRIMARY
+                                    } else {
+                                        theme::TEXT_TERTIARY
+                                    };
                                     let row_job = build_highlighted_layout_job(
                                         cmd.label,
                                         &cmd.label_indices,
                                         suffix.as_deref(),
-                                        theme::TEXT_PRIMARY,
+                                        base_color,
                                         theme::FONT_BODY,
                                     );
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(row_w, 24.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
+                                    let clicked = render_palette_row(
+                                        ui,
+                                        ("palette_cmd_row", offset),
+                                        row_w,
+                                        is_selected,
+                                        cmd.enabled,
                                         |ui| {
-                                            ui.set_min_width(row_w);
-                                            let resp = ui.add_enabled(
-                                                cmd.enabled,
-                                                egui::Button::selectable(is_selected, row_job)
-                                                    .min_size(egui::vec2(row_w, 22.0)),
+                                            ui.add(
+                                                egui::Label::new(row_job)
+                                                    .selectable(false)
+                                                    .truncate(),
                                             );
-                                            if resp.clicked() {
-                                                execute_builtin_action(cmd.action, local, intents);
-                                            }
+                                            (false, false)
                                         },
                                     );
+                                    if clicked {
+                                        execute_builtin_action(cmd.action, local, intents);
+                                    }
                                 }
                             }
 
@@ -781,6 +819,64 @@ pub fn render_command_palette(
     if area_resp.response.clicked_elsewhere() {
         local.command_palette_open = false;
     }
+}
+
+fn render_palette_row<F>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    row_w: f32,
+    is_selected: bool,
+    enabled: bool,
+    add_contents: F,
+) -> bool
+where
+    F: FnOnce(&mut egui::Ui) -> (bool, bool),
+{
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let inner = ui.scope_builder(egui::UiBuilder::new().id_salt(id_salt).sense(sense), |ui| {
+        let frame = egui::Frame::NONE
+            .corner_radius(theme::corner_sm())
+            .inner_margin(egui::Margin::symmetric(
+                theme::SPACE_SM as i8,
+                theme::SPACE_XS as i8,
+            ));
+        let inner_w = (row_w - frame.total_margin().sum().x).max(60.0);
+        let mut prepared = frame.begin(ui);
+        let (child_hovered, child_clicked) = {
+            let ui = &mut prepared.content_ui;
+            ui.set_max_width(inner_w);
+            ui.set_width(inner_w);
+            ui.allocate_ui_with_layout(
+                egui::vec2(inner_w, 20.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                add_contents,
+            )
+            .inner
+        };
+
+        let row_rect = prepared.content_ui.min_rect() + prepared.frame.inner_margin;
+        let row_hovered = enabled && ui.rect_contains_pointer(row_rect) && !child_hovered;
+        if is_selected {
+            prepared.frame.fill = theme::ACCENT_SOFT;
+            prepared.frame.stroke = egui::Stroke::new(1.0, theme::ACCENT);
+        } else if row_hovered {
+            prepared.frame.fill = theme::SURFACE_SECONDARY;
+            prepared.frame.stroke = egui::Stroke::new(1.0, theme::BORDER_SUBTLE);
+        }
+        prepared.end(ui);
+        (child_hovered, child_clicked)
+    });
+
+    let (child_hovered, child_clicked) = inner.inner;
+    let row_resp = inner.response;
+    if enabled && row_resp.hovered() && !child_hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    enabled && row_resp.clicked() && !child_clicked && !child_hovered
 }
 
 #[cfg(test)]
@@ -1338,5 +1434,251 @@ mod tests {
         assert!(cmds.iter().any(|c| c.shortcut_hint == "C-l"));
         assert!(cmds.iter().any(|c| c.shortcut_hint == "C-/"));
         assert!(cmds.iter().any(|c| c.shortcut_hint == "C-S-/"));
+    }
+
+    #[test]
+    fn command_palette_rows_are_left_aligned_and_right_link_button_is_isolated() {
+        use gloss_core::{DocumentFingerprint, DocumentFormat};
+
+        fn collect_text_shapes(
+            shape: &egui::epaint::Shape,
+            out: &mut Vec<(String, egui::Pos2, egui::Rect)>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Text(text) => {
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    out.push((text.galley.text().to_owned(), text.pos, rect));
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect_text_shapes(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+
+        let mut state = WorkspaceState::new();
+        let doc_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "AlphaDoc".to_owned(),
+                file_path: "/vault/alpha.pdf".to_owned(),
+                relative_path: Some("alpha.pdf".to_owned()),
+                format: DocumentFormat::Pdf,
+                page_count: 5,
+                fingerprint: DocumentFingerprint {
+                    file_size: 128,
+                    head_tail_blake3: "alpha_hash".to_owned(),
+                },
+                now_ms: 1,
+            })
+            .unwrap();
+        let doc_id = match &doc_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+
+        let ev_a = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "SourceCard".to_owned(),
+                note_markdown: String::new(),
+                tags: Vec::new(),
+                mindmap: None,
+                now_ms: 2,
+            })
+            .unwrap();
+        let card_a = match &ev_a[0] {
+            DomainEvent::CardCreated(c) => c.id,
+            _ => unreachable!(),
+        };
+
+        let ev_b = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "TargetCard".to_owned(),
+                note_markdown: String::new(),
+                tags: Vec::new(),
+                mindmap: None,
+                now_ms: 3,
+            })
+            .unwrap();
+        let card_b = match &ev_b[0] {
+            DomainEvent::CardCreated(c) => c.id,
+            _ => unreachable!(),
+        };
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: None,
+            open_doc_tabs: &[],
+            active_page_idx: 0,
+            active_page_size_pt: None,
+            active_doc_page_sizes_pt: &[],
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: Some("vault"),
+            vault_dir_path: Some("/vault"),
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: Some(card_a),
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: true,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let screen_rect =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut local = UiLocalState::new();
+        local.command_palette_open = true;
+
+        // Warm-up + measure pass to settle layout and capture rendered text positions.
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut intents = Vec::new();
+            let out = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    ..Default::default()
+                },
+                |ctx| render_command_palette(ctx, &vm, &mut local, &mut intents),
+            );
+            texts.clear();
+            for clipped in &out.shapes {
+                collect_text_shapes(&clipped.shape, &mut texts);
+            }
+            out.drop_without_applying_deltas();
+        }
+
+        let area_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("gloss_command_palette")))
+            .expect("command palette area rect must exist");
+        let palette_left = area_rect.min.x;
+        let palette_center_x = area_rect.center().x;
+
+        let (doc_pos, doc_rect) = texts
+            .iter()
+            .find(|(t, _, _)| t.contains("AlphaDoc"))
+            .map(|(_, p, r)| (*p, *r))
+            .expect("AlphaDoc row text must be rendered");
+        let (card_pos, card_rect) = texts
+            .iter()
+            .find(|(t, _, _)| t.contains("TargetCard"))
+            .map(|(_, p, r)| (*p, *r))
+            .expect("TargetCard row text must be rendered");
+        let (cmd_pos, _) = texts
+            .iter()
+            .find(|(t, _, _)| t.contains("C-x C-f"))
+            .map(|(_, p, r)| (*p, *r))
+            .expect("built-in command row text must be rendered");
+        let (link_pos, link_rect) = texts
+            .iter()
+            .find(|(t, _, _)| t == "双链")
+            .map(|(_, p, r)| (*p, *r))
+            .expect("双链 button text must be rendered for non-selected card");
+
+        // All 3 sections must start near the left edge, NOT centered in the middle of the 480pt palette.
+        assert!(
+            doc_pos.x - palette_left < 110.0 && doc_pos.x < palette_center_x - 100.0,
+            "document row text x={} must be left-aligned near palette_left={palette_left} (center={palette_center_x})",
+            doc_pos.x
+        );
+        assert!(
+            card_pos.x - palette_left < 40.0 && card_pos.x < palette_center_x - 150.0,
+            "card row text x={} must be left-aligned near palette_left={palette_left} (center={palette_center_x})",
+            card_pos.x
+        );
+        assert!(
+            cmd_pos.x - palette_left < 40.0 && cmd_pos.x < palette_center_x - 150.0,
+            "command row text x={} must be left-aligned near palette_left={palette_left} (center={palette_center_x})",
+            cmd_pos.x
+        );
+        assert!(
+            link_pos.x > palette_center_x + 100.0,
+            "双链 button x={} must be anchored near the right edge (center={palette_center_x})",
+            link_pos.x
+        );
+
+        let click_at = |local: &mut UiLocalState, pos: egui::Pos2| -> Vec<UiIntent> {
+            let mut intents = Vec::new();
+            for pressed in [true, false] {
+                let out = ctx.run_pass(
+                    egui::RawInput {
+                        screen_rect: Some(screen_rect),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| render_command_palette(ctx, &vm, local, &mut intents),
+                );
+                out.drop_without_applying_deltas();
+            }
+            intents
+        };
+
+        // 1. Clicking left portion of document row selects the document.
+        let doc_click_pos = egui::pos2(doc_rect.min.x + 8.0, doc_rect.center().y);
+        let doc_intents = click_at(&mut local, doc_click_pos);
+        assert!(
+            doc_intents.contains(&UiIntent::SelectDocument(doc_id)),
+            "clicking left portion of document row must emit SelectDocument, got {doc_intents:?}"
+        );
+        assert!(!local.command_palette_open);
+
+        // 2. Clicking left portion of card row selects the card.
+        local.command_palette_open = true;
+        let card_click_pos = egui::pos2(card_rect.min.x + 8.0, card_rect.center().y);
+        let card_intents = click_at(&mut local, card_click_pos);
+        assert!(
+            card_intents.contains(&UiIntent::SelectCard(card_b)),
+            "clicking left portion of card row must emit SelectCard, got {card_intents:?}"
+        );
+        assert!(!local.command_palette_open);
+
+        // 3. Clicking right-anchored "双链" button emits CreateCardLink WITHOUT SelectCard.
+        local.command_palette_open = true;
+        let link_click_pos = link_rect.center();
+        let link_intents = click_at(&mut local, link_click_pos);
+        assert!(
+            link_intents.contains(&UiIntent::CreateCardLink {
+                source_id: card_a,
+                target_id: card_b,
+                label: None,
+            }),
+            "clicking 双链 must emit CreateCardLink, got {link_intents:?}"
+        );
+        assert!(
+            !link_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::SelectCard(_))),
+            "clicking 双链 must NEVER trigger SelectCard, got {link_intents:?}"
+        );
+        assert!(!local.command_palette_open);
     }
 }

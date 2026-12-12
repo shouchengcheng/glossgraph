@@ -284,6 +284,7 @@ fn e2e_closed_loop_pdf_excerpts_mindmap_links_undo_persist_and_relocate() {
         } => image_blob_hash.clone(),
         other => panic!("expected Region anchor, got {other:?}"),
     };
+    controller.flush_storage().unwrap();
     let blob_png_path = controller.blob_dir.join(format!("{blob_hash}.png"));
     assert!(
         blob_png_path.exists(),
@@ -1859,6 +1860,7 @@ fn e2e_delete_card_permanently_clears_db_region_anchor_and_disk_png_blob() {
         },
     );
 
+    ctrl.flush_storage().unwrap();
     let blob_png_path = vault_dir
         .join(".glossgraph")
         .join("blobs")
@@ -1867,8 +1869,6 @@ fn e2e_delete_card_permanently_clears_db_region_anchor_and_disk_png_blob() {
         blob_png_path.exists(),
         "expected region PNG blob on disk at {blob_png_path:?}"
     );
-
-    ctrl.flush_storage().unwrap();
     let db_path = vault_dir.join(".glossgraph").join("glossgraph.db");
     {
         let reader = StorageEngine::open(&db_path).unwrap();
@@ -2446,4 +2446,124 @@ fn e2e_locate_anchor_in_mindmap_expands_collapsed_ancestors_and_handles_unmapped
         "expected non-blocking Chinese Toast containing '已移出脑图', got {:?}",
         ctrl.status_message
     );
+}
+
+#[test]
+fn e2e_optimistic_region_excerpt_zero_rerender_direct_gpu_and_async_flush() {
+    let temp = TempDirGuard::new("optimistic-region-excerpt");
+    let vault_dir = temp.path.join("vault");
+    fs::create_dir_all(&vault_dir).unwrap();
+
+    let pdf_path = vault_dir.join("fast_excerpt.pdf");
+    fs::write(
+        &pdf_path,
+        create_minimal_test_pdf(&["GlossGraph Optimistic Fast Region Excerpt Page"]),
+    )
+    .unwrap();
+
+    let mut controller = AppController::open_vault_with_debounce(&vault_dir, 25).unwrap();
+
+    // Wait for vault scan to discover fast_excerpt.pdf, then select it and render page 0 into cached_page_rgba.
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "vault discovers fast_excerpt.pdf",
+        |c| c.state.snapshot().documents.len() == 1,
+    );
+    let doc_id = *controller.state.snapshot().documents.keys().next().unwrap();
+    controller.handle_intent(UiIntent::SelectDocument(doc_id));
+    poll_until(
+        &mut controller,
+        Duration::from_secs(5),
+        "page 0 rendered into cached_page_rgba",
+        |c| {
+            c.pending_page_texture
+                .as_ref()
+                .is_some_and(|t| t.doc_id == doc_id && t.page_idx == 0)
+        },
+    );
+    controller.pending_page_texture.take();
+    assert!(controller.take_pending_region_textures().is_empty());
+
+    // Invoke CropRegionExcerpt and assert IMMEDIATELY WITHOUT polling DocWorker at all!
+    let norm_rect = NormRect::new(0.10, 0.05, 0.40, 0.20).unwrap();
+    let started = Instant::now();
+    controller.handle_intents(vec![UiIntent::CropRegionExcerpt {
+        doc_id,
+        page_idx: 0,
+        norm_rect,
+        caption: "极速零往返截图".to_owned(),
+        add_to_mindmap: true,
+    }]);
+    let main_thread_elapsed = started.elapsed();
+    assert!(
+        main_thread_elapsed < Duration::from_millis(100),
+        "optimistic main-thread region excerpt took unexpectedly long: {main_thread_elapsed:?}"
+    );
+
+    // 1. Card, Anchor, and MindMapNode are IMMEDIATELY present in authoritative state (same-frame creation).
+    let snapshot = controller.state.snapshot();
+    assert_eq!(snapshot.cards.len(), 1);
+    assert_eq!(snapshot.anchors.len(), 1);
+    assert_eq!(snapshot.mindmap_nodes.len(), 1);
+    assert_eq!(
+        controller.status_message.as_deref(),
+        Some("已创建区域截图摘录")
+    );
+    assert!(controller.status_undoable);
+
+    let (&card_id, card) = snapshot.cards.iter().next().unwrap();
+    assert_eq!(card.excerpt_text, "极速零往返截图");
+    let anchor_id = card.anchor_id.unwrap();
+    let blob_hash = match &snapshot.anchors[&anchor_id].payload {
+        AnchorPayload::Region {
+            norm_rect: saved_rect,
+            image_blob_hash,
+            ..
+        } => {
+            assert_eq!(*saved_rect, norm_rect);
+            image_blob_hash.clone()
+        }
+        other => panic!("expected Region anchor, got {other:?}"),
+    };
+    assert!(!blob_hash.is_empty());
+
+    // 2. take_pending_region_textures() IMMEDIATELY yields raw RGBA pixels (zero PNG decode round-trip!).
+    let pending_textures = controller.take_pending_region_textures();
+    assert_eq!(pending_textures.len(), 1);
+    let tex = &pending_textures[0];
+    assert_eq!(tex.blob_hash, blob_hash);
+    assert!(tex.width > 0 && tex.height > 0);
+    assert_eq!(
+        tex.rgba.len(),
+        (tex.width as usize) * (tex.height as usize) * 4
+    );
+
+    // 3. flush_storage() drains both async PNG persist and SQLite WAL; disk PNG decodes cleanly and reopen recovers state.
+    controller.flush_storage().unwrap();
+    let blob_dir = vault_dir.join(".glossgraph").join("blobs");
+    let blob_png_path = blob_dir.join(format!("{blob_hash}.png"));
+    assert!(
+        blob_png_path.exists(),
+        "expected persisted PNG blob at {blob_png_path:?}"
+    );
+    let (decoded_w, decoded_h, decoded_rgba) =
+        gloss_doc::load_blob_rgba(&blob_dir, &blob_hash).unwrap();
+    assert_eq!((decoded_w, decoded_h), (tex.width, tex.height));
+    assert_eq!(decoded_rgba.as_slice(), &*tex.rgba);
+
+    drop(controller);
+
+    let reopened = AppController::open_vault_with_debounce(&vault_dir, 25).unwrap();
+    let reopened_snap = reopened.state.snapshot();
+    assert_eq!(reopened_snap.cards.len(), 1);
+    assert_eq!(reopened_snap.anchors.len(), 1);
+    assert_eq!(reopened_snap.mindmap_nodes.len(), 1);
+    assert_eq!(reopened_snap.cards[&card_id].excerpt_text, "极速零往返截图");
+    assert!(matches!(
+        &reopened_snap.anchors[&anchor_id].payload,
+        AnchorPayload::Region {
+            image_blob_hash, ..
+        } if image_blob_hash == &blob_hash
+    ));
 }

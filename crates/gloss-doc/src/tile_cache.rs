@@ -77,6 +77,28 @@ impl TileCache {
         self.lru.get(key).cloned()
     }
 
+    /// Retrieves the highest-resolution cached tile for `(doc_id, page_idx)` (largest
+    /// `zoom_thousandths`), promoting it to the most-recently-used position while sharing
+    /// the underlying `Arc<[u8]>` buffer zero-copy.
+    pub fn get_latest_for_page(
+        &mut self,
+        doc_id: DocumentId,
+        page_idx: u32,
+    ) -> Option<RenderedTile> {
+        let best_key = self
+            .lru
+            .iter()
+            .filter_map(|(k, _)| {
+                if k.doc_id == doc_id && k.page_idx == page_idx {
+                    Some(*k)
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|k| k.zoom_thousandths)?;
+        self.lru.get(&best_key).cloned()
+    }
+
     /// Inserts a rendered tile, evicting oldest entries until `current_bytes <= max_bytes`.
     ///
     /// If `tile.byte_len() > self.max_bytes`, the tile is not inserted (though any existing
@@ -242,5 +264,59 @@ mod tests {
         assert_eq!(cache.current_bytes(), 120);
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.get(&key).unwrap().rgba[0], 2);
+    }
+
+    #[test]
+    fn tile_cache_get_latest_for_page_prefers_highest_zoom_and_avoids_rerender() {
+        let doc_a = DocumentId::new();
+        let doc_b = DocumentId::new();
+        // Capacity holds 2 tiles of 100 bytes each (total 200 bytes)
+        let mut cache = TileCache::new(300);
+
+        let k_low = TileKey {
+            doc_id: doc_a,
+            page_idx: 2,
+            zoom_thousandths: 1000,
+        };
+        let k_high = TileKey {
+            doc_id: doc_a,
+            page_idx: 2,
+            zoom_thousandths: 1640,
+        };
+        let k_other_page = TileKey {
+            doc_id: doc_a,
+            page_idx: 3,
+            zoom_thousandths: 2000,
+        };
+        let k_other_doc = TileKey {
+            doc_id: doc_b,
+            page_idx: 2,
+            zoom_thousandths: 3000,
+        };
+
+        let low_tile = make_tile(100, 10);
+        let high_tile = make_tile(100, 42);
+        let high_ptr = high_tile.rgba.as_ptr();
+
+        // Insert high first (older in LRU), then low, then another page.
+        assert!(cache.insert(k_high, high_tile));
+        assert!(cache.insert(k_low, low_tile));
+        assert!(cache.insert(k_other_page, make_tile(100, 77)));
+
+        // Non-matching doc returns None.
+        assert!(cache.get_latest_for_page(doc_b, 2).is_none());
+
+        // Must return highest-zoom tile for (doc_a, page 2) with zero-copy Arc sharing.
+        let latest = cache.get_latest_for_page(doc_a, 2).unwrap();
+        assert_eq!(latest.rgba[0], 42);
+        assert_eq!(latest.rgba.as_ptr(), high_ptr);
+
+        // Because k_high was promoted to MRU, inserting a 100B tile must evict k_low (LRU),
+        // keeping k_high and k_other_page in the cache.
+        assert!(cache.insert(k_other_doc, make_tile(100, 99)));
+        assert!(cache.get(&k_low).is_none());
+        assert!(cache.get(&k_high).is_some());
+        assert!(cache.get(&k_other_page).is_some());
+        assert!(cache.get(&k_other_doc).is_some());
     }
 }

@@ -5,8 +5,9 @@ use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gloss_core::{
     AnchorId, AnchorPayload, AnnotationColor, AnnotationStyle, CardId, Command, CoreError,
@@ -92,16 +93,17 @@ pub struct PendingTextureUpdate {
     pub rgba: std::sync::Arc<[u8]>,
 }
 
-/// Newly decoded region crop PNG RGBA bitmap waiting for GPU texture upload on the UI thread.
+/// Newly cropped or decoded region RGBA bitmap waiting for GPU texture upload on the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingRegionTexture {
     pub blob_hash: String,
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<[u8]>,
 }
 
 type BlobLoadResult = (String, Result<(u32, u32, Vec<u8>), String>);
+type CachedPageRgba = (u32, u32, Arc<[u8]>);
 
 struct BlobLoaderWorker {
     req_tx: Option<Sender<String>>,
@@ -192,6 +194,7 @@ pub struct AppController {
     inflight_page_renders: HashMap<u32, (u32, CancellationToken)>,
     desired_render_pages: HashMap<u32, (u32, f32)>,
     rendered_page_scales: HashMap<(DocumentId, u32), u32>,
+    cached_page_rgba: HashMap<(DocumentId, u32), CachedPageRgba>,
     pending_vault_relative_paths: HashMap<PathBuf, String>,
     pending_open_imported_path: Option<PathBuf>,
     pending_doc_tasks: usize,
@@ -314,6 +317,7 @@ impl AppController {
             inflight_page_renders: HashMap::new(),
             desired_render_pages: HashMap::new(),
             rendered_page_scales: HashMap::new(),
+            cached_page_rgba: HashMap::new(),
             pending_vault_relative_paths: HashMap::new(),
             pending_open_imported_path: None,
             pending_doc_tasks: 0,
@@ -456,6 +460,7 @@ impl AppController {
                     self.doc_page_metrics.remove(doc_id);
                     self.doc_page_sizes_pt.remove(doc_id);
                     self.rendered_page_scales.retain(|&(d, _), _| d != *doc_id);
+                    self.cached_page_rgba.retain(|&(d, _), _| d != *doc_id);
                     self.loaded_doc_ids.remove(doc_id);
                     self.open_requested_doc_ids.remove(doc_id);
                     self.doc_path_exists.remove(doc_id);
@@ -582,6 +587,18 @@ impl AppController {
         }
     }
 
+    /// Processes a batch of [`UiIntent`]s in order, updating status message on error.
+    pub fn handle_intents(&mut self, intents: impl IntoIterator<Item = UiIntent>) {
+        for intent in intents {
+            self.handle_intent(intent);
+        }
+    }
+
+    /// Drains and returns all pending region crop RGBA textures waiting for GPU upload.
+    pub fn take_pending_region_textures(&mut self) -> Vec<PendingRegionTexture> {
+        std::mem::take(&mut self.pending_region_textures)
+    }
+
     /// Processes a [`UiIntent`], returning any validation, core, or worker submission error.
     pub fn try_handle_intent(&mut self, intent: UiIntent) -> Result<(), AppError> {
         match intent {
@@ -650,6 +667,7 @@ impl AppController {
                 self.doc_page_metrics.remove(&doc_id);
                 self.doc_page_sizes_pt.remove(&doc_id);
                 self.rendered_page_scales.retain(|&(d, _), _| d != doc_id);
+                self.cached_page_rgba.retain(|&(d, _), _| d != doc_id);
                 self.pending_page_textures.retain(|t| t.doc_id != doc_id);
                 if self
                     .pending_page_texture
@@ -813,6 +831,8 @@ impl AppController {
                     }
                 }
 
+                self.prune_cached_page_rgba();
+
                 if !self.loaded_doc_ids.contains(&doc_id) {
                     self.ensure_doc_open(doc_id);
                     return Ok(());
@@ -846,16 +866,63 @@ impl AppController {
                 add_to_mindmap,
             } => {
                 let mindmap = self.suggest_mindmap_insert_spec(add_to_mindmap, None);
-                self.docs.try_submit(DocRequest::CropRegion {
-                    doc_id,
-                    page_idx,
-                    norm_rect,
-                    caption,
-                    note_markdown: String::new(),
-                    mindmap,
-                    now_ms: Self::now_ms(),
-                })?;
-                self.pending_doc_tasks += 1;
+                if let Some((img_w, img_h, page_rgba)) =
+                    self.cached_page_rgba.get(&(doc_id, page_idx)).cloned()
+                {
+                    let t0 = Instant::now();
+                    let raw = gloss_doc::crop_rgba_raw(&page_rgba, img_w, img_h, norm_rect)?;
+                    let crop_us = t0.elapsed().as_micros();
+                    let raw_rgba: Arc<[u8]> = Arc::from(raw.rgba);
+
+                    let valid_mindmap = self.sanitize_mindmap_spec(mindmap);
+                    self.dispatch_command(Command::CreateRegionExcerpt {
+                        doc_id,
+                        page_idx,
+                        norm_rect,
+                        image_blob_hash: raw.hash.clone(),
+                        caption,
+                        note_markdown: String::new(),
+                        mindmap: valid_mindmap,
+                        now_ms: Self::now_ms(),
+                    })?;
+
+                    self.decoded_blob_hashes.insert(raw.hash.clone());
+                    self.blob_dimensions
+                        .insert(raw.hash.clone(), [raw.width, raw.height]);
+                    self.failed_blob_hashes.remove(&raw.hash);
+                    self.pending_region_textures
+                        .retain(|item| item.blob_hash != raw.hash);
+                    self.pending_region_textures.push(PendingRegionTexture {
+                        blob_hash: raw.hash.clone(),
+                        width: raw.width,
+                        height: raw.height,
+                        rgba: Arc::clone(&raw_rgba),
+                    });
+
+                    let _ = self
+                        .docs
+                        .persist_cropped_png_async(raw.hash, raw.width, raw.height, raw_rgba);
+                    tracing::debug!(
+                        target: "gloss_app::perf",
+                        crop_us,
+                        total_main_thread_us = t0.elapsed().as_micros(),
+                        width = raw.width,
+                        height = raw.height,
+                        "optimistic region excerpt created on main thread"
+                    );
+                    self.set_status("已创建区域截图摘录", true);
+                } else {
+                    self.docs.try_submit(DocRequest::CropRegion {
+                        doc_id,
+                        page_idx,
+                        norm_rect,
+                        caption,
+                        note_markdown: String::new(),
+                        mindmap,
+                        now_ms: Self::now_ms(),
+                    })?;
+                    self.pending_doc_tasks += 1;
+                }
             }
             UiIntent::SelectAnchor(anchor_id) => {
                 if let Some(anchor) = self.state.snapshot().anchors.get(&anchor_id).cloned() {
@@ -1218,14 +1285,56 @@ impl AppController {
                 page_idx,
                 norm_rect,
             } => {
-                self.docs.try_submit(DocRequest::RecropRegionAnchor {
-                    doc_id,
-                    page_idx,
-                    anchor_id,
-                    norm_rect,
-                    now_ms: Self::now_ms(),
-                })?;
-                self.pending_doc_tasks += 1;
+                if let Some((img_w, img_h, page_rgba)) =
+                    self.cached_page_rgba.get(&(doc_id, page_idx)).cloned()
+                {
+                    let t0 = Instant::now();
+                    let raw = gloss_doc::crop_rgba_raw(&page_rgba, img_w, img_h, norm_rect)?;
+                    let crop_us = t0.elapsed().as_micros();
+                    let raw_rgba: Arc<[u8]> = Arc::from(raw.rgba);
+
+                    self.dispatch_command(Command::UpdateRegionAnchorRect {
+                        anchor_id,
+                        norm_rect,
+                        image_blob_hash: raw.hash.clone(),
+                        now_ms: Self::now_ms(),
+                    })?;
+
+                    self.decoded_blob_hashes.insert(raw.hash.clone());
+                    self.blob_dimensions
+                        .insert(raw.hash.clone(), [raw.width, raw.height]);
+                    self.failed_blob_hashes.remove(&raw.hash);
+                    self.pending_region_textures
+                        .retain(|item| item.blob_hash != raw.hash);
+                    self.pending_region_textures.push(PendingRegionTexture {
+                        blob_hash: raw.hash.clone(),
+                        width: raw.width,
+                        height: raw.height,
+                        rgba: Arc::clone(&raw_rgba),
+                    });
+
+                    let _ = self
+                        .docs
+                        .persist_cropped_png_async(raw.hash, raw.width, raw.height, raw_rgba);
+                    tracing::debug!(
+                        target: "gloss_app::perf",
+                        crop_us,
+                        total_main_thread_us = t0.elapsed().as_micros(),
+                        width = raw.width,
+                        height = raw.height,
+                        "optimistic region anchor recropped on main thread"
+                    );
+                    self.set_status("已更新截图范围", true);
+                } else {
+                    self.docs.try_submit(DocRequest::RecropRegionAnchor {
+                        doc_id,
+                        page_idx,
+                        anchor_id,
+                        norm_rect,
+                        now_ms: Self::now_ms(),
+                    })?;
+                    self.pending_doc_tasks += 1;
+                }
             }
             UiIntent::RemoveDocument {
                 doc_id,
@@ -1542,6 +1651,9 @@ impl AppController {
                         if matches_inflight || matches_desired || matches_active {
                             self.rendered_page_scales
                                 .insert((doc_id, page_idx), zoom_thousandths);
+                            self.cached_page_rgba
+                                .insert((doc_id, page_idx), (width, height, Arc::clone(&rgba)));
+                            self.prune_cached_page_rgba();
                             let update = PendingTextureUpdate {
                                 doc_id,
                                 page_idx,
@@ -1981,7 +2093,7 @@ impl AppController {
                         blob_hash: hash,
                         width,
                         height,
-                        rgba,
+                        rgba: Arc::from(rgba),
                     });
                 }
                 Err(err) => {
@@ -2045,8 +2157,9 @@ impl AppController {
         self.request_all_card_region_previews();
     }
 
-    /// Flushes all pending SQLite storage transactions synchronously.
+    /// Flushes all pending asynchronous PNG blob writes and SQLite storage transactions synchronously.
     pub fn flush_storage(&self) -> Result<(), AppError> {
+        let _ = self.docs.flush_blobs();
         self.storage.flush()?;
         Ok(())
     }
@@ -2446,6 +2559,30 @@ impl AppController {
             .map(|n| n.order_index)
             .max()
             .map_or(0, |max_idx| max_idx.saturating_add(1))
+    }
+
+    fn prune_cached_page_rgba(&mut self) {
+        if let Some(active_doc_id) = self.active_doc_id {
+            let active_page = self.active_page_idx;
+            let (mut keep_min, mut keep_max) =
+                (active_page.saturating_sub(2), active_page.saturating_add(2));
+            if let Some((win_min, win_max)) = self.desired_render_page_bounds() {
+                keep_min = keep_min.min(win_min.saturating_sub(1));
+                keep_max = keep_max.max(win_max.saturating_add(1));
+            }
+            self.cached_page_rgba.retain(|&(doc_id, page_idx), _| {
+                doc_id == active_doc_id && page_idx >= keep_min && page_idx <= keep_max
+            });
+        } else {
+            self.cached_page_rgba.clear();
+        }
+    }
+}
+
+impl Drop for AppController {
+    fn drop(&mut self) {
+        let _ = self.docs.flush_blobs();
+        let _ = self.storage.flush();
     }
 }
 

@@ -15,7 +15,7 @@ use gloss_core::{
 
 use crate::backend::{BackendKind, LoadedPdfDocument, PageMetrics, PdfEngine};
 use crate::coords::{extract_text_selection, TextSelectionResult};
-use crate::crop::crop_rgba_to_png_blob;
+use crate::crop::{crop_rgba_raw, encode_and_persist_png_fast};
 use crate::error::DocError;
 use crate::fingerprint::{
     compute_file_fingerprint, find_relocated_file, import_document_to_vault, scan_vault_documents,
@@ -25,6 +25,9 @@ use crate::tile_cache::{RenderedTile, TileCache, TileKey, DEFAULT_TILE_CACHE_MAX
 
 /// Bounded request queue capacity (`cap = 16`) providing backpressure during rapid scrolling.
 pub const RENDER_QUEUE_CAPACITY: usize = 16;
+
+/// Bounded queue capacity for the dedicated background PNG blob persistence worker.
+pub const BLOB_PERSIST_QUEUE_CAPACITY: usize = 256;
 
 const CROP_RENDER_ZOOM: f32 = 2.0;
 
@@ -177,6 +180,18 @@ struct WorkerEnvelope {
     epoch: u64,
 }
 
+enum BlobPersistMsg {
+    Persist {
+        hash: String,
+        width: u32,
+        height: u32,
+        rgba: Arc<[u8]>,
+    },
+    Flush {
+        ack_tx: Sender<()>,
+    },
+}
+
 fn current_doc_epoch(doc_epochs: &Mutex<HashMap<DocumentId, u64>>, doc_id: DocumentId) -> u64 {
     doc_epochs
         .lock()
@@ -193,16 +208,19 @@ fn bump_doc_epoch(doc_epochs: &Mutex<HashMap<DocumentId, u64>>, doc_id: Document
     *entry
 }
 
-/// Background document worker pool with bounded queue (`cap = 16`), cancellation, and LRU tile cache.
+/// Background document worker pool with bounded queue (`cap = 16`), cancellation, LRU tile cache,
+/// and dedicated async PNG blob persistence worker.
 pub struct DocWorkerPool {
     req_tx: Option<Sender<WorkerEnvelope>>,
     resp_rx: Receiver<DocResponse>,
+    blob_tx: Option<Sender<BlobPersistMsg>>,
     tile_cache: Arc<Mutex<TileCache>>,
     doc_epochs: Arc<Mutex<HashMap<DocumentId, u64>>>,
     open_doc_count: Arc<AtomicUsize>,
     backend_kind: BackendKind,
     backend_status: String,
     worker_handle: Option<JoinHandle<()>>,
+    blob_worker_handle: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for DocWorkerPool {
@@ -249,6 +267,8 @@ impl DocWorkerPool {
 
         let (req_tx, req_rx) = bounded::<WorkerEnvelope>(RENDER_QUEUE_CAPACITY);
         let (resp_tx, resp_rx) = unbounded::<DocResponse>();
+        let (blob_tx, blob_rx) = bounded::<BlobPersistMsg>(BLOB_PERSIST_QUEUE_CAPACITY);
+        let persist_blob_dir = blob_dir.clone();
 
         let worker_handle = thread::Builder::new()
             .name("gloss-doc-worker".to_string())
@@ -265,15 +285,24 @@ impl DocWorkerPool {
             })
             .expect("failed to spawn gloss-doc worker thread");
 
+        let blob_worker_handle = thread::Builder::new()
+            .name("gloss-doc-blob-persist".to_string())
+            .spawn(move || {
+                run_blob_persist_loop(blob_rx, persist_blob_dir);
+            })
+            .expect("failed to spawn gloss-doc blob persist thread");
+
         Self {
             req_tx: Some(req_tx),
             resp_rx,
+            blob_tx: Some(blob_tx),
             tile_cache,
             doc_epochs,
             open_doc_count,
             backend_kind,
             backend_status,
             worker_handle: Some(worker_handle),
+            blob_worker_handle: Some(blob_worker_handle),
         }
     }
 
@@ -361,6 +390,40 @@ impl DocWorkerPool {
     pub fn backend_status(&self) -> &str {
         &self.backend_status
     }
+
+    /// Enqueues a raw cropped RGBA buffer for non-blocking background PNG encoding and atomic
+    /// persistence to `<blob_dir>/<hash>.png`.
+    ///
+    /// Returns [`DocError::QueueFull`] if the bounded persistence queue is currently at capacity.
+    pub fn persist_cropped_png_async(
+        &self,
+        hash: String,
+        width: u32,
+        height: u32,
+        rgba: Arc<[u8]>,
+    ) -> Result<(), DocError> {
+        let tx = self.blob_tx.as_ref().ok_or(DocError::DocumentNotLoaded)?;
+        match tx.try_send(BlobPersistMsg::Persist {
+            hash,
+            width,
+            height,
+            rgba,
+        }) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(DocError::QueueFull),
+            Err(TrySendError::Disconnected(_)) => Err(DocError::DocumentNotLoaded),
+        }
+    }
+
+    /// Synchronously waits until all previously enqueued asynchronous PNG blob persistence jobs
+    /// have completed and been atomically written to disk.
+    pub fn flush_blobs(&self) -> Result<(), DocError> {
+        let tx = self.blob_tx.as_ref().ok_or(DocError::DocumentNotLoaded)?;
+        let (ack_tx, ack_rx) = bounded::<()>(1);
+        tx.send(BlobPersistMsg::Flush { ack_tx })
+            .map_err(|_| DocError::DocumentNotLoaded)?;
+        ack_rx.recv().map_err(|_| DocError::DocumentNotLoaded)
+    }
 }
 
 impl Drop for DocWorkerPool {
@@ -368,6 +431,28 @@ impl Drop for DocWorkerPool {
         drop(self.req_tx.take());
         if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
+        }
+        drop(self.blob_tx.take());
+        if let Some(handle) = self.blob_worker_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_blob_persist_loop(rx: Receiver<BlobPersistMsg>, blob_dir: PathBuf) {
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            BlobPersistMsg::Persist {
+                hash,
+                width,
+                height,
+                rgba,
+            } => {
+                let _ = encode_and_persist_png_fast(&rgba, width, height, &hash, &blob_dir);
+            }
+            BlobPersistMsg::Flush { ack_tx } => {
+                let _ = ack_tx.send(());
+            }
         }
     }
 }
@@ -758,28 +843,35 @@ fn crop_page_region_to_blob(
 
     let doc = open_docs.get(&doc_id).ok_or(DocError::DocumentNotLoaded)?;
 
-    let zoom_thousandths = zoom_to_thousandths(CROP_RENDER_ZOOM);
-    let key = TileKey {
-        doc_id,
-        page_idx,
-        zoom_thousandths,
-    };
-
     let (width, height, rgba) = {
         let cached = tile_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&key);
+            .get_latest_for_page(doc_id, page_idx);
         if let Some(tile) = cached {
             (tile.width, tile.height, tile.rgba)
         } else {
             let rendered = doc.render_page(page_idx, CROP_RENDER_ZOOM)?;
+            let key = TileKey {
+                doc_id,
+                page_idx,
+                zoom_thousandths: zoom_to_thousandths(CROP_RENDER_ZOOM),
+            };
+            tile_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                key,
+                RenderedTile {
+                    width: rendered.width,
+                    height: rendered.height,
+                    rgba: Arc::clone(&rendered.rgba),
+                },
+            );
             (rendered.width, rendered.height, rendered.rgba)
         }
     };
 
-    let blob = crop_rgba_to_png_blob(&rgba, width, height, valid_rect, blob_dir)?;
-    Ok((valid_rect, blob.hash))
+    let raw = crop_rgba_raw(&rgba, width, height, valid_rect)?;
+    encode_and_persist_png_fast(&raw.rgba, raw.width, raw.height, &raw.hash, blob_dir)?;
+    Ok((valid_rect, raw.hash))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1503,6 +1595,60 @@ mod tests {
         assert_eq!(mock_pool.open_document_count(), 0);
 
         drop(mock_pool);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doc_worker_pool_persist_cropped_png_async_and_flush_blobs_writes_to_disk() {
+        let dir = temp_test_dir("worker-async-blob-persist");
+        let blob_dir = dir.join("blobs");
+        let pool = DocWorkerPool::new(&blob_dir);
+
+        // Create two distinct synthetic RGBA crops.
+        let w = 64u32;
+        let h = 64u32;
+        let mut buf1 = vec![0u8; (w * h * 4) as usize];
+        for (i, chunk) in buf1.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            chunk[0] = (i & 0xFF) as u8;
+            chunk[1] = ((i >> 4) & 0xFF) as u8;
+            chunk[2] = 180;
+            chunk[3] = 255;
+        }
+        let raw1 = crop_rgba_raw(&buf1, w, h, NormRect::new(0.0, 0.0, 0.5, 0.5).unwrap()).unwrap();
+
+        let buf2 = vec![99u8; (w * h * 4) as usize];
+        let raw2 =
+            crop_rgba_raw(&buf2, w, h, NormRect::new(0.25, 0.25, 0.5, 0.5).unwrap()).unwrap();
+        assert_ne!(raw1.hash, raw2.hash);
+
+        // 1. Enqueue raw1 and verify flush_blobs() waits until PNG is persisted and decodable.
+        pool.persist_cropped_png_async(
+            raw1.hash.clone(),
+            raw1.width,
+            raw1.height,
+            Arc::from(raw1.rgba.clone()),
+        )
+        .unwrap();
+        pool.flush_blobs().unwrap();
+
+        let (dec_w1, dec_h1, dec_rgba1) = load_blob_rgba(&blob_dir, &raw1.hash).unwrap();
+        assert_eq!((dec_w1, dec_h1), (raw1.width, raw1.height));
+        assert_eq!(dec_rgba1, raw1.rgba);
+
+        // 2. Enqueue raw2 and drop pool WITHOUT calling flush_blobs(); Drop must drain the queue.
+        pool.persist_cropped_png_async(
+            raw2.hash.clone(),
+            raw2.width,
+            raw2.height,
+            Arc::from(raw2.rgba.clone()),
+        )
+        .unwrap();
+        drop(pool);
+
+        let (dec_w2, dec_h2, dec_rgba2) = load_blob_rgba(&blob_dir, &raw2.hash).unwrap();
+        assert_eq!((dec_w2, dec_h2), (raw2.width, raw2.height));
+        assert_eq!(dec_rgba2, raw2.rgba);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

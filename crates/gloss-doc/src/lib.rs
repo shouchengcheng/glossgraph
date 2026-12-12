@@ -21,7 +21,10 @@ pub use backend::{
 pub use coords::{
     extract_text_selection, norm_rect_to_pixel, pdf_rect_to_norm, CharBox, TextSelectionResult,
 };
-pub use crop::{crop_rgba_to_png_blob, load_blob_rgba, CroppedBlob};
+pub use crop::{
+    crop_rgba_raw, crop_rgba_to_png_blob, encode_and_persist_png_fast, load_blob_rgba, CroppedBlob,
+    RawCroppedRgba,
+};
 pub use error::DocError;
 pub use fingerprint::{
     compute_file_fingerprint, find_relocated_file, import_document_to_vault, scan_vault_documents,
@@ -33,5 +36,6 @@ pub use reflow_backend::{
 };
 pub use tile_cache::{RenderedTile, TileCache, TileKey, DEFAULT_TILE_CACHE_MAX_BYTES};
 pub use worker::{
-    CancellationToken, DocRequest, DocResponse, DocWorkerPool, RENDER_QUEUE_CAPACITY,
+    CancellationToken, DocRequest, DocResponse, DocWorkerPool, BLOB_PERSIST_QUEUE_CAPACITY,
+    RENDER_QUEUE_CAPACITY,
 };
