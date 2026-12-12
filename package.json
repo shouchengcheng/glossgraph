@@ -4,10 +4,10 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --host 0.0.0.0 --port 3000",
-    "build": "vite build",
-    "lint": "tsc --noEmit",
-    "preview": "vite preview --host 0.0.0.0 --port 3000"
+    "dev": "vite --config android/preview/vite.config.ts --host 0.0.0.0 --port 3000",
+    "build": "vite build --config android/preview/vite.config.ts",
+    "lint": "tsc --noEmit -p android/preview/tsconfig.json",
+    "preview": "vite preview --config android/preview/vite.config.ts --host 0.0.0.0 --port 3000"
   },
   "dependencies": {
     "lucide-react": "^0.475.0",
