@@ -1,6 +1,7 @@
 # GlossGraph Android 客户端架构设计文档
 
 > **文档路径**：`android/docs/architecture/ARCHITECTURE.md`  
+> **开发分支**：`main`（原 `Android_dev` 已合并，后续开发统一在 `main` 进行）  
 > **技术栈**：原生 Kotlin + Jetpack Compose (Material 3) + Room SQLite WAL (Schema v4) + Android `PdfRenderer`  
 > **隔离原则**：全部 Android 源码、测试、预览与文档严格收口于 `android/` 目录内，绝不修改桌面端 Rust Workspace。
 

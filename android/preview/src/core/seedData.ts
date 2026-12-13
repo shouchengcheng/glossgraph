@@ -128,7 +128,7 @@ export const SEED_DOCUMENTS: GlossDocument[] = [
           },
           {
             id: 'md1-b1',
-            text: 'Android_dev 分支基于 Kotlin + Jetpack Compose + Material 3 + Room SQLite 构建，与桌面端共享 Schema v4 表结构（documents / anchors / cards / card_anchors / mindmap_nodes / card_links），严格保持 Local-First 零云端依赖。',
+            text: 'GlossGraph Android 端（main 分支 android/ 目录）基于 Kotlin + Jetpack Compose + Material 3 + Room SQLite 构建，与桌面端共享 Schema v4 表结构（documents / anchors / cards / card_anchors / mindmap_nodes / card_links），严格保持 Local-First 零云端依赖。',
             normRect: { x: 0.08, y: 0.18, width: 0.84, height: 0.16 },
           },
           {

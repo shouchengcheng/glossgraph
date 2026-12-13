@@ -2,7 +2,7 @@
 
 **GlossGraph Android** 是 GlossGraph 精读与知识整理工具的移动端实现，聚焦于「**多格式文档精读 → 纯区域截图卡片 → 无限画布脑图 → 卡片双向链接**」的本地离线（Local-First）闭环工作流，并与桌面端 Rust 版本保持 `<工作文件夹>/.glossgraph/glossgraph.db`（SQLite WAL，Schema v4）与 `.glossgraph/assets/` 数据互通。
 
-> 所有 Android 相关源码、配置、架构文档、功能变更记录（FCR）、测试与预览文件均统一收口在 `android/` 目录下，严格隔离且不干扰仓库原有 Rust 桌面端结构（详见 `android/AGENTS.md`）。
+> 后续开发均直接在 **`main`** 分支进行；所有 Android 相关源码、配置、架构文档、功能变更记录（FCR）、测试与预览文件均统一收口在 `android/` 目录下，严格隔离且不干扰仓库原有 Rust 桌面端结构（详见 `android/AGENTS.md`）。
 
 ---
 
@@ -117,7 +117,7 @@ npm run build
 仓库已配置独立的 Android 发布工作流 `.github/workflows/release-android.yml`（与 Windows 发布流完全隔离，默认发布至独立滚动标签 `android-latest`，不覆盖桌面端 `latest`）：
 
 - **触发方式**：
-  - 推送 `Android_dev` 或 `main` 分支中 `android/app/**`、`android/gradle/**`、Gradle 构建脚本变更 → 自动构建并更新滚动预发布 `android-latest`。
+  - 推送 `main` 分支中 `android/app/**`、`android/gradle/**`、Gradle 构建脚本变更 → 自动构建并更新滚动预发布 `android-latest`。
   - 推送语义化标签 `android-v*`（例如 `git tag android-v0.2.0 && git push origin android-v0.2.0`）→ 自动生成正式 GitHub Release 并自动注入 APK `versionName` 与 `versionCode`。
   - 在 GitHub Actions 页面手动点击 **Run workflow (`workflow_dispatch`)**，可指定自定义 `release_tag` 及是否附带 Debug APK。
 - **发布产物**：

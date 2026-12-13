@@ -6,7 +6,8 @@
 
 ## 1. 绝对目录沙箱红线（Strict Directory Sandbox — 违反即失败）
 
-- **唯一可写目录**：所有 Android 开发、测试、配置、预览与文档变更，**只能创建、修改或删除 `android/` 目录下的文件**。
+- **开发主干分支**：原 `Android_dev` 已并入 **`main`**，后续所有 Android 端开发、迭代与 FCR 记录均直接在 `main` 分支进行（仍严格遵守下方 `android/` 目录沙箱边界，绝不干扰桌面端 Rust 开发）。
+- **唯一可写目录**：所有 Android 开发、测试、配置、预览与文档变更，**只能创建、修改或删除 `android/` 目录下的文件**（若涉及 GitHub Actions 工作流，仅允许维护独立的 `.github/workflows/release-android.yml`）。
 - **绝对禁区（严格只读）**：
   - 严禁修改仓库根目录的 `Cargo.toml`、`Cargo.lock`、`AGENTS.md`、`README.md`、`.gitignore`。
   - 严禁修改 `apps/**`、`crates/**`、`docs/**`。

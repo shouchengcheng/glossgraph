@@ -3,7 +3,6 @@ name: Release Android APK
 on:
   push:
     branches:
-      - Android_dev
       - main
     paths:
       - 'android/app/**'

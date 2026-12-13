@@ -2,7 +2,7 @@
 
 - **日期**：YYYY-MM-DD
 - **状态**：Draft / In Progress / Completed / Reverted
-- **分支**：`Android_dev`
+- **分支**：`main`
 - **影响目录（严格限定在 `android/` 内）**：`android/app/...`、`android/preview/...`
 
 ---
