@@ -2,20 +2,37 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyAutoTidyLayout,
+  batchMoveMindMapNodes,
   createCardLink,
   createInitialHistory,
   createRegionExcerpt,
   createTextExcerpt,
   deleteCardPermanently,
   deleteDocument,
+  detachMindMapNode,
   fuzzyMatchScore,
   getCardsBoundToDocument,
+  groupMindMapNodes,
+  indentMindMapNode,
+  moveMindMapNodeRelation,
+  moveMindMapSiblingStep,
+  outdentMindMapNode,
   redoHistory,
   removeMindMapNode,
   reparentMindMapNode,
+  toggleNodeCollapse,
   undoHistory,
   updateCard,
+  updateRegionAnchor,
 } from './engine';
+import { collectSubtreeNodeIds, orderedSiblings } from './mindmapRelations';
+import {
+  buildVersionedBlobHash,
+  computeMinNormalizedSize,
+  hitTestRegionBox,
+  moveRegionRect,
+  resizeRegionRect,
+} from './regionGeometry';
 import {
   aabbsOverlap,
   buildLinkIndex,
@@ -26,6 +43,22 @@ import { createSeedWorkspace } from './seedData';
 import { DEFAULT_LAYOUT_CONFIG, cardResolvableSourceAnchor } from './types';
 import { clampNormRect, computeCropViewportTransform } from './regionCrop';
 import { buildDocumentFromText } from './documentImport';
+import {
+  MINDMAP_MAX_ZOOM,
+  MINDMAP_MIN_ZOOM,
+  applyCentroidZoomAndPan,
+  clampSplitRatio,
+  computeFitToViewCamera,
+  computeVisibleWorldRect,
+  intersectsWorldViewport,
+  isLargeScreenDesktopLayout,
+  nodeFilterAlpha,
+  safeCentroidDelta,
+  screenToWorld,
+  shouldSuspendPdfRerender,
+  stepInertialFling,
+  worldToScreen,
+} from './mindmapCamera';
 
 test('computeForestLayoutWithSizes guarantees zero pairwise AABB overlap for mixed cards', () => {
   const snapshot = createSeedWorkspace();
@@ -280,3 +313,314 @@ test('buildDocumentFromText splits Markdown into headings and paginated passages
   assert.equal(doc.pages[1].passages[0].heading, true);
   assert.equal(doc.pages[1].passages[0].text, 'Page 2 Heading');
 });
+
+test('createRegionExcerpt places newly cropped child card without overlapping existing region cards', () => {
+  const initial = createInitialHistory(createSeedWorkspace());
+  const res = createRegionExcerpt(initial, {
+    docId: 'doc-spatial-graph',
+    pageIdx: 0,
+    normRect: { x: 0.12, y: 0.18, width: 0.6, height: 0.18 },
+    color: 'Blue',
+    previewLabel: 'Active reading workflows',
+    parentNodeId: 'nod-1',
+  });
+  const snap = res.state.snapshot;
+  const nodes = Object.values(snap.mindMapNodes);
+  for (let i = 0; i < nodes.length; i++) {
+    for (let j = i + 1; j < nodes.length; j++) {
+      const a = nodes[i];
+      const b = nodes[j];
+      const cardA = snap.cards[a.cardId];
+      const cardB = snap.cards[b.cardId];
+      const sizeA = estimateNodeSize(
+        cardA,
+        Boolean(cardA?.anchorId && snap.anchors[cardA.anchorId]?.payload.kind === 'Region'),
+        true
+      );
+      const sizeB = estimateNodeSize(
+        cardB,
+        Boolean(cardB?.anchorId && snap.anchors[cardB.anchorId]?.payload.kind === 'Region'),
+        true
+      );
+      assert.equal(
+        aabbsOverlap(a.x, a.y, sizeA, b.x, b.y, sizeB),
+        false,
+        `Nodes ${a.id} and ${b.id} must not overlap after region excerpt creation`
+      );
+    }
+  }
+});
+
+test('hitTestRegionBox enforces strict Z-Order: corner handle (>=48px) > body > scroll', () => {
+  const rect = { x: 0.2, y: 0.2, width: 0.4, height: 0.3 };
+  // Near TopLeft corner inside body -> TopLeft corner handle MUST win
+  assert.equal(
+    hitTestRegionBox({
+      touchXPx: 215,
+      touchYPx: 215,
+      selectedRect: rect,
+      pageWidthPx: 1000,
+      pageHeightPx: 1000,
+      handleHitRadiusPx: 24,
+    }),
+    'TopLeft'
+  );
+  // Slightly outside BottomRight corner inside 48px invisible hit zone -> BottomRight wins
+  assert.equal(
+    hitTestRegionBox({
+      touchXPx: 620,
+      touchYPx: 520,
+      selectedRect: rect,
+      pageWidthPx: 1000,
+      pageHeightPx: 1000,
+      handleHitRadiusPx: 24,
+    }),
+    'BottomRight'
+  );
+  // Interior away from corners -> Body wins
+  assert.equal(
+    hitTestRegionBox({
+      touchXPx: 400,
+      touchYPx: 350,
+      selectedRect: rect,
+      pageWidthPx: 1000,
+      pageHeightPx: 1000,
+      handleHitRadiusPx: 24,
+    }),
+    'Body'
+  );
+  // Outside box -> None (scroll passthrough)
+  assert.equal(
+    hitTestRegionBox({
+      touchXPx: 50,
+      touchYPx: 50,
+      selectedRect: rect,
+      pageWidthPx: 1000,
+      pageHeightPx: 1000,
+      handleHitRadiusPx: 24,
+    }),
+    'None'
+  );
+});
+
+test('moveRegionRect and resizeRegionRect strictly clamp within [0, 1] and preserve >= 24px min size', () => {
+  const initial = { x: 0.2, y: 0.25, width: 0.3, height: 0.2 };
+  const movedFar = moveRegionRect(initial, 10, 10);
+  assert.ok(Math.abs(movedFar.x - 0.7) < 1e-6);
+  assert.ok(Math.abs(movedFar.y - 0.8) < 1e-6);
+  assert.ok(Math.abs(movedFar.width - 0.3) < 1e-6);
+  assert.ok(Math.abs(movedFar.height - 0.2) < 1e-6);
+
+  const { minNormWidth, minNormHeight } = computeMinNormalizedSize(480, 640, 24);
+  const shrunk = resizeRegionRect(initial, 'BottomRight', -5, -5, minNormWidth, minNormHeight);
+  assert.ok(shrunk.width >= minNormWidth - 1e-6);
+  assert.ok(shrunk.height >= minNormHeight - 1e-6);
+  assert.ok(shrunk.x >= 0 && shrunk.y >= 0);
+  assert.ok(shrunk.x + shrunk.width <= 1 + 1e-6);
+  assert.ok(shrunk.y + shrunk.height <= 1 + 1e-6);
+});
+
+test('updateRegionAnchor assigns versioned imageBlobHash and resolves local MindMap overlap when taller', () => {
+  const initial = createInitialHistory(createSeedWorkspace());
+  const beforeNod3Y = initial.snapshot.mindMapNodes['nod-3'].y;
+  // Make anc-2 (nod-2, right above nod-3) very tall and narrow so its preview height grows substantially
+  const updated = updateRegionAnchor(initial, {
+    anchorId: 'anc-2',
+    normRect: { x: 0.1, y: 0.1, width: 0.25, height: 0.65 },
+    rev: 7,
+    showNotes: true,
+  });
+
+  assert.equal(updated.anchor.payload.kind, 'Region');
+  if (updated.anchor.payload.kind === 'Region') {
+    assert.equal(updated.anchor.payload.imageBlobHash, buildVersionedBlobHash('crd-2', 7));
+    assert.equal(updated.anchor.payload.normRect.height, 0.65);
+  }
+  // Verify nod-2 and nod-3 do not overlap after incremental reflow
+  const snap = updated.state.snapshot;
+  const n2 = snap.mindMapNodes['nod-2'];
+  const n3 = snap.mindMapNodes['nod-3'];
+  const anc2 = snap.anchors['anc-2'];
+  const anc3 = snap.anchors['anc-3'];
+  const s2 = estimateNodeSize(
+    snap.cards['crd-2'],
+    true,
+    true,
+    anc2.payload.kind === 'Region' ? anc2.payload.normRect : undefined
+  );
+  const s3 = estimateNodeSize(
+    snap.cards['crd-3'],
+    true,
+    true,
+    anc3.payload.kind === 'Region' ? anc3.payload.normRect : undefined
+  );
+  assert.equal(aabbsOverlap(n2.x, n2.y, s2, n3.x, n3.y, s3), false);
+  assert.ok(n3.y >= beforeNod3Y, 'Sibling below taller card must stay at or move below original Y');
+});
+
+test('applyCentroidZoomAndPan keeps world point fixed at centroid and clamps 0.15x-4.0x', () => {
+  const initial = { panX: 110, panY: -40, zoom: 1.0 };
+  const cx = 420;
+  const cy = 280;
+  const worldBefore = screenToWorld(cx, cy, initial);
+  const zoomed = applyCentroidZoomAndPan(initial, cx, cy, 2.2, 0, 0);
+  const screenAfter = worldToScreen(worldBefore.x, worldBefore.y, zoomed);
+  assert.ok(Math.abs(zoomed.zoom - 2.2) < 1e-6);
+  assert.ok(Math.abs(screenAfter.x - cx) < 1e-4);
+  assert.ok(Math.abs(screenAfter.y - cy) < 1e-4);
+
+  assert.equal(applyCentroidZoomAndPan(initial, cx, cy, 0.01).zoom, MINDMAP_MIN_ZOOM);
+  assert.equal(applyCentroidZoomAndPan(initial, cx, cy, 99).zoom, MINDMAP_MAX_ZOOM);
+
+  // Two fingers -> one finger transition must suppress centroid jump
+  const suppressed = safeCentroidDelta(400, 300, 180, 490, true);
+  assert.deepEqual(suppressed, { dx: 0, dy: 0 });
+  const normal = safeCentroidDelta(400, 300, 412, 290, false);
+  assert.deepEqual(normal, { dx: 12, dy: -10 });
+});
+
+test('stepInertialFling decays velocity smoothly until below stop threshold', () => {
+  let vx = 1400;
+  let vy = -600;
+  let totalX = 0;
+  let steps = 0;
+  let done = false;
+  while (!done && steps < 300) {
+    const res = stepInertialFling(vx, vy, 1 / 60);
+    totalX += res.dx;
+    vx = res.nextVx;
+    vy = res.nextVy;
+    done = res.done;
+    steps += 1;
+  }
+  assert.equal(done, true);
+  assert.ok(totalX > 150, 'Fling should glide meaningfully before stopping');
+  assert.equal(vx, 0);
+  assert.equal(vy, 0);
+});
+
+test('computeVisibleWorldRect and frustum culling filter offscreen nodes accurately', () => {
+  const cam = { panX: 0, panY: 0, zoom: 1 };
+  const visible = computeVisibleWorldRect(cam, 800, 600, 100);
+  assert.equal(intersectsWorldViewport(100, 100, 240, 140, visible), true);
+  assert.equal(intersectsWorldViewport(860, 200, 240, 140, visible), true);
+  assert.equal(intersectsWorldViewport(1400, 200, 240, 140, visible), false);
+
+  const fit = computeFitToViewCamera({ left: 0, top: 0, right: 600, bottom: 400 }, 1000, 800);
+  const center = worldToScreen(300, 200, fit);
+  assert.ok(Math.abs(center.x - 500) < 0.5);
+  assert.ok(Math.abs(center.y - 400) < 0.5);
+});
+
+test('desktop split layout rules enforce 720px breakpoint, 25%-75% clamp, PDF freeze, and 20% tag dimming', () => {
+  assert.equal(isLargeScreenDesktopLayout(719), false);
+  assert.equal(isLargeScreenDesktopLayout(720), true);
+  assert.equal(clampSplitRatio(0.1), 0.25);
+  assert.equal(clampSplitRatio(0.9), 0.75);
+  assert.equal(shouldSuspendPdfRerender(true, false), true);
+  assert.equal(shouldSuspendPdfRerender(false, true), true);
+  assert.equal(shouldSuspendPdfRerender(false, false), false);
+
+  const seed = createSeedWorkspace();
+  const card = seed.cards['crd-1'];
+  assert.equal(nodeFilterAlpha(card, null), 1);
+  assert.equal(nodeFilterAlpha(card, card.tags[0]), 1);
+  assert.equal(nodeFilterAlpha(card, 'non-matching-tag'), 0.2);
+});
+
+test('moveMindMapNodeRelation reorders siblings and restores exact order on Undo', () => {
+  const initial = createInitialHistory(createSeedWorkspace());
+  // nod-2 and nod-3 are children of nod-1 in seed workspace
+  const beforeOrder = orderedSiblings(initial.snapshot.mindMapNodes, 'nod-1').map((n) => n.id);
+  assert.deepEqual(beforeOrder, ['nod-2', 'nod-3']);
+
+  const moved = moveMindMapSiblingStep(initial, 'nod-3', -1);
+  assert.ok(moved.result);
+  assert.deepEqual(
+    orderedSiblings(moved.state.snapshot.mindMapNodes, 'nod-1').map((n) => n.id),
+    ['nod-3', 'nod-2']
+  );
+  assert.equal(moved.state.snapshot.mindMapNodes['nod-3'].orderIndex, 0);
+  assert.equal(moved.state.snapshot.mindMapNodes['nod-2'].orderIndex, 1);
+
+  const undone = undoHistory(moved.state);
+  assert.deepEqual(
+    orderedSiblings(undone.snapshot.mindMapNodes, 'nod-1').map((n) => n.id),
+    ['nod-2', 'nod-3']
+  );
+});
+
+test('moveMindMapNodeRelation rejects self, child, and grandchild cycles via DAG check', () => {
+  // Seed tree: nod-1 -> nod-2 -> nod-4
+  const initial = createInitialHistory(createSeedWorkspace());
+  const subtree = collectSubtreeNodeIds(initial.snapshot.mindMapNodes, ['nod-1']);
+  assert.equal(subtree.has('nod-1'), true);
+  assert.equal(subtree.has('nod-2'), true);
+  assert.equal(subtree.has('nod-4'), true);
+
+  for (const target of ['nod-1', 'nod-2', 'nod-4']) {
+    assert.throws(() => moveMindMapNodeRelation(initial, 'nod-1', target, 0), /CycleDetected/);
+  }
+});
+
+test('moveMindMapNodeRelation auto-expands collapsed target parent and Undo restores collapsed state', () => {
+  const initial = createInitialHistory(createSeedWorkspace());
+  // Collapse nod-3, then reparent nod-4 under nod-3
+  const collapsedState = toggleNodeCollapse(initial, 'nod-3');
+  assert.equal(collapsedState.snapshot.mindMapNodes['nod-3'].collapsed, true);
+
+  const moved = moveMindMapNodeRelation(collapsedState, 'nod-4', 'nod-3', 0);
+  assert.equal(moved.result.expandedParentId, 'nod-3');
+  assert.equal(moved.state.snapshot.mindMapNodes['nod-3'].collapsed, false);
+  assert.equal(moved.state.snapshot.mindMapNodes['nod-4'].parentId, 'nod-3');
+
+  const undone = undoHistory(moved.state);
+  assert.equal(undone.snapshot.mindMapNodes['nod-4'].parentId, 'nod-2');
+  assert.equal(undone.snapshot.mindMapNodes['nod-3'].collapsed, true);
+});
+
+test('indent, outdent, and detach adjust hierarchy cleanly with atomic Undo', () => {
+  const initial = createInitialHistory(createSeedWorkspace());
+  // Indent nod-3 -> becomes child of preceding sibling nod-2
+  const indented = indentMindMapNode(initial, 'nod-3');
+  assert.ok(indented.result);
+  assert.equal(indented.state.snapshot.mindMapNodes['nod-3'].parentId, 'nod-2');
+
+  // Outdent nod-3 -> becomes sibling immediately following nod-2 under nod-1
+  const outdented = outdentMindMapNode(indented.state, 'nod-3');
+  assert.ok(outdented.result);
+  assert.equal(outdented.state.snapshot.mindMapNodes['nod-3'].parentId, 'nod-1');
+
+  // Detach nod-3 -> independent root node
+  const detached = detachMindMapNode(outdented.state, 'nod-3');
+  assert.equal(detached.state.snapshot.mindMapNodes['nod-3'].parentId, null);
+
+  const undone = undoHistory(detached.state);
+  assert.equal(undone.snapshot.mindMapNodes['nod-3'].parentId, 'nod-1');
+});
+
+test('groupMindMapNodes and batchMoveMindMapNodes update atomically and support single-step Undo', () => {
+  const initial = createInitialHistory(createSeedWorkspace());
+  const cardCountBefore = Object.keys(initial.snapshot.cards).length;
+
+  const grouped = groupMindMapNodes(initial, ['nod-2', 'nod-3'], '核心分组');
+  assert.ok(grouped.result?.createdGroupNode);
+  const groupNodeId = grouped.result!.createdGroupNode!.id;
+  assert.equal(Object.keys(grouped.state.snapshot.cards).length, cardCountBefore + 1);
+  assert.equal(grouped.state.snapshot.mindMapNodes[groupNodeId].parentId, 'nod-1');
+  assert.equal(grouped.state.snapshot.mindMapNodes['nod-2'].parentId, groupNodeId);
+  assert.equal(grouped.state.snapshot.mindMapNodes['nod-3'].parentId, groupNodeId);
+
+  const undoneGroup = undoHistory(grouped.state);
+  assert.equal(Object.keys(undoneGroup.snapshot.cards).length, cardCountBefore);
+  assert.equal(undoneGroup.snapshot.mindMapNodes[groupNodeId], undefined);
+  assert.equal(undoneGroup.snapshot.mindMapNodes['nod-2'].parentId, 'nod-1');
+
+  // Batch detach nod-2 and nod-3
+  const batchDetached = batchMoveMindMapNodes(initial, ['nod-2', 'nod-3'], null);
+  assert.ok(batchDetached.result);
+  assert.equal(batchDetached.state.snapshot.mindMapNodes['nod-2'].parentId, null);
+  assert.equal(batchDetached.state.snapshot.mindMapNodes['nod-3'].parentId, null);
+});
+
+

@@ -1,10 +1,11 @@
 import React, { useLayoutEffect, useRef, useState } from 'react';
-import { Anchor, GlossDocument } from '../core/types';
+import { Anchor, GlossDocument, NormRect } from '../core/types';
 import { computeCropViewportTransform } from '../core/regionCrop';
 
 interface RegionCropPreviewProps {
   anchor: Anchor;
   document?: GlossDocument;
+  liveNormRect?: NormRect;
   maxHeight?: number;
   fallbackWidth?: number;
   showHeader?: boolean;
@@ -23,6 +24,7 @@ const CANONICAL_PAGE_WIDTH = 640;
 export const RegionCropPreview: React.FC<RegionCropPreviewProps> = ({
   anchor,
   document,
+  liveNormRect,
   maxHeight = 148,
   fallbackWidth = 212,
   showHeader = true,
@@ -34,9 +36,11 @@ export const RegionCropPreview: React.FC<RegionCropPreviewProps> = ({
 
   const payload = anchor.payload.kind === 'Region' ? anchor.payload : null;
   const page = document?.pages[anchor.pageIdx];
+  const isLiveDragging = Boolean(liveNormRect);
+  const activeNormRect = liveNormRect ?? payload?.normRect;
 
   useLayoutEffect(() => {
-    if (!payload || payload.cropImageDataUrl) return;
+    if (!payload || (payload.cropImageDataUrl && !isLiveDragging)) return;
     const updateDims = () => {
       if (hostRef.current && hostRef.current.clientWidth > 20) {
         setHostWidth(hostRef.current.clientWidth);
@@ -52,12 +56,12 @@ export const RegionCropPreview: React.FC<RegionCropPreviewProps> = ({
     if (hostRef.current) ro.observe(hostRef.current);
     if (pageSurfaceRef.current) ro.observe(pageSurfaceRef.current);
     return () => ro.disconnect();
-  }, [payload?.cropImageDataUrl, anchor.id, page?.pageIdx, document?.id]);
+  }, [payload?.cropImageDataUrl, isLiveDragging, anchor.id, page?.pageIdx, document?.id]);
 
-  if (!payload) return null;
+  if (!payload || !activeNormRect) return null;
 
   const transform = computeCropViewportTransform({
-    normRect: payload.normRect,
+    normRect: activeNormRect,
     pageWidth: CANONICAL_PAGE_WIDTH,
     pageHeight: measuredPageHeight,
     maxWidth: hostWidth,
@@ -67,19 +71,24 @@ export const RegionCropPreview: React.FC<RegionCropPreviewProps> = ({
   return (
     <div
       data-testid={`region-preview-${anchor.id}`}
-      className="rounded-lg bg-[#1A1C20] border border-white/[0.08] p-2"
+      data-live-preview={isLiveDragging ? 'true' : 'false'}
+      className={`rounded-lg bg-[#1A1C20] border p-2 ${
+        isLiveDragging ? 'border-[#0A84FF]/70' : 'border-white/[0.08]'
+      }`}
     >
       {showHeader && (
         <div className="flex items-center justify-between text-[10px] text-[#9CA3AF] mb-1.5 gap-2">
           <span className="truncate">
-            {payload.previewLabel ?? `第 ${anchor.pageIdx + 1} 页区域截图`}
+            {isLiveDragging
+              ? `实时调节中 · ${Math.round(activeNormRect.width * 100)}%×${Math.round(activeNormRect.height * 100)}%`
+              : payload.previewLabel ?? `第 ${anchor.pageIdx + 1} 页区域截图`}
           </span>
           <span className="font-mono-tabular shrink-0">P{anchor.pageIdx + 1}</span>
         </div>
       )}
 
       <div ref={hostRef} className="w-full flex justify-center">
-        {payload.cropImageDataUrl ? (
+        {payload.cropImageDataUrl && !isLiveDragging ? (
           <img
             src={payload.cropImageDataUrl}
             alt={payload.previewLabel ?? `第 ${anchor.pageIdx + 1} 页区域截图`}

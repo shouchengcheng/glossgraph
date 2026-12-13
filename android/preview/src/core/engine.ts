@@ -14,8 +14,20 @@ import {
   computeForestLayoutWithSizes,
   estimateNodeSize,
   getAncestorIds,
+  resolveLocalOverlapAfterResize,
   suggestChildPositionWithSizes,
 } from './layout';
+import { buildVersionedBlobHash } from './regionGeometry';
+import {
+  RelationMutationResult,
+  batchMoveNodesInSnapshot,
+  detachNodeInSnapshot,
+  groupNodesInSnapshot,
+  indentNodeInSnapshot,
+  moveNodeInSnapshot,
+  moveSiblingStepInSnapshot,
+  outdentNodeInSnapshot,
+} from './mindmapRelations';
 
 export interface HistoryState {
   snapshot: WorkspaceSnapshot;
@@ -35,6 +47,28 @@ let idCounter = 100;
 function makeId(prefix: string): string {
   idCounter += 1;
   return `${prefix}-${Date.now().toString(36)}-${idCounter.toString(36)}`;
+}
+
+function estimateSnapshotNodeSizes(
+  snapshot: WorkspaceSnapshot,
+  showNotes = true
+): Record<string, { width: number; height: number }> {
+  const sizes: Record<string, { width: number; height: number }> = {};
+  for (const node of Object.values(snapshot.mindMapNodes)) {
+    const card = snapshot.cards[node.cardId];
+    const primaryAnchor = card?.anchorId ? snapshot.anchors[card.anchorId] : undefined;
+    const regionPayload =
+      primaryAnchor?.payload.kind === 'Region' ? primaryAnchor.payload : undefined;
+    const hasRegionVisual = Boolean(regionPayload) || Boolean(card?.detachedImageDataUrl);
+    sizes[node.id] = estimateNodeSize(
+      card,
+      hasRegionVisual,
+      showNotes,
+      regionPayload?.normRect,
+      regionPayload?.pageAspectRatio ?? 1.25
+    );
+  }
+  return sizes;
 }
 
 function commitSnapshot(
@@ -270,7 +304,9 @@ export function createTextExcerpt(
   let createdNode: MindMapNode | null = null;
   if (params.addToMindMap !== false) {
     const parentId = params.parentNodeId ?? null;
-    const pos = suggestChildPositionWithSizes(state.snapshot, parentId);
+    const sizes = estimateSnapshotNodeSizes(state.snapshot, true);
+    const newSize = estimateNodeSize(card, false, true);
+    const pos = suggestChildPositionWithSizes(state.snapshot, parentId, undefined, sizes, newSize);
     const siblingCount = Object.values(nextMindMapNodes).filter(
       (n) => n.parentId === parentId
     ).length;
@@ -353,7 +389,9 @@ export function createRegionExcerpt(
   };
 
   const parentId = params.parentNodeId ?? null;
-  const pos = suggestChildPositionWithSizes(state.snapshot, parentId);
+  const sizes = estimateSnapshotNodeSizes(state.snapshot, true);
+  const newSize = estimateNodeSize(card, true, true, params.normRect, params.pageAspectRatio ?? 1.25);
+  const pos = suggestChildPositionWithSizes(state.snapshot, parentId, undefined, sizes, newSize);
   const siblingCount = Object.values(state.snapshot.mindMapNodes).filter(
     (n) => n.parentId === parentId
   ).length;
@@ -375,6 +413,101 @@ export function createRegionExcerpt(
     nextCardSeqNo: seqNo + 1,
   };
   return { state: commitSnapshot(state, next, true), card, anchor, node };
+}
+
+let regionRevCounter = 1;
+
+/**
+ * Updates an existing Region anchor's `normRect`, versioned `imageBlobHash` (`<card_id>_v<rev>`),
+ * optional captured crop bitmap, and performs incremental local overlap resolution in the MindMap
+ * if the card's new aspect ratio causes it to collide with sibling nodes.
+ */
+export function updateRegionAnchor(
+  state: HistoryState,
+  params: {
+    anchorId: string;
+    normRect: NormRect;
+    previewLabel?: string;
+    cropImageDataUrl?: string;
+    pageAspectRatio?: number;
+    rev?: number;
+    showNotes?: boolean;
+    recordUndo?: boolean;
+  }
+): {
+  state: HistoryState;
+  anchor: Anchor;
+  movedNodeIds: string[];
+  previousNormRect: NormRect;
+  previousBlobHash: string;
+} {
+  const existing = state.snapshot.anchors[params.anchorId];
+  if (!existing || existing.payload.kind !== 'Region') {
+    throw new Error(`RegionAnchorNotFound:${params.anchorId}`);
+  }
+  const boundCard = Object.values(state.snapshot.cards).find((c) =>
+    cardAllAnchorIds(c).includes(params.anchorId)
+  );
+  const rev = params.rev ?? ++regionRevCounter;
+  const newBlobHash = buildVersionedBlobHash(boundCard?.id ?? params.anchorId, rev);
+
+  const updatedAnchor: Anchor = {
+    ...existing,
+    payload: {
+      ...existing.payload,
+      normRect: params.normRect,
+      imageBlobHash: newBlobHash,
+      previewLabel: params.previewLabel ?? existing.payload.previewLabel,
+      cropImageDataUrl:
+        params.cropImageDataUrl !== undefined
+          ? params.cropImageDataUrl
+          : existing.payload.cropImageDataUrl,
+      pageAspectRatio:
+        params.pageAspectRatio !== undefined
+          ? params.pageAspectRatio
+          : existing.payload.pageAspectRatio,
+    },
+  };
+
+  let nextSnapshot: WorkspaceSnapshot = {
+    ...state.snapshot,
+    anchors: { ...state.snapshot.anchors, [params.anchorId]: updatedAnchor },
+  };
+
+  const movedNodeIds: string[] = [];
+  if (boundCard) {
+    const boundNode = Object.values(nextSnapshot.mindMapNodes).find(
+      (n) => n.cardId === boundCard.id
+    );
+    if (boundNode) {
+      const sizes = estimateSnapshotNodeSizes(nextSnapshot, params.showNotes ?? true);
+      const adjustments = resolveLocalOverlapAfterResize(
+        nextSnapshot,
+        boundNode.id,
+        undefined,
+        sizes
+      );
+      if (adjustments.length > 0) {
+        const nextNodes = { ...nextSnapshot.mindMapNodes };
+        for (const adj of adjustments) {
+          const prev = nextNodes[adj.id];
+          if (prev) {
+            nextNodes[adj.id] = { ...prev, x: adj.x, y: adj.y };
+            movedNodeIds.push(adj.id);
+          }
+        }
+        nextSnapshot = { ...nextSnapshot, mindMapNodes: nextNodes };
+      }
+    }
+  }
+
+  return {
+    state: commitSnapshot(state, nextSnapshot, params.recordUndo ?? true),
+    anchor: updatedAnchor,
+    movedNodeIds,
+    previousNormRect: existing.payload.normRect,
+    previousBlobHash: existing.payload.imageBlobHash,
+  };
 }
 
 export function createStandaloneCard(
@@ -408,7 +541,9 @@ export function createStandaloneCard(
   };
 
   const parentId = params.parentNodeId ?? null;
-  const pos = suggestChildPositionWithSizes(state.snapshot, parentId);
+  const sizes = estimateSnapshotNodeSizes(state.snapshot, true);
+  const newSize = estimateNodeSize(card, false, true);
+  const pos = suggestChildPositionWithSizes(state.snapshot, parentId, undefined, sizes, newSize);
   const siblingCount = Object.values(state.snapshot.mindMapNodes).filter(
     (n) => n.parentId === parentId
   ).length;
@@ -487,39 +622,92 @@ export function updateCard(
 export function reparentMindMapNode(
   state: HistoryState,
   nodeId: string,
-  newParentId: string | null
+  newParentId: string | null,
+  targetIndex?: number,
+  showNotes = true
 ): HistoryState {
-  const node = state.snapshot.mindMapNodes[nodeId];
-  if (!node) throw new Error(`NodeNotFound:${nodeId}`);
+  const res = moveNodeInSnapshot(state.snapshot, nodeId, newParentId, targetIndex, showNotes);
+  return commitSnapshot(state, res.nextSnapshot, true);
+}
 
-  if (newParentId !== null) {
-    if (!state.snapshot.mindMapNodes[newParentId]) {
-      throw new Error(`NodeNotFound:${newParentId}`);
-    }
-    let cursor: string | null = newParentId;
-    while (cursor !== null) {
-      if (cursor === nodeId) {
-        throw new Error('CycleDetected');
-      }
-      cursor = state.snapshot.mindMapNodes[cursor]?.parentId ?? null;
-    }
-  }
+export function moveMindMapNodeRelation(
+  state: HistoryState,
+  nodeId: string,
+  newParentId: string | null,
+  targetIndex?: number,
+  showNotes = true
+): { state: HistoryState; result: RelationMutationResult } {
+  const result = moveNodeInSnapshot(state.snapshot, nodeId, newParentId, targetIndex, showNotes);
+  return { state: commitSnapshot(state, result.nextSnapshot, true), result };
+}
 
-  const siblingCount = Object.values(state.snapshot.mindMapNodes).filter(
-    (n) => n.parentId === newParentId && n.id !== nodeId
-  ).length;
+export function moveMindMapSiblingStep(
+  state: HistoryState,
+  nodeId: string,
+  delta: number,
+  showNotes = true
+): { state: HistoryState; result: RelationMutationResult | null } {
+  const result = moveSiblingStepInSnapshot(state.snapshot, nodeId, delta, showNotes);
+  if (!result) return { state, result: null };
+  return { state: commitSnapshot(state, result.nextSnapshot, true), result };
+}
 
-  return commitSnapshot(
-    state,
-    {
-      ...state.snapshot,
-      mindMapNodes: {
-        ...state.snapshot.mindMapNodes,
-        [nodeId]: { ...node, parentId: newParentId, orderIndex: siblingCount },
-      },
-    },
-    true
+export function detachMindMapNode(
+  state: HistoryState,
+  nodeId: string,
+  showNotes = true
+): { state: HistoryState; result: RelationMutationResult } {
+  const result = detachNodeInSnapshot(state.snapshot, nodeId, showNotes);
+  return { state: commitSnapshot(state, result.nextSnapshot, true), result };
+}
+
+export function indentMindMapNode(
+  state: HistoryState,
+  nodeId: string,
+  showNotes = true
+): { state: HistoryState; result: RelationMutationResult | null } {
+  const result = indentNodeInSnapshot(state.snapshot, nodeId, showNotes);
+  if (!result) return { state, result: null };
+  return { state: commitSnapshot(state, result.nextSnapshot, true), result };
+}
+
+export function outdentMindMapNode(
+  state: HistoryState,
+  nodeId: string,
+  showNotes = true
+): { state: HistoryState; result: RelationMutationResult | null } {
+  const result = outdentNodeInSnapshot(state.snapshot, nodeId, showNotes);
+  if (!result) return { state, result: null };
+  return { state: commitSnapshot(state, result.nextSnapshot, true), result };
+}
+
+export function groupMindMapNodes(
+  state: HistoryState,
+  nodeIds: string[],
+  groupTitle = '分组主题',
+  showNotes = true
+): { state: HistoryState; result: RelationMutationResult | null } {
+  const result = groupNodesInSnapshot(state.snapshot, nodeIds, groupTitle, Date.now(), showNotes);
+  if (!result) return { state, result: null };
+  return { state: commitSnapshot(state, result.nextSnapshot, true), result };
+}
+
+export function batchMoveMindMapNodes(
+  state: HistoryState,
+  nodeIds: string[],
+  newParentId: string | null,
+  targetIndex?: number,
+  showNotes = true
+): { state: HistoryState; result: RelationMutationResult | null } {
+  const result = batchMoveNodesInSnapshot(
+    state.snapshot,
+    nodeIds,
+    newParentId,
+    targetIndex,
+    showNotes
   );
+  if (!result) return { state, result: null };
+  return { state: commitSnapshot(state, result.nextSnapshot, true), result };
 }
 
 export function moveMindMapNode(
@@ -581,12 +769,7 @@ export function applyAutoTidyLayout(
   showNotes: boolean,
   recordUndo = true
 ): HistoryState {
-  const sizes: Record<string, { width: number; height: number }> = {};
-  for (const node of Object.values(state.snapshot.mindMapNodes)) {
-    const card = state.snapshot.cards[node.cardId];
-    const primaryAnchor = card?.anchorId ? state.snapshot.anchors[card.anchorId] : undefined;
-    sizes[node.id] = estimateNodeSize(card, primaryAnchor?.payload.kind === 'Region', showNotes);
-  }
+  const sizes = estimateSnapshotNodeSizes(state.snapshot, showNotes);
   const positions = computeForestLayoutWithSizes(state.snapshot, undefined, sizes);
   const nextNodes = { ...state.snapshot.mindMapNodes };
   for (const pos of positions) {
@@ -603,11 +786,19 @@ export function addCardToMindMap(
   cardId: string,
   parentId: string | null = null
 ): { state: HistoryState; node: MindMapNode } {
-  if (!state.snapshot.cards[cardId]) throw new Error(`CardNotFound:${cardId}`);
+  const card = state.snapshot.cards[cardId];
+  if (!card) throw new Error(`CardNotFound:${cardId}`);
   const existing = Object.values(state.snapshot.mindMapNodes).find((n) => n.cardId === cardId);
   if (existing) return { state, node: existing };
 
-  const pos = suggestChildPositionWithSizes(state.snapshot, parentId);
+  const sizes = estimateSnapshotNodeSizes(state.snapshot, true);
+  const primaryAnchor = card.anchorId ? state.snapshot.anchors[card.anchorId] : undefined;
+  const newSize = estimateNodeSize(
+    card,
+    primaryAnchor?.payload.kind === 'Region' || Boolean(card.detachedImageDataUrl),
+    true
+  );
+  const pos = suggestChildPositionWithSizes(state.snapshot, parentId, undefined, sizes, newSize);
   const siblingCount = Object.values(state.snapshot.mindMapNodes).filter(
     (n) => n.parentId === parentId
   ).length;

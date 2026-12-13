@@ -1,62 +1,162 @@
 package com.glossgraph.android
 
 import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.OpenableColumns
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import java.util.UUID
 import com.glossgraph.android.core.*
 import com.glossgraph.android.data.GlossGraphDatabase
+import com.glossgraph.android.data.RegionAssetStore
+import com.glossgraph.android.data.RegionPersistRequest
+import com.glossgraph.android.data.VaultPaths
 import com.glossgraph.android.data.WorkspaceRepository
+import com.glossgraph.android.doc.AndroidPdfRendererPool
 import com.glossgraph.android.graph.*
+import com.glossgraph.android.ui.mindmap.RegionBitmapTextureCache
+import com.glossgraph.android.ui.workspace.InspectorTab
+import com.glossgraph.android.ui.workspace.WorkspaceLayoutMode
+import com.glossgraph.android.ui.workspace.WorkspaceLayoutRules
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 
 enum class GlossTab { Reader, MindMap, Cards, Library }
+
+/**
+ * Ephemeral live preview state emitted at 30-60FPS while a user drags or resizes a region box.
+ * Zero disk I/O and zero PNG encoding occur while this preview is active.
+ */
+data class LiveRegionPreview(
+    val cardId: String,
+    val anchorId: String,
+    val docId: String,
+    val pageIdx: Int,
+    val normRect: NormRect,
+    val sourcePageImage: ImageBitmap? = null,
+    val rev: Long = 0L
+)
+
+enum class ReparentPlacement {
+    AsChild,
+    InsertBefore,
+    InsertAfter
+}
+
+/**
+ * Tap-to-Reparent state machine replacing error-prone drag-to-reparent on touch devices.
+ * `forbiddenNodeIds` contains `sourceNodeIds` plus all of their descendants so the UI
+ * dims them to ~25% alpha and blocks clicks upfront to prevent cycles.
+ */
+data class ReparentPickState(
+    val sourceNodeIds: Set<String>,
+    val forbiddenNodeIds: Set<String>,
+    val candidateTargetNodeId: String? = null
+)
+
+data class UndoSnackbarEvent(
+    val seq: Long,
+    val message: String,
+    val undoable: Boolean = true
+)
 
 data class GlossUiState(
     val snapshot: WorkspaceSnapshot = WorkspaceSnapshot(),
     val activeTab: GlossTab = GlossTab.Reader,
+    val layoutMode: WorkspaceLayoutMode = WorkspaceLayoutMode.Split,
+    val splitRatio: Float = WorkspaceLayoutRules.DEFAULT_SPLIT_RATIO,
+    val openDocIds: List<String> = emptyList(),
     val activeDocId: String? = null,
     val currentPageIdx: Int = 0,
     val focusedAnchorId: String? = null,
+    val selectedRegionAnchorId: String? = null,
     val jumpRequestSeq: Int = 0,
     val selectedNodeId: String? = null,
+    val multiSelectedNodeIds: Set<String> = emptySet(),
+    val reparentState: ReparentPickState? = null,
+    val highlightedNodeId: String? = null,
+    val undoSnackbar: UndoSnackbarEvent? = null,
     val selectedCardId: String? = null,
     val showCardSheet: Boolean = false,
+    val inspectorOpen: Boolean = true,
+    val inspectorTab: InspectorTab = InspectorTab.Detail,
+    val showSearchDialog: Boolean = false,
+    val showHelpDialog: Boolean = false,
     val showBacklinks: Boolean = true,
     val showNotes: Boolean = true,
+    val selectedTagFilter: String? = null,
+    val activeRegionColor: AnnotationColor = AnnotationColor.Blue,
+    val liveRegionPreviews: Map<String, LiveRegionPreview> = emptyMap(),
+    val textureVersionByHash: Map<String, Long> = emptyMap(),
+    val errorMessage: String? = null,
     val canUndo: Boolean = false,
     val canRedo: Boolean = false
 ) {
     val activeDocument: Document? get() = activeDocId?.let { snapshot.documents[it] }
     val linkIndex: LinkIndex get() = LinkIndex(snapshot.cardLinks.values)
+    val isMultiSelectMode: Boolean get() = multiSelectedNodeIds.isNotEmpty()
 }
 
 class GlossViewModel(application: Application) : AndroidViewModel(application) {
-    private val db = GlossGraphDatabase.open(application)
+    val vaultPaths: VaultPaths = GlossGraphDatabase.defaultVaultPaths(application)
+    private val db = GlossGraphDatabase.open(application, vaultPaths)
     private val repository = WorkspaceRepository(db.dao())
+    private val rendererPool = AndroidPdfRendererPool(application)
+    private val assetStore = RegionAssetStore(vaultPaths)
+    val textureCache = RegionBitmapTextureCache()
+
     private var engine = WorkspaceEngine()
     private var persistJob: Job? = null
+    private val lastLiveEmitMsByCard = ConcurrentHashMap<String, Long>()
+    private val cachedPageImageByKey = ConcurrentHashMap<String, ImageBitmap>()
 
     private val _uiState = MutableStateFlow(GlossUiState())
     val uiState: StateFlow<GlossUiState> = _uiState.asStateFlow()
 
     init {
         viewModelScope.launch {
-            val loaded = repository.loadSnapshot()
+            val loaded = withContext(Dispatchers.IO) { repository.loadSnapshot() }
             engine = WorkspaceEngine(loaded)
             if (loaded.documents.isEmpty()) {
                 seedInitialWorkspace()
             } else {
-                publish(activeDocId = loaded.documents.keys.firstOrNull())
+                val initialOpen = loaded.documents.keys.take(3).toList()
+                publish(
+                    openDocIds = initialOpen,
+                    activeDocId = initialOpen.firstOrNull(),
+                    selectedCardId = loaded.cards.keys.firstOrNull()
+                )
             }
+            // Background startup sweep: clean leftover `.tmp` and orphan `.png` in `.glossgraph/assets/`
+            val referencedHashes = engine.snapshot.anchors.values
+                .mapNotNull { (it.payload as? AnchorPayload.Region)?.imageBlobHash }
+                .filter { it.isNotBlank() }
+                .toSet()
+            assetStore.enqueueStartupCleanup(referencedHashes)
         }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        assetStore.shutdown()
+        textureCache.evictAll()
+        cachedPageImageByKey.clear()
     }
 
     private fun seedInitialWorkspace() {
@@ -72,56 +172,136 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
             createdAtMs = now
         )
         engine.registerDocument(doc)
-        val (rootCard, rootNode) = engine.createTextExcerpt(
+        val (rootCard, rootNode) = engine.createRegionExcerpt(
             docId = doc.id,
             pageIdx = 0,
-            charStart = 0,
-            charEnd = 84,
-            quadPoints = listOf(NormQuad.fromRect(NormRect(0.08f, 0.18f, 0.84f, 0.09f))),
-            style = AnnotationStyle.Highlight(AnnotationColor.Yellow),
-            excerptText = "Normalized [0, 1] page coordinates keep source anchors invariant across desktop DPI and mobile screens.",
-            noteMarkdown = "**核心原则**：所有摘录坐标归一化，跨设备零漂移。",
+            normRect = NormRect(0.08f, 0.16f, 0.84f, 0.22f),
+            imageBlobHash = "seed-region-normalized-coords",
+            caption = "Normalized [0, 1] page coordinates keep source anchors invariant across desktop DPI and mobile screens.",
+            color = AnnotationColor.Yellow,
+            noteMarkdown = "**核心原则**：所有区域截图锚点归一化，跨设备零漂移。",
             mindMap = MindMapInsertSpec(parentId = null, x = 0f, y = 0f),
             nowMs = now
         )
-        val pos = suggestChildPositionWithSizes(engine.snapshot, rootNode?.id)
-        val (childCard, _) = engine.createTextExcerpt(
+        engine.updateCard(
+            cardId = rootCard.id,
+            customTitle = "归一化坐标锚点",
+            noteMarkdown = rootCard.noteMarkdown,
+            color = AnnotationColor.Yellow,
+            tags = listOf("坐标系", "核心架构"),
+            nowMs = now + 5
+        )
+        val sizesBeforeChild = estimateAllNodeSizes(engine.snapshot, _uiState.value.showNotes)
+        val pos = suggestChildPositionWithSizes(
+            engine.snapshot,
+            rootNode?.id,
+            nodeSizes = sizesBeforeChild
+        )
+        val (childCard, _) = engine.createRegionExcerpt(
             docId = doc.id,
             pageIdx = 1,
-            charStart = 120,
-            charEnd = 210,
-            quadPoints = listOf(NormQuad.fromRect(NormRect(0.08f, 0.34f, 0.84f, 0.11f))),
-            style = AnnotationStyle.Highlight(AnnotationColor.Blue),
-            excerptText = "O(1) bidirectional adjacency indices make backlink exploration instantaneous during deep reading.",
+            normRect = NormRect(0.08f, 0.30f, 0.84f, 0.24f),
+            imageBlobHash = "seed-region-backlink-graph",
+            caption = "O(1) bidirectional adjacency indices make backlink exploration instantaneous during deep reading.",
+            color = AnnotationColor.Blue,
             noteMarkdown = "- 支持正链与反链双向跳转\n- 防环校验保证森林结构合法",
             mindMap = MindMapInsertSpec(parentId = rootNode?.id, x = pos.first, y = pos.second),
             nowMs = now + 10
         )
+        engine.updateCard(
+            cardId = childCard.id,
+            customTitle = "O(1) 双向链接索引",
+            noteMarkdown = childCard.noteMarkdown,
+            color = AnnotationColor.Blue,
+            tags = listOf("双链", "脑图"),
+            nowMs = now + 15
+        )
         engine.createCardLink(rootCard.id, childCard.id, "架构支撑", now + 20)
-        publish(activeDocId = doc.id)
+        publish(
+            openDocIds = listOf(doc.id),
+            activeDocId = doc.id,
+            selectedCardId = rootCard.id,
+            selectedNodeId = rootNode?.id
+        )
         scheduleDebouncedSave()
+    }
+
+    private fun estimateAllNodeSizes(
+        snapshot: WorkspaceSnapshot,
+        showNotes: Boolean
+    ): Map<String, NodeSize> {
+        return snapshot.mindMapNodes.values.associate { node ->
+            val card = snapshot.cards[node.cardId]
+            val primaryAnchor = card?.let { snapshot.resolvableSourceAnchor(it) }
+            val regionRect = (primaryAnchor?.payload as? AnchorPayload.Region)?.normRect
+            node.id to estimateNodeSizeForRegionCard(
+                card = card,
+                regionRect = regionRect,
+                showNotes = showNotes
+            )
+        }
     }
 
     private fun publish(
         activeTab: GlossTab = _uiState.value.activeTab,
+        layoutMode: WorkspaceLayoutMode = _uiState.value.layoutMode,
+        splitRatio: Float = _uiState.value.splitRatio,
+        openDocIds: List<String> = _uiState.value.openDocIds,
         activeDocId: String? = _uiState.value.activeDocId,
         currentPageIdx: Int = _uiState.value.currentPageIdx,
         focusedAnchorId: String? = _uiState.value.focusedAnchorId,
+        selectedRegionAnchorId: String? = _uiState.value.selectedRegionAnchorId,
         jumpRequestSeq: Int = _uiState.value.jumpRequestSeq,
         selectedNodeId: String? = _uiState.value.selectedNodeId,
+        multiSelectedNodeIds: Set<String> = _uiState.value.multiSelectedNodeIds,
+        reparentState: ReparentPickState? = _uiState.value.reparentState,
+        highlightedNodeId: String? = _uiState.value.highlightedNodeId,
+        undoSnackbar: UndoSnackbarEvent? = _uiState.value.undoSnackbar,
         selectedCardId: String? = _uiState.value.selectedCardId,
-        showCardSheet: Boolean = _uiState.value.showCardSheet
+        showCardSheet: Boolean = _uiState.value.showCardSheet,
+        inspectorOpen: Boolean = _uiState.value.inspectorOpen,
+        inspectorTab: InspectorTab = _uiState.value.inspectorTab,
+        showSearchDialog: Boolean = _uiState.value.showSearchDialog,
+        showHelpDialog: Boolean = _uiState.value.showHelpDialog,
+        showBacklinks: Boolean = _uiState.value.showBacklinks,
+        showNotes: Boolean = _uiState.value.showNotes,
+        selectedTagFilter: String? = _uiState.value.selectedTagFilter,
+        activeRegionColor: AnnotationColor = _uiState.value.activeRegionColor,
+        liveRegionPreviews: Map<String, LiveRegionPreview> = _uiState.value.liveRegionPreviews,
+        textureVersionByHash: Map<String, Long> = _uiState.value.textureVersionByHash,
+        errorMessage: String? = _uiState.value.errorMessage
     ) {
+        val validOpenDocs = openDocIds.filter { engine.snapshot.documents.containsKey(it) }
+        val validMulti = multiSelectedNodeIds.filter { engine.snapshot.mindMapNodes.containsKey(it) }.toSet()
         _uiState.value = _uiState.value.copy(
             snapshot = engine.snapshot,
             activeTab = activeTab,
+            layoutMode = layoutMode,
+            splitRatio = WorkspaceLayoutRules.clampSplitRatio(splitRatio),
+            openDocIds = validOpenDocs,
             activeDocId = activeDocId,
             currentPageIdx = currentPageIdx,
             focusedAnchorId = focusedAnchorId,
+            selectedRegionAnchorId = selectedRegionAnchorId,
             jumpRequestSeq = jumpRequestSeq,
             selectedNodeId = selectedNodeId,
+            multiSelectedNodeIds = validMulti,
+            reparentState = reparentState,
+            highlightedNodeId = highlightedNodeId,
+            undoSnackbar = undoSnackbar,
             selectedCardId = selectedCardId,
             showCardSheet = showCardSheet,
+            inspectorOpen = inspectorOpen,
+            inspectorTab = inspectorTab,
+            showSearchDialog = showSearchDialog,
+            showHelpDialog = showHelpDialog,
+            showBacklinks = showBacklinks,
+            showNotes = showNotes,
+            selectedTagFilter = selectedTagFilter,
+            activeRegionColor = activeRegionColor,
+            liveRegionPreviews = liveRegionPreviews,
+            textureVersionByHash = textureVersionByHash,
+            errorMessage = errorMessage,
             canUndo = engine.canUndo,
             canRedo = engine.canRedo
         )
@@ -132,14 +312,81 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
         val snap = engine.snapshot
         persistJob = viewModelScope.launch {
             delay(300L)
-            repository.saveSnapshot(snap)
+            withContext(Dispatchers.IO) {
+                repository.saveSnapshot(snap)
+            }
         }
     }
 
+    fun clearErrorMessage() = publish(errorMessage = null)
     fun selectTab(tab: GlossTab) = publish(activeTab = tab)
-    fun openDocument(docId: String) = publish(activeTab = GlossTab.Reader, activeDocId = docId, currentPageIdx = 0)
-    fun openCardSheet(cardId: String) = publish(selectedCardId = cardId, showCardSheet = true)
+    fun setLayoutMode(mode: WorkspaceLayoutMode) = publish(layoutMode = mode)
+    fun updateSplitRatio(ratio: Float) = publish(splitRatio = WorkspaceLayoutRules.clampSplitRatio(ratio))
+    fun resetSplitRatio() = publish(splitRatio = WorkspaceLayoutRules.DEFAULT_SPLIT_RATIO)
+    fun toggleInspector() = publish(inspectorOpen = !_uiState.value.inspectorOpen)
+    fun setInspectorTab(tab: InspectorTab) = publish(inspectorOpen = true, inspectorTab = tab)
+    fun toggleSearchDialog(open: Boolean = !_uiState.value.showSearchDialog) = publish(showSearchDialog = open)
+    fun toggleHelpDialog(open: Boolean = !_uiState.value.showHelpDialog) = publish(showHelpDialog = open)
+    fun toggleNotes() = publish(showNotes = !_uiState.value.showNotes)
+    fun toggleBacklinks() = publish(showBacklinks = !_uiState.value.showBacklinks)
+
+    fun openDocument(docId: String) {
+        if (!engine.snapshot.documents.containsKey(docId)) return
+        val curOpen = _uiState.value.openDocIds
+        val nextOpen = if (docId in curOpen) curOpen else curOpen + docId
+        val nextLayout = if (_uiState.value.layoutMode == WorkspaceLayoutMode.MindMapOnly) {
+            WorkspaceLayoutMode.Split
+        } else {
+            _uiState.value.layoutMode
+        }
+        publish(
+            activeTab = GlossTab.Reader,
+            layoutMode = nextLayout,
+            openDocIds = nextOpen,
+            activeDocId = docId,
+            currentPageIdx = 0,
+            selectedRegionAnchorId = null
+        )
+    }
+
+    /**
+     * Closes an open document tab and immediately evicts its cached PDF page bitmaps
+     * from memory so closed tabs do not retain large GPU/heap textures.
+     */
+    fun closeDocumentTab(docId: String) {
+        rendererPool.evictDocument(docId)
+        val prefix = "$docId:"
+        cachedPageImageByKey.keys.filter { it.startsWith(prefix) }.forEach {
+            cachedPageImageByKey.remove(it)
+        }
+        val nextOpen = _uiState.value.openDocIds.filterNot { it == docId }
+        val nextActive = if (_uiState.value.activeDocId == docId) {
+            nextOpen.lastOrNull()
+        } else {
+            _uiState.value.activeDocId
+        }
+        publish(
+            openDocIds = nextOpen,
+            activeDocId = nextActive,
+            currentPageIdx = if (_uiState.value.activeDocId == docId) 0 else _uiState.value.currentPageIdx,
+            selectedRegionAnchorId = null
+        )
+    }
+
+    fun openCardSheet(cardId: String) = publish(
+        selectedCardId = cardId,
+        showCardSheet = true,
+        inspectorOpen = true,
+        inspectorTab = InspectorTab.Detail
+    )
+
     fun dismissCardSheet() = publish(showCardSheet = false)
+    fun selectTagFilter(tag: String?) = publish(selectedTagFilter = tag)
+    fun selectRegionColor(color: AnnotationColor) = publish(activeRegionColor = color)
+    fun selectRegionBox(anchorId: String?) = publish(selectedRegionAnchorId = anchorId)
+
+    fun resolveAssetFile(blobHash: String): File? =
+        vaultPaths.resolveAssetFile(blobHash, getApplication<Application>().filesDir)
 
     fun countCardsForDocument(docId: String): Int = engine.getCardsBoundToDocument(docId).size
 
@@ -173,41 +420,86 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
             createdAtMs = now
         )
         engine.registerDocument(doc)
+        val nextOpen = (_uiState.value.openDocIds + doc.id).distinct()
         publish(
             activeTab = GlossTab.Reader,
+            openDocIds = nextOpen,
             activeDocId = doc.id,
             currentPageIdx = 0,
-            focusedAnchorId = null
+            focusedAnchorId = null,
+            selectedRegionAnchorId = null
         )
         scheduleDebouncedSave()
     }
 
     fun deleteDocument(docId: String, keepCards: Boolean) {
-        engine.deleteDocument(docId = docId, keepCards = keepCards)
+        val prevSnapshot = engine.snapshot
+        val result = engine.deleteDocument(docId = docId, keepCards = keepCards)
+        rendererPool.evictDocument(docId)
+        val prefix = "$docId:"
+        cachedPageImageByKey.keys.filter { it.startsWith(prefix) }.forEach {
+            cachedPageImageByKey.remove(it)
+        }
         val snap = engine.snapshot
         val cur = _uiState.value
+        val nextOpenDocs = cur.openDocIds.filter { it != docId && snap.documents.containsKey(it) }
         val nextActiveDocId = if (cur.activeDocId == docId) {
-            snap.documents.keys.firstOrNull()
+            nextOpenDocs.lastOrNull() ?: snap.documents.keys.firstOrNull()
         } else {
             cur.activeDocId
         }
+        val finalOpenDocs = if (nextActiveDocId != null && nextActiveDocId !in nextOpenDocs) {
+            nextOpenDocs + nextActiveDocId
+        } else {
+            nextOpenDocs
+        }
         val nextFocusedAnchorId = cur.focusedAnchorId?.takeIf { snap.anchors.containsKey(it) }
+        val nextSelectedRegionId = cur.selectedRegionAnchorId?.takeIf { snap.anchors.containsKey(it) }
         val nextSelectedCardId = cur.selectedCardId?.takeIf { snap.cards.containsKey(it) }
         val nextSelectedNodeId = cur.selectedNodeId?.takeIf { snap.mindMapNodes.containsKey(it) }
         publish(
+            openDocIds = finalOpenDocs,
             activeDocId = nextActiveDocId,
             currentPageIdx = if (cur.activeDocId == docId) 0 else cur.currentPageIdx,
             focusedAnchorId = nextFocusedAnchorId,
+            selectedRegionAnchorId = nextSelectedRegionId,
             selectedCardId = nextSelectedCardId,
             selectedNodeId = nextSelectedNodeId,
             showCardSheet = cur.showCardSheet && nextSelectedCardId != null
         )
-        scheduleDebouncedSave()
+        if (!keepCards && result.removedCardIds.isNotEmpty()) {
+            val remainingHashes = snap.anchors.values
+                .mapNotNull { (it.payload as? AnchorPayload.Region)?.imageBlobHash }
+                .toSet()
+            val orphanHashes = prevSnapshot.anchors.values
+                .filter { it.docId == docId }
+                .mapNotNull { (it.payload as? AnchorPayload.Region)?.imageBlobHash }
+                .filter { it !in remainingHashes }
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.saveSnapshot(snap)
+                assetStore.enqueueCardAssetDeletion(
+                    cardId = docId,
+                    blobHashesToDelete = orphanHashes,
+                    onTextureEvict = { textureCache.evict(it) }
+                )
+            }
+        } else {
+            scheduleDebouncedSave()
+        }
     }
 
-    fun selectNode(nodeId: String) {
+    fun selectNode(nodeId: String, openSheet: Boolean = true) {
         val node = engine.snapshot.mindMapNodes[nodeId] ?: return
-        publish(selectedNodeId = nodeId, selectedCardId = node.cardId, showCardSheet = true)
+        publish(
+            selectedNodeId = nodeId,
+            selectedCardId = node.cardId,
+            showCardSheet = openSheet,
+            inspectorTab = InspectorTab.Detail
+        )
+    }
+
+    fun clearNodeSelection() {
+        publish(selectedNodeId = null)
     }
 
     fun moveNode(nodeId: String, x: Float, y: Float) {
@@ -217,32 +509,397 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun autoTidyLayout() {
-        val positions = computeForestLayoutWithSizes(engine.snapshot)
+        val sizes = estimateAllNodeSizes(engine.snapshot, _uiState.value.showNotes)
+        val positions = computeForestLayoutWithSizes(engine.snapshot, nodeSizes = sizes)
         engine.applyLayoutPositions(positions)
         publish()
         scheduleDebouncedSave()
     }
 
-    fun quickExcerptFromReader() {
-        val docId = _uiState.value.activeDocId ?: return
-        val parentId = _uiState.value.selectedNodeId ?: engine.snapshot.mindMapNodes.keys.firstOrNull()
-        val (nx, ny) = suggestChildPositionWithSizes(engine.snapshot, parentId)
-        val (card, node) = engine.createTextExcerpt(
-            docId = docId,
-            pageIdx = _uiState.value.currentPageIdx,
-            charStart = 0,
-            charEnd = 64,
-            quadPoints = listOf(NormQuad.fromRect(NormRect(0.1f, 0.52f, 0.8f, 0.08f))),
-            style = AnnotationStyle.Highlight(AnnotationColor.Green),
-            excerptText = "新摘录卡片：来自第 ${_uiState.value.currentPageIdx + 1} 页的关键论述。",
-            mindMap = MindMapInsertSpec(parentId = parentId, x = nx, y = ny)
+    fun clearUndoSnackbar() = publish(undoSnackbar = null)
+
+    private fun persistRelationChangeAtomic(
+        result: RelationMutationResult,
+        highlightNodeId: String?,
+        snackbarMessage: String
+    ) {
+        val snap = engine.snapshot
+        publish(
+            selectedNodeId = highlightNodeId ?: _uiState.value.selectedNodeId,
+            multiSelectedNodeIds = emptySet(),
+            reparentState = null,
+            highlightedNodeId = highlightNodeId,
+            undoSnackbar = UndoSnackbarEvent(
+                seq = SystemClock.uptimeMillis(),
+                message = snackbarMessage,
+                undoable = true
+            )
         )
-        publish(selectedNodeId = node?.id, selectedCardId = card.id)
-        scheduleDebouncedSave()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                repository.commitMindMapRelationChange(
+                    snapshot = snap,
+                    affectedNodeIds = result.affectedNodeIds,
+                    createdGroupCard = result.createdGroupCard
+                )
+            } catch (err: Throwable) {
+                withContext(Dispatchers.Main) {
+                    publish(errorMessage = "脑图关系持久化失败：${err.message ?: "数据库异常"}")
+                }
+            }
+        }
     }
 
-    fun updateCard(cardId: String, customTitle: String?, noteMarkdown: String, color: AnnotationColor?) {
-        engine.updateCard(cardId = cardId, customTitle = customTitle, noteMarkdown = noteMarkdown, color = color)
+    fun moveNodeStepUp(nodeId: String) {
+        val res = engine.moveSiblingStep(nodeId, -1, _uiState.value.showNotes) ?: return
+        persistRelationChangeAtomic(res, nodeId, "已上移节点")
+    }
+
+    fun moveNodeStepDown(nodeId: String) {
+        val res = engine.moveSiblingStep(nodeId, +1, _uiState.value.showNotes) ?: return
+        persistRelationChangeAtomic(res, nodeId, "已下移节点")
+    }
+
+    fun indentNode(nodeId: String) {
+        val res = engine.indentNode(nodeId, _uiState.value.showNotes) ?: return
+        persistRelationChangeAtomic(res, nodeId, "已降级为前兄弟子节点")
+    }
+
+    fun outdentNode(nodeId: String) {
+        val res = engine.outdentNode(nodeId, _uiState.value.showNotes) ?: return
+        persistRelationChangeAtomic(res, nodeId, "已升级为同级兄弟节点")
+    }
+
+    fun detachNode(nodeId: String) {
+        if (!MindMapRelationOps.canDetach(engine.snapshot, nodeId)) return
+        val res = engine.detachNode(nodeId, _uiState.value.showNotes)
+        persistRelationChangeAtomic(res, nodeId, "已设为独立根节点")
+    }
+
+    fun startReparentPicking(sourceNodeIds: Set<String>) {
+        val valid = sourceNodeIds.filter { engine.snapshot.mindMapNodes.containsKey(it) }.toSet()
+        if (valid.isEmpty()) return
+        val forbidden = MindMapRelationOps.collectSubtreeNodeIds(engine.snapshot.mindMapNodes, valid)
+        publish(
+            reparentState = ReparentPickState(
+                sourceNodeIds = valid,
+                forbiddenNodeIds = forbidden,
+                candidateTargetNodeId = null
+            )
+        )
+    }
+
+    fun selectReparentCandidate(targetNodeId: String?) {
+        val current = _uiState.value.reparentState ?: return
+        if (targetNodeId != null && targetNodeId in current.forbiddenNodeIds) return
+        publish(reparentState = current.copy(candidateTargetNodeId = targetNodeId))
+    }
+
+    fun cancelReparentPicking() {
+        publish(reparentState = null)
+    }
+
+    fun commitReparentAsRoot() {
+        val current = _uiState.value.reparentState ?: return
+        val sources = current.sourceNodeIds.toList()
+        if (sources.size == 1) {
+            val res = engine.detachNode(sources.first(), _uiState.value.showNotes)
+            persistRelationChangeAtomic(res, sources.first(), "已设为独立根节点")
+        } else {
+            val res = engine.batchMoveNodes(sources, null, null, _uiState.value.showNotes) ?: return
+            persistRelationChangeAtomic(res, sources.first(), res.command.label)
+        }
+    }
+
+    fun commitReparentOntoTarget(targetNodeId: String, placement: ReparentPlacement) {
+        val current = _uiState.value.reparentState ?: return
+        if (targetNodeId in current.forbiddenNodeIds) return
+        val targetNode = engine.snapshot.mindMapNodes[targetNodeId] ?: return
+
+        val (newParentId, targetIndex) = when (placement) {
+            ReparentPlacement.AsChild -> {
+                val count = MindMapRelationOps.orderedSiblings(engine.snapshot.mindMapNodes, targetNodeId).size
+                targetNodeId to count
+            }
+            ReparentPlacement.InsertBefore -> {
+                val sibs = MindMapRelationOps.orderedSiblings(engine.snapshot.mindMapNodes, targetNode.parentId)
+                val idx = sibs.indexOfFirst { it.id == targetNodeId }.coerceAtLeast(0)
+                targetNode.parentId to idx
+            }
+            ReparentPlacement.InsertAfter -> {
+                val sibs = MindMapRelationOps.orderedSiblings(engine.snapshot.mindMapNodes, targetNode.parentId)
+                val idx = sibs.indexOfFirst { it.id == targetNodeId }.coerceAtLeast(0)
+                targetNode.parentId to (idx + 1)
+            }
+        }
+
+        val sources = current.sourceNodeIds.toList()
+        runCatching {
+            if (sources.size == 1) {
+                engine.moveNode(sources.first(), newParentId, targetIndex, _uiState.value.showNotes)
+            } else {
+                engine.batchMoveNodes(sources, newParentId, targetIndex, _uiState.value.showNotes)
+            }
+        }.onSuccess { res ->
+            if (res != null) {
+                val expandNote = if (res.expandedParentId != null) "（已自动展开目标节点）" else ""
+                persistRelationChangeAtomic(res, sources.first(), "${res.command.label}$expandNote")
+            }
+        }.onFailure { err ->
+            publish(reparentState = null, errorMessage = "无法重挂：${err.message ?: "检测到非法循环"}")
+        }
+    }
+
+    fun toggleMultiSelectNode(nodeId: String) {
+        if (!engine.snapshot.mindMapNodes.containsKey(nodeId)) return
+        val next = _uiState.value.multiSelectedNodeIds.toMutableSet()
+        if (!next.add(nodeId)) next.remove(nodeId)
+        publish(
+            multiSelectedNodeIds = next,
+            selectedNodeId = next.lastOrNull(),
+            reparentState = null
+        )
+    }
+
+    fun clearMultiSelect() {
+        publish(multiSelectedNodeIds = emptySet(), reparentState = null)
+    }
+
+    fun groupSelectedNodes(groupTitle: String = "分组主题") {
+        val ids = _uiState.value.multiSelectedNodeIds
+        if (ids.isEmpty()) return
+        val res = engine.groupNodes(ids, groupTitle = groupTitle, showNotes = _uiState.value.showNotes) ?: return
+        persistRelationChangeAtomic(res, res.createdGroupNode?.id, res.command.label)
+    }
+
+    fun batchDetachSelectedNodes() {
+        val ids = _uiState.value.multiSelectedNodeIds
+        if (ids.isEmpty()) return
+        val res = engine.batchMoveNodes(ids, null, null, _uiState.value.showNotes) ?: return
+        persistRelationChangeAtomic(res, ids.firstOrNull(), res.command.label)
+    }
+
+    /**
+     * Live 30-60FPS preview update while dragging a region box's corners or body.
+     * STRICTLY zero disk writes and zero PNG encoding: uses cached in-memory page bitmap
+     * for UV sub-rect rendering in MindMapCanvas.
+     */
+    fun onLiveRegionBoxAdjust(
+        cardId: String,
+        anchorId: String,
+        draftRect: NormRect
+    ) {
+        val nowMs = SystemClock.uptimeMillis()
+        val lastMs = lastLiveEmitMsByCard[cardId] ?: 0L
+        if (nowMs - lastMs < 16L) return
+        lastLiveEmitMsByCard[cardId] = nowMs
+
+        val anchor = engine.snapshot.anchors[anchorId] ?: return
+        val pageKey = "${anchor.docId}:${anchor.pageIdx}"
+        val cachedPageImage = cachedPageImageByKey[pageKey] ?: rendererPool
+            .peekCachedPage(anchor.docId, anchor.pageIdx)
+            ?.asImageBitmap()
+            ?.also { cachedPageImageByKey[pageKey] = it }
+
+        val nextPreviews = _uiState.value.liveRegionPreviews.toMutableMap().apply {
+            put(
+                cardId,
+                LiveRegionPreview(
+                    cardId = cardId,
+                    anchorId = anchorId,
+                    docId = anchor.docId,
+                    pageIdx = anchor.pageIdx,
+                    normRect = draftRect,
+                    sourcePageImage = cachedPageImage,
+                    rev = nowMs
+                )
+            )
+        }
+        publish(liveRegionPreviews = nextPreviews)
+    }
+
+    fun commitRegionBoxAdjustment(
+        cardId: String,
+        anchorId: String,
+        finalRect: NormRect
+    ) {
+        lastLiveEmitMsByCard.remove(cardId)
+        val anchor = engine.snapshot.anchors[anchorId] ?: return
+        val doc = engine.snapshot.documents[anchor.docId] ?: return
+        val rev = assetStore.nextRevision()
+        val newBlobHash = assetStore.versionedBlobHash(cardId, rev)
+
+        val (prevNormRect, prevBlobHash) = engine.updateRegionAnchor(
+            anchorId = anchorId,
+            normRect = finalRect,
+            imageBlobHash = newBlobHash,
+            recordUndo = true
+        )
+
+        val cachedPageBitmap = rendererPool.peekCachedPage(anchor.docId, anchor.pageIdx)
+        if (cachedPageBitmap != null && !cachedPageBitmap.isRecycled) {
+            val fastSlice = rendererPool.cropBitmapZeroEncode(cachedPageBitmap, finalRect)
+            textureCache.putBitmap(newBlobHash, fastSlice)
+        }
+
+        val resizedNode = engine.snapshot.mindMapNodes.values.firstOrNull { it.cardId == cardId }
+        if (resizedNode != null) {
+            val sizes = estimateAllNodeSizes(engine.snapshot, _uiState.value.showNotes)
+            val adjustments = resolveLocalOverlapAfterResize(
+                snapshot = engine.snapshot,
+                resizedNodeId = resizedNode.id,
+                nodeSizes = sizes
+            )
+            if (adjustments.isNotEmpty()) {
+                engine.applyLayoutPositions(adjustments, silent = true)
+            }
+        }
+
+        val nextPreviews = _uiState.value.liveRegionPreviews - cardId
+        val nextTextureVersions = _uiState.value.textureVersionByHash + (newBlobHash to rev)
+        publish(
+            liveRegionPreviews = nextPreviews,
+            textureVersionByHash = nextTextureVersions,
+            errorMessage = null
+        )
+
+        val updatedAnchor = engine.snapshot.anchors[anchorId] ?: return
+        assetStore.enqueueRegionUpdate(
+            RegionPersistRequest(
+                cardId = cardId,
+                anchorId = anchorId,
+                normRect = finalRect,
+                rev = rev,
+                previousNormRect = prevNormRect,
+                previousBlobHash = prevBlobHash,
+                encodePng = { outStream ->
+                    val pageBitmap = cachedPageBitmap?.takeIf { !it.isRecycled }
+                        ?: runBlocking {
+                            runCatching {
+                                rendererPool.getOrRenderPageForCrop(
+                                    docId = doc.id,
+                                    uri = Uri.parse(doc.filePath),
+                                    pageIndex = anchor.pageIdx
+                                )
+                            }.getOrNull()
+                        }
+                        ?: synthesizeFallbackPageBitmap(doc.title, anchor.pageIdx)
+
+                    val cropped = rendererPool.cropBitmapZeroEncode(pageBitmap, finalRect)
+                    if (cachedPageBitmap == null) {
+                        textureCache.putBitmap(newBlobHash, cropped)
+                    }
+                    if (!cropped.compress(Bitmap.CompressFormat.PNG, 92, outStream)) {
+                        throw java.io.IOException("Failed to encode region PNG for $newBlobHash")
+                    }
+                },
+                persistDbTransaction = { committedHash ->
+                    runBlocking {
+                        val anchorToCommit = updatedAnchor.copy(
+                            payload = (updatedAnchor.payload as AnchorPayload.Region).copy(
+                                normRect = finalRect,
+                                imageBlobHash = committedHash
+                            )
+                        )
+                        repository.updateRegionAnchorPayloadAtomic(anchorToCommit)
+                    }
+                },
+                onCommitted = { committedHash, committedRev ->
+                    if (prevBlobHash != committedHash) {
+                        textureCache.evict(prevBlobHash)
+                    }
+                    viewModelScope.launch {
+                        publish(
+                            textureVersionByHash = _uiState.value.textureVersionByHash + (committedHash to committedRev)
+                        )
+                    }
+                },
+                onFailureRollback = { rollbackRect, rollbackHash, err ->
+                    textureCache.evict(newBlobHash)
+                    viewModelScope.launch {
+                        runCatching {
+                            engine.updateRegionAnchor(
+                                anchorId = anchorId,
+                                normRect = rollbackRect,
+                                imageBlobHash = rollbackHash,
+                                recordUndo = false
+                            )
+                        }
+                        publish(
+                            errorMessage = "截图更新落盘失败，已恢复原区域：${err.message ?: "I/O 错误"}"
+                        )
+                    }
+                }
+            )
+        )
+    }
+
+    private fun synthesizeFallbackPageBitmap(docTitle: String, pageIdx: Int): Bitmap {
+        val bmp = Bitmap.createBitmap(640, 860, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        canvas.drawColor(Color.WHITE)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(30, 41, 59)
+            textSize = 24f
+        }
+        canvas.drawText(docTitle.take(36), 32f, 64f, paint)
+        paint.textSize = 18f
+        paint.color = Color.rgb(100, 116, 139)
+        canvas.drawText("Page ${pageIdx + 1}", 32f, 104f, paint)
+        return bmp
+    }
+
+    fun createRegionExcerptFromReader(
+        normRect: NormRect,
+        color: AnnotationColor = _uiState.value.activeRegionColor,
+        caption: String = ""
+    ) {
+        val docId = _uiState.value.activeDocId ?: return
+        val pageIdx = _uiState.value.currentPageIdx
+        val parentId = _uiState.value.selectedNodeId ?: engine.snapshot.mindMapNodes.keys.firstOrNull()
+        val sizes = estimateAllNodeSizes(engine.snapshot, _uiState.value.showNotes)
+        val (nx, ny) = suggestChildPositionWithSizes(engine.snapshot, parentId, nodeSizes = sizes)
+        val rev = assetStore.nextRevision()
+        val tempBlobHash = "region-${UUID.randomUUID().toString().take(8)}_v$rev"
+
+        val (card, node) = engine.createRegionExcerpt(
+            docId = docId,
+            pageIdx = pageIdx,
+            normRect = normRect,
+            imageBlobHash = tempBlobHash,
+            caption = caption,
+            color = color,
+            mindMap = MindMapInsertSpec(parentId = parentId, x = nx, y = ny)
+        )
+        publish(
+            selectedNodeId = node?.id,
+            selectedCardId = card.id,
+            selectedRegionAnchorId = card.anchorId,
+            inspectorTab = InspectorTab.Detail
+        )
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                vaultPaths.ensureDirectories()
+            }
+            scheduleDebouncedSave()
+        }
+    }
+
+    fun updateCard(
+        cardId: String,
+        customTitle: String?,
+        noteMarkdown: String,
+        color: AnnotationColor?,
+        tags: List<String>? = null
+    ) {
+        val existing = engine.snapshot.cards[cardId] ?: return
+        engine.updateCard(
+            cardId = cardId,
+            customTitle = customTitle,
+            noteMarkdown = noteMarkdown,
+            color = color,
+            tags = tags ?: existing.tags
+        )
         publish()
         scheduleDebouncedSave()
     }
@@ -256,20 +913,54 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
     fun jumpToCardSource(cardId: String) {
         val card = engine.snapshot.cards[cardId] ?: return
         val anchor = engine.snapshot.resolvableSourceAnchor(card) ?: return
+        val nextOpen = (_uiState.value.openDocIds + anchor.docId).distinct()
+        val nextLayout = if (_uiState.value.layoutMode == WorkspaceLayoutMode.MindMapOnly) {
+            WorkspaceLayoutMode.Split
+        } else {
+            _uiState.value.layoutMode
+        }
         publish(
             activeTab = GlossTab.Reader,
+            layoutMode = nextLayout,
+            openDocIds = nextOpen,
             activeDocId = anchor.docId,
             currentPageIdx = anchor.pageIdx,
             focusedAnchorId = anchor.id,
+            selectedRegionAnchorId = anchor.id,
             jumpRequestSeq = _uiState.value.jumpRequestSeq + 1,
             showCardSheet = false
         )
     }
 
     fun deleteCardPermanently(cardId: String) {
-        engine.deleteCardPermanently(cardId)
-        publish(selectedCardId = null, selectedNodeId = null, showCardSheet = false)
-        scheduleDebouncedSave()
+        val prevCard = engine.snapshot.cards[cardId] ?: return
+        val prevSnapshot = engine.snapshot
+        val orphanAnchorIds = prevCard.allAnchorIds().filter { aid ->
+            prevSnapshot.cards.values.none { other -> other.id != cardId && aid in other.allAnchorIds() }
+        }
+        val deletableHashes = engine.deleteCardPermanently(cardId)
+        val nextPreviews = _uiState.value.liveRegionPreviews - cardId
+        publish(
+            selectedCardId = null,
+            selectedNodeId = null,
+            selectedRegionAnchorId = _uiState.value.selectedRegionAnchorId?.takeIf { engine.snapshot.anchors.containsKey(it) },
+            showCardSheet = false,
+            liveRegionPreviews = nextPreviews
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                repository.deleteCardAtomic(cardId, orphanAnchorIds)
+                assetStore.enqueueCardAssetDeletion(
+                    cardId = cardId,
+                    blobHashesToDelete = deletableHashes,
+                    onTextureEvict = { hash -> textureCache.evict(hash) }
+                )
+            } catch (err: Throwable) {
+                withContext(Dispatchers.Main) {
+                    publish(errorMessage = "删除卡片持久化失败：${err.message ?: "数据库异常"}")
+                }
+            }
+        }
     }
 
     fun undo() {

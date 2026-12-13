@@ -62,16 +62,52 @@ class AndroidPdfRendererPool(
         }
     }
 
+    /**
+     * Zero-IO memory lookup for the currently visible page bitmap used during live 30-60FPS drag preview.
+     */
+    fun peekCachedPage(docId: String, pageIndex: Int): Bitmap? {
+        val prefix = "$docId:$pageIndex:"
+        val snap = tileCache.snapshot()
+        return snap.entries
+            .filter { it.key.startsWith(prefix) && !it.value.isRecycled }
+            .maxByOrNull { it.value.width }
+            ?.value
+    }
+
+    /**
+     * Fast zero-encoding in-memory bitmap slice for live preview or post-drag texture update.
+     * Does NOT encode PNG or touch disk.
+     */
+    fun cropBitmapZeroEncode(source: Bitmap, rect: NormRect): Bitmap {
+        val x = (rect.x * source.width).roundToInt().coerceIn(0, (source.width - 1).coerceAtLeast(0))
+        val y = (rect.y * source.height).roundToInt().coerceIn(0, (source.height - 1).coerceAtLeast(0))
+        val w = (rect.width * source.width).roundToInt().coerceIn(1, (source.width - x).coerceAtLeast(1))
+        val h = (rect.height * source.height).roundToInt().coerceIn(1, (source.height - y).coerceAtLeast(1))
+        return Bitmap.createBitmap(source, x, y, w, h)
+    }
+
+    /**
+     * Returns the cached page bitmap if available; otherwise asynchronously re-renders the page
+     * from disk/URI on Dispatchers.IO and refills the bounded LRU tile cache.
+     */
+    suspend fun getOrRenderPageForCrop(
+        docId: String,
+        uri: Uri,
+        pageIndex: Int,
+        targetWidthPx: Int = 1280
+    ): Bitmap? {
+        peekCachedPage(docId, pageIndex)?.let { return it }
+        return renderPage(docId, uri, pageIndex, targetWidthPx)
+    }
+
     suspend fun cropNormalizedRegion(
         source: Bitmap,
         rect: NormRect,
         blobsDir: File
     ): Pair<Bitmap, String> = withContext(Dispatchers.Default) {
-        val x = (rect.x * source.width).roundToInt().coerceIn(0, source.width - 1)
-        val y = (rect.y * source.height).roundToInt().coerceIn(0, source.height - 1)
-        val w = (rect.width * source.width).roundToInt().coerceIn(1, source.width - x)
-        val h = (rect.height * source.height).roundToInt().coerceIn(1, source.height - y)
-        val cropped = Bitmap.createBitmap(source, x, y, w, h)
+        val cropped = cropBitmapZeroEncode(source, rect)
+        val w = cropped.width
+        val h = cropped.height
 
         val digest = MessageDigest.getInstance("SHA-256")
         val pixels = IntArray(w * h)

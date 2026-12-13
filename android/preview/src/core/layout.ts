@@ -69,7 +69,9 @@ function sanitizeDim(v: number): number {
 export function estimateNodeSize(
   card: Card | undefined,
   hasRegionAnchor: boolean,
-  showNotes: boolean
+  showNotes: boolean,
+  regionRect?: { width: number; height: number },
+  pageAspectRatio = 1.25
 ): NodeSize {
   if (!card) return { width: DEFAULT_LAYOUT_CONFIG.nodeWidth, height: DEFAULT_LAYOUT_CONFIG.nodeHeight };
   const width = hasRegionAnchor ? 256 : 244;
@@ -78,7 +80,14 @@ export function estimateNodeSize(
     height += 28;
   }
   if (hasRegionAnchor) {
-    height += 146; // region preview header + actual cropped screenshot + padding
+    if (regionRect && regionRect.width > 0.01 && regionRect.height > 0.01) {
+      const innerWidth = 212;
+      const cropAspect = (regionRect.height * pageAspectRatio) / regionRect.width;
+      const previewHeight = Math.min(200, Math.max(110, Math.round(innerWidth * cropAspect)));
+      height += previewHeight + 36;
+    } else {
+      height += 146; // region preview header + default cropped screenshot + padding
+    }
   }
   if (card.excerptText.trim().length > 0) {
     const charsPerLine = hasRegionAnchor ? 24 : 22;
@@ -377,4 +386,68 @@ export function getAncestorIds(snapshot: WorkspaceSnapshot, nodeId: string): str
     cursor = snapshot.mindMapNodes[cursor]?.parentId ?? null;
   }
   return ancestors;
+}
+
+/**
+ * Incremental local reflow after a region screenshot card changes aspect ratio on PointerUp.
+ * Keeps `resizedNodeId` anchored and pushes down only overlapping nodes in the affected
+ * vertical band while preserving unrelated branches' manual coordinates.
+ */
+export function resolveLocalOverlapAfterResize(
+  snapshot: WorkspaceSnapshot,
+  resizedNodeId: string,
+  config: LayoutConfig = DEFAULT_LAYOUT_CONFIG,
+  nodeSizes: Record<string, NodeSize> = {}
+): Array<{ id: string; x: number; y: number }> {
+  if (!snapshot.mindMapNodes[resizedNodeId]) return [];
+  const safeVGap = Math.max(16, config.verticalGap);
+  const working: Record<string, { x: number; y: number }> = {};
+  for (const node of Object.values(snapshot.mindMapNodes)) {
+    working[node.id] = { x: node.x, y: node.y };
+  }
+  const orderedIds = Object.values(snapshot.mindMapNodes)
+    .sort((a, b) => (a.y !== b.y ? a.y - b.y : a.x !== b.x ? a.x - b.x : a.id.localeCompare(b.id)))
+    .map((n) => n.id);
+
+  const moved = new Set<string>();
+  const queue: string[] = [resizedNodeId];
+  let guard = 0;
+  const maxIters = orderedIds.length * orderedIds.length + 8;
+
+  while (queue.length > 0 && guard < maxIters) {
+    guard += 1;
+    const srcId = queue.shift()!;
+    const srcPos = working[srcId];
+    if (!srcPos) continue;
+    const srcSize = resolveSize(srcId, nodeSizes, config);
+
+    for (const otherId of orderedIds) {
+      if (otherId === srcId || otherId === resizedNodeId) continue;
+      const otherPos = working[otherId];
+      if (!otherPos) continue;
+      const otherSize = resolveSize(otherId, nodeSizes, config);
+
+      const horizontalOverlap =
+        srcPos.x < otherPos.x + otherSize.width && otherPos.x < srcPos.x + srcSize.width;
+      if (!horizontalOverlap) continue;
+      const verticalOverlap =
+        srcPos.y < otherPos.y + otherSize.height &&
+        otherPos.y < srcPos.y + srcSize.height + safeVGap;
+      if (verticalOverlap && otherPos.y >= srcPos.y - 1) {
+        const targetY = Math.round(srcPos.y + srcSize.height + safeVGap);
+        if (targetY > otherPos.y + 0.5) {
+          working[otherId] = { x: otherPos.x, y: targetY };
+          moved.add(otherId);
+          queue.push(otherId);
+        }
+      }
+    }
+  }
+
+  moved.delete(resizedNodeId);
+  return Array.from(moved).map((id) => ({
+    id,
+    x: working[id].x,
+    y: working[id].y,
+  }));
 }

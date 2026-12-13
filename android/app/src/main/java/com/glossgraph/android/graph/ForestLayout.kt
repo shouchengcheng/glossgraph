@@ -278,3 +278,96 @@ fun suggestChildPositionWithSizes(
     }
     return childX to candidateY
 }
+
+/**
+ * Estimates card bounding box height dynamically using the region crop's aspect ratio
+ * so taller resized screenshots push colliding siblings cleanly out of the way.
+ */
+fun estimateNodeSizeForRegionCard(
+    card: com.glossgraph.android.core.Card?,
+    regionRect: com.glossgraph.android.core.NormRect?,
+    pageAspectRatio: Float = 1.35f,
+    showNotes: Boolean = true,
+    config: LayoutConfig = LayoutConfig()
+): NodeSize {
+    if (card == null) return NodeSize(config.nodeWidth, config.nodeHeight)
+    val width = if (regionRect != null) 244f else config.nodeWidth
+    var height = 56f
+    if (!card.customTitle.isNullOrBlank()) height += 26f
+    if (regionRect != null) {
+        val contentW = (width - 24f).coerceAtLeast(120f)
+        val rawCropAspect = (regionRect.height * pageAspectRatio) / regionRect.width.coerceAtLeast(0.02f)
+        val previewH = (contentW * rawCropAspect).coerceIn(52f, 200f)
+        height += previewH + 28f
+    }
+    if (card.excerptText.isNotBlank()) {
+        val lines = ((card.excerptText.length + 23) / 24).coerceIn(1, 3)
+        height += lines * 18f + 6f
+    }
+    if (showNotes && card.noteMarkdown.isNotBlank()) {
+        val lines = card.noteMarkdown.lines().count { it.isNotBlank() }.coerceIn(1, 4)
+        height += lines * 18f + 22f
+    }
+    return NodeSize(width, max(88f, height))
+}
+
+/**
+ * Incremental local reflow triggered on `PointerUp` after a screenshot card changes aspect ratio.
+ * Keeps `resizedNodeId` anchored at its current `(x, y)` and pushes down only overlapping
+ * siblings/nodes in the affected vertical band while preserving unrelated branches' manual positions.
+ */
+fun resolveLocalOverlapAfterResize(
+    snapshot: WorkspaceSnapshot,
+    resizedNodeId: String,
+    config: LayoutConfig = LayoutConfig(),
+    nodeSizes: Map<String, NodeSize> = emptyMap()
+): List<Triple<String, Float, Float>> {
+    val anchorNode = snapshot.mindMapNodes[resizedNodeId] ?: return emptyList()
+    val safeVGap = max(16f, config.verticalGap)
+    val working = snapshot.mindMapNodes.mapValues { (_, n) -> n.x to n.y }.toMutableMap()
+    val moved = mutableSetOf<String>()
+
+    // Sort all nodes top-to-bottom so downward pushes cascade deterministically
+    val orderedIds = snapshot.mindMapNodes.values
+        .sortedWith(compareBy<MindMapNode>({ it.y }, { it.x }, { it.id }))
+        .map { it.id }
+
+    // Seed sweep from resizedNodeId and cascade to any overlapping lower nodes
+    val activeQueue = ArrayDeque<String>().apply { addLast(resizedNodeId) }
+    var guard = 0
+    val maxIters = orderedIds.size * orderedIds.size + 8
+
+    while (activeQueue.isNotEmpty() && guard < maxIters) {
+        guard++
+        val srcId = activeQueue.removeFirst()
+        val (srcX, srcY) = working[srcId] ?: continue
+        val srcSize = resolveSize(srcId, nodeSizes, config)
+
+        for (otherId in orderedIds) {
+            if (otherId == srcId || otherId == resizedNodeId) continue
+            val (ox, oy) = working[otherId] ?: continue
+            val otherSize = resolveSize(otherId, nodeSizes, config)
+
+            // Only resolve nodes that overlap horizontally and collide vertically at or below src
+            val horizontalOverlap = srcX < ox + otherSize.width && ox < srcX + srcSize.width
+            if (!horizontalOverlap) continue
+            val verticalOverlap = srcY < oy + otherSize.height && oy < srcY + srcSize.height + safeVGap
+            if (verticalOverlap && oy >= srcY - 1f) {
+                val targetY = srcY + srcSize.height + safeVGap
+                if (targetY > oy + 0.5f) {
+                    working[otherId] = ox to targetY
+                    moved.add(otherId)
+                    activeQueue.addLast(otherId)
+                }
+            }
+        }
+    }
+
+    // Never return the anchor node itself if unchanged; return only moved nodes
+    moved.remove(anchorNode.id)
+    return moved.map { id ->
+        val (x, y) = working.getValue(id)
+        Triple(id, x, y)
+    }
+}
+

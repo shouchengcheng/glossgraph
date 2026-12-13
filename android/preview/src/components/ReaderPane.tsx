@@ -1,23 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Crop,
-  Highlighter,
-  Underline,
-  LocateFixed,
   Plus,
   X,
   FileText,
-  Edit3,
   Upload,
 } from 'lucide-react';
 import {
   ANNOTATION_COLORS,
   ANNOTATION_COLOR_LIST,
-  Anchor,
   AnnotationColor,
-  AnnotationStyleKind,
   Card,
-  DocumentPassage,
   FORMAT_BADGE,
   GlossDocument,
   NormRect,
@@ -26,6 +19,12 @@ import {
   cardDisplayLabel,
 } from '../core/types';
 import { capturePageRegionDataUrl } from '../core/regionCrop';
+import {
+  RegionGestureTarget,
+  computeMinNormalizedSize,
+  moveRegionRect,
+  resizeRegionRect,
+} from '../core/regionGeometry';
 import { importFileToDocument } from '../core/documentImport';
 
 interface ReaderPaneProps {
@@ -38,15 +37,6 @@ interface ReaderPaneProps {
   onSelectDoc: (docId: string) => void;
   onCloseDocTab: (docId: string) => void;
   onImportDocument: (doc: GlossDocument) => void;
-  onCreateTextExcerpt: (params: {
-    docId: string;
-    pageIdx: number;
-    passageId: string;
-    normRect: NormRect;
-    style: AnnotationStyleKind;
-    color: AnnotationColor;
-    excerptText: string;
-  }) => void;
   onCreateRegionExcerpt: (params: {
     docId: string;
     pageIdx: number;
@@ -56,14 +46,18 @@ interface ReaderPaneProps {
     cropImageDataUrl?: string;
     pageAspectRatio?: number;
   }) => void;
+  onLiveAdjustRegion?: (anchorId: string, normRect: NormRect) => void;
+  onCommitAdjustRegion?: (params: {
+    anchorId: string;
+    normRect: NormRect;
+    cropImageDataUrl?: string;
+    pageAspectRatio?: number;
+  }) => void;
+  onCancelAdjustRegion?: (anchorId: string) => void;
   onLocateCardInMindMap: (cardId: string) => void;
   onInspectCard: (cardId: string) => void;
-}
-
-interface PendingSelection {
-  docId: string;
-  pageIdx: number;
-  passage: DocumentPassage;
+  hideDocTabs?: boolean;
+  suspendPdfRerender?: boolean;
 }
 
 interface DragCropState {
@@ -72,6 +66,17 @@ interface DragCropState {
   startY: number;
   curX: number;
   curY: number;
+}
+
+interface BoxAdjustState {
+  anchorId: string;
+  pageIdx: number;
+  handle: Exclude<RegionGestureTarget, 'None'>;
+  startClientX: number;
+  startClientY: number;
+  origRect: NormRect;
+  draftRect: NormRect;
+  moved: boolean;
 }
 
 export const ReaderPane: React.FC<ReaderPaneProps> = ({
@@ -84,23 +89,29 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
   onSelectDoc,
   onCloseDocTab,
   onImportDocument,
-  onCreateTextExcerpt,
   onCreateRegionExcerpt,
+  onLiveAdjustRegion,
+  onCommitAdjustRegion,
+  onCancelAdjustRegion,
   onLocateCardInMindMap,
   onInspectCard,
+  hideDocTabs = false,
+  suspendPdfRerender = false,
 }) => {
   const [regionMode, setRegionMode] = useState(false);
-  const [activeColor, setActiveColor] = useState<AnnotationColor>('Yellow');
-  const [activeStyle, setActiveStyle] = useState<AnnotationStyleKind>('Highlight');
-  const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null);
-  const [selectedAnchorId, setSelectedAnchorId] = useState<string | null>(null);
+  const [activeColor, setActiveColor] = useState<AnnotationColor>('Blue');
   const [dragCrop, setDragCrop] = useState<DragCropState | null>(null);
+  const [selectedAnchorId, setSelectedAnchorId] = useState<string | null>(null);
+  const [boxAdjust, setBoxAdjust] = useState<BoxAdjustState | null>(null);
   const [zoomPercent, setZoomPercent] = useState(100);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const pageRefs = useRef<Record<number, HTMLElement | null>>({});
   const anchorRefs = useRef<Record<string, HTMLElement | null>>({});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const rafThrottleRef = useRef<number>(0);
+  const pendingLiveRectRef = useRef<{ anchorId: string; rect: NormRect } | null>(null);
+  const adjustDraftRef = useRef<{ anchorId: string; rect: NormRect; moved: boolean } | null>(null);
 
   const handleImportFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files ? Array.from(e.target.files) : [];
@@ -115,7 +126,6 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
     if (!focusedAnchorId || jumpRequestSeq === 0) return;
     const anchor = snapshot.anchors[focusedAnchorId];
     if (!anchor || anchor.docId !== activeDoc?.id) return;
-    setSelectedAnchorId(focusedAnchorId);
 
     let raf2 = 0;
     const raf1 = window.requestAnimationFrame(() => {
@@ -143,11 +153,112 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
     };
   }, [focusedAnchorId, jumpRequestSeq, activeDoc?.id, snapshot.anchors]);
 
-  // Clear stale pending selection when switching documents
+  // Clear stale drag crop & box selection when switching documents
   useEffect(() => {
-    setPendingSelection(null);
     setDragCrop(null);
+    setBoxAdjust(null);
+    setSelectedAnchorId(null);
   }, [activeDoc?.id]);
+
+  // Auto-select region anchor when jumped to from MindMap
+  useEffect(() => {
+    if (focusedAnchorId && snapshot.anchors[focusedAnchorId]?.payload.kind === 'Region') {
+      setSelectedAnchorId(focusedAnchorId);
+    }
+  }, [focusedAnchorId, jumpRequestSeq, snapshot.anchors]);
+
+  // Global window pointer listeners for smooth corner resize & body drag without losing capture
+  useEffect(() => {
+    if (!boxAdjust) return;
+    const currentAdjust = boxAdjust;
+    const pageEl = pageRefs.current[currentAdjust.pageIdx];
+    if (!pageEl) return;
+
+    const handleWindowMove = (ev: PointerEvent) => {
+      const rect = pageEl.getBoundingClientRect();
+      if (rect.width <= 1 || rect.height <= 1) return;
+      const dxPx = ev.clientX - currentAdjust.startClientX;
+      const dyPx = ev.clientY - currentAdjust.startClientY;
+      const dxNorm = dxPx / rect.width;
+      const dyNorm = dyPx / rect.height;
+      const { minNormWidth, minNormHeight } = computeMinNormalizedSize(rect.width, rect.height, 24);
+      const nextRect =
+        currentAdjust.handle === 'Body'
+          ? moveRegionRect(currentAdjust.origRect, dxNorm, dyNorm)
+          : resizeRegionRect(
+              currentAdjust.origRect,
+              currentAdjust.handle,
+              dxNorm,
+              dyNorm,
+              minNormWidth,
+              minNormHeight
+            );
+
+      const prevMoved = adjustDraftRef.current?.moved ?? currentAdjust.moved;
+      const hasMoved = prevMoved || Math.abs(dxPx) > 2 || Math.abs(dyPx) > 2;
+      adjustDraftRef.current = {
+        anchorId: currentAdjust.anchorId,
+        rect: nextRect,
+        moved: hasMoved,
+      };
+      setBoxAdjust((prev) =>
+        prev && prev.anchorId === currentAdjust.anchorId
+          ? { ...prev, draftRect: nextRect, moved: hasMoved }
+          : prev
+      );
+
+      // Zero-encode ~60FPS rAF-throttled live sync to MindMap
+      if (hasMoved && onLiveAdjustRegion) {
+        pendingLiveRectRef.current = { anchorId: currentAdjust.anchorId, rect: nextRect };
+        if (!rafThrottleRef.current) {
+          rafThrottleRef.current = window.requestAnimationFrame(() => {
+            rafThrottleRef.current = 0;
+            const pending = pendingLiveRectRef.current;
+            if (pending) {
+              onLiveAdjustRegion(pending.anchorId, pending.rect);
+            }
+          });
+        }
+      }
+    };
+
+    const handleWindowUp = async () => {
+      if (rafThrottleRef.current) {
+        window.cancelAnimationFrame(rafThrottleRef.current);
+        rafThrottleRef.current = 0;
+      }
+      const pending = pendingLiveRectRef.current;
+      pendingLiveRectRef.current = null;
+      const draft = adjustDraftRef.current;
+      adjustDraftRef.current = null;
+
+      setBoxAdjust(null);
+
+      const finalRect = draft?.rect ?? pending?.rect ?? null;
+      const didMove = Boolean(draft?.moved);
+      if (didMove && finalRect && onCommitAdjustRegion) {
+        // Optimistically commit new normRect + captured bitmap after PointerUp
+        const captured = await capturePageRegionDataUrl(pageEl, finalRect);
+        onCommitAdjustRegion({
+          anchorId: currentAdjust.anchorId,
+          normRect: finalRect,
+          cropImageDataUrl: captured?.dataUrl,
+          pageAspectRatio: captured?.pageAspectRatio,
+        });
+      } else {
+        onCancelAdjustRegion?.(currentAdjust.anchorId);
+      }
+    };
+
+    window.addEventListener('pointermove', handleWindowMove);
+    window.addEventListener('pointerup', handleWindowUp);
+    window.addEventListener('pointercancel', handleWindowUp);
+    return () => {
+      window.removeEventListener('pointermove', handleWindowMove);
+      window.removeEventListener('pointerup', handleWindowUp);
+      window.removeEventListener('pointercancel', handleWindowUp);
+    };
+  }, [boxAdjust?.anchorId, boxAdjust?.handle, boxAdjust?.startClientX, boxAdjust?.startClientY]);
 
   const anchorsForDoc = activeDoc
     ? Object.values(snapshot.anchors).filter((a) => a.docId === activeDoc.id)
@@ -160,7 +271,12 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
     e: React.PointerEvent<HTMLElement>,
     pageIdx: number
   ) => {
-    if (!regionMode) return;
+    if (!regionMode) {
+      if (selectedAnchorId) {
+        setSelectedAnchorId(null);
+      }
+      return;
+    }
     const rect = e.currentTarget.getBoundingClientRect();
     const nx = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
     const ny = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
@@ -285,6 +401,7 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
   return (
     <section
       aria-label="文档精读视图"
+      data-pdf-rerender-suspended={suspendPdfRerender ? 'true' : 'false'}
       className="flex h-full flex-col bg-[#16171A] overflow-hidden"
     >
       <input
@@ -297,7 +414,7 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
       />
       {/* Opened Document Tabs + Reader Toolbar */}
       <div className="flex flex-col border-b border-white/[0.08] bg-[#1D1F23]">
-        {openDocIds.length > 0 && (
+        {!hideDocTabs && openDocIds.length > 0 && (
           <div className="flex items-center gap-1 overflow-x-auto px-2 pt-1.5 border-b border-white/[0.06]">
             {openDocIds.map((id) => {
               const doc = snapshot.documents[id];
@@ -350,58 +467,23 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
           </div>
         )}
 
-        <div className="flex items-center justify-between gap-2 px-3 py-2">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
+        <div className="flex items-center justify-between gap-2 px-3 py-1.5">
+          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
             <button
               type="button"
-              onClick={() => {
-                setRegionMode(false);
-                setActiveStyle('Highlight');
-              }}
-              aria-pressed={!regionMode && activeStyle === 'Highlight'}
-              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-                !regionMode && activeStyle === 'Highlight'
-                  ? 'bg-[#0A84FF]/20 text-[#ECEEF2] border border-[#0A84FF]/60'
-                  : 'bg-[#25282E] text-[#9CA3AF] hover:text-[#ECEEF2] border border-white/[0.08]'
-              }`}
-            >
-              <Highlighter className="h-3.5 w-3.5" />
-              <span>文本高亮</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setRegionMode(false);
-                setActiveStyle('Underline');
-              }}
-              aria-pressed={!regionMode && activeStyle === 'Underline'}
-              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-                !regionMode && activeStyle === 'Underline'
-                  ? 'bg-[#0A84FF]/20 text-[#ECEEF2] border border-[#0A84FF]/60'
-                  : 'bg-[#25282E] text-[#9CA3AF] hover:text-[#ECEEF2] border border-white/[0.08]'
-              }`}
-            >
-              <Underline className="h-3.5 w-3.5" />
-              <span>下划线</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setRegionMode((prev) => !prev);
-                setPendingSelection(null);
-              }}
+              onClick={() => setRegionMode((prev) => !prev)}
               aria-pressed={regionMode}
-              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+              className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
                 regionMode
                   ? 'bg-[#0A84FF] text-white'
-                  : 'bg-[#25282E] text-[#9CA3AF] hover:text-[#ECEEF2] border border-white/[0.08]'
+                  : 'bg-[#25282E] text-[#ECEEF2] hover:bg-[#2E323A] border border-white/[0.1]'
               }`}
             >
               <Crop className="h-3.5 w-3.5" />
               <span>{regionMode ? '拖拽框选区域中' : '框选截图'}</span>
             </button>
 
-            <div className="ml-1 flex items-center gap-1.5 pl-2 border-l border-white/10">
+            <div className="flex items-center gap-1.5 pl-2 border-l border-white/10">
               {ANNOTATION_COLOR_LIST.map((col) => {
                 const meta = ANNOTATION_COLORS[col];
                 const selected = activeColor === col;
@@ -409,9 +491,9 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
                   <button
                     key={col}
                     type="button"
-                    aria-label={`选择批注颜色 ${meta.nameZh}`}
+                    aria-label={`选择截图卡片颜色 ${meta.nameZh}`}
                     onClick={() => setActiveColor(col)}
-                    className={`h-6 w-6 rounded-full flex items-center justify-center transition-transform ${
+                    className={`h-7 w-7 rounded-full flex items-center justify-center transition-transform ${
                       selected ? 'ring-2 ring-white ring-offset-2 ring-offset-[#1D1F23] scale-105' : 'opacity-80 hover:opacity-100'
                     }`}
                     style={{ backgroundColor: meta.hex }}
@@ -419,6 +501,10 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
                 );
               })}
             </div>
+
+            <span className="hidden sm:inline text-[11px] text-[#8E96A4] whitespace-nowrap truncate">
+              {regionMode ? '在文档页面上拖拽框选即可生成截图卡片' : '纯区域截图卡片模式'}
+            </span>
           </div>
 
           <div className="hidden xl:flex items-center gap-1 shrink-0 text-xs text-[#9CA3AF]">
@@ -448,10 +534,6 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
         ref={scrollContainerRef}
         data-testid="reader-scroll-container"
         className="flex-1 overflow-y-auto px-3 py-4 sm:px-6 sm:py-6"
-        onClick={() => {
-          setPendingSelection(null);
-          setSelectedAnchorId(null);
-        }}
       >
         <div
           className="mx-auto flex flex-col gap-5 transition-all duration-150"
@@ -468,7 +550,7 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
                   pageRefs.current[page.pageIdx] = el;
                 }}
                 aria-label={`${activeDoc.title} 第 ${page.pageIdx + 1} 页`}
-                className={`relative rounded-xl bg-white text-[#181B20] shadow-[0_6px_24px_rgba(0,0,0,0.4)] border border-[#D0D5DD] overflow-hidden select-none ${
+                className={`relative rounded-xl bg-white text-[#181B20] shadow-[0_6px_24px_rgba(0,0,0,0.4)] border border-[#D0D5DD] overflow-visible select-none ${
                   regionMode ? 'cursor-crosshair touch-none' : ''
                 }`}
                 onPointerDown={(e) => handleCropPointerDown(e, page.pageIdx)}
@@ -476,7 +558,7 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
                 onPointerUp={handleCropPointerUp}
               >
                 {/* Page Header Metadata */}
-                <div className="flex items-center justify-between border-b border-[#EAECF0] px-5 py-3 text-[11px] text-[#667085] sm:px-8">
+                <div className="flex items-center justify-between rounded-t-xl border-b border-[#EAECF0] px-5 py-3 text-[11px] text-[#667085] sm:px-8">
                   <span className="truncate">{page.headerNote ?? activeDoc.title}</span>
                   <span className="font-mono-tabular shrink-0 ml-3">
                     {page.pageIdx + 1} / {activeDoc.pageCount}
@@ -496,178 +578,19 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
                     </div>
                   )}
 
-                  {page.passages.map((passage) => {
-                    const boundAnchor = pageAnchors.find(
-                      (a) => a.payload.kind === 'Text' && a.payload.passageId === passage.id
-                    );
-                    const boundCard = boundAnchor ? findCardForAnchor(boundAnchor.id) : undefined;
-                    const isSelectedPassage =
-                      pendingSelection?.docId === activeDoc.id &&
-                      pendingSelection?.passage.id === passage.id;
-                    const isPulsing = boundAnchor && pulseAnchorId === boundAnchor.id;
-                    const isAnchorFocused = boundAnchor && selectedAnchorId === boundAnchor.id;
-                    const anchorColorMeta =
-                      boundAnchor && ANNOTATION_COLORS[boundAnchor.payload.color];
-                    const isUnderline =
-                      boundAnchor?.payload.kind === 'Text' &&
-                      boundAnchor.payload.style === 'Underline';
-
-                    return (
-                      <div
-                        key={passage.id}
-                        ref={(el) => {
-                          if (boundAnchor) {
-                            anchorRefs.current[boundAnchor.id] = el;
-                          }
-                        }}
-                        className="relative"
-                      >
-                        <button
-                          type="button"
-                          disabled={regionMode}
-                          data-passage-text={passage.text}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (regionMode) return;
-                            if (boundAnchor) {
-                              setPendingSelection(null);
-                              setSelectedAnchorId(boundAnchor.id);
-                            } else {
-                              setSelectedAnchorId(null);
-                              setPendingSelection({
-                                docId: activeDoc.id,
-                                pageIdx: page.pageIdx,
-                                passage,
-                              });
-                            }
-                          }}
-                          className={`w-full text-left rounded-md px-2 py-1.5 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0A84FF] ${
-                            passage.heading
-                              ? 'text-[17px] sm:text-[19px] font-semibold tracking-tight text-[#101828]'
-                              : 'text-[15px] leading-[1.72] text-[#24292F]'
-                          } ${
-                            !boundAnchor && !regionMode
-                              ? 'hover:bg-[#0A84FF]/[0.07]'
-                              : ''
-                          } ${
-                            isSelectedPassage
-                              ? 'ring-2 ring-[#0A84FF] bg-[#0A84FF]/10'
-                              : ''
-                          } ${isPulsing ? 'animate-anchor-pulse ring-2 ring-[#0A84FF]' : ''}`}
-                          style={
-                            boundAnchor && anchorColorMeta
-                              ? isUnderline
-                                ? {
-                                    borderBottom: `2.5px solid ${anchorColorMeta.hex}`,
-                                    borderRadius: '2px',
-                                    backgroundColor: isAnchorFocused
-                                      ? anchorColorMeta.fillRgba
-                                      : 'transparent',
-                                  }
-                                : {
-                                    backgroundColor: anchorColorMeta.fillRgba,
-                                  }
-                              : undefined
-                          }
-                        >
-                          {passage.text}
-                        </button>
-
-                        {/* Compact Floating Action Popover for New Excerpt (positioned outside passage) */}
-                        {isSelectedPassage && (
-                          <div
-                            onClick={(e) => e.stopPropagation()}
-                            className="relative z-30 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#25282E] px-3 py-2 text-xs text-[#ECEEF2] shadow-lg border border-white/15"
-                          >
-                            <div className="flex items-center gap-1.5">
-                              {ANNOTATION_COLOR_LIST.map((col) => {
-                                const m = ANNOTATION_COLORS[col];
-                                return (
-                                  <button
-                                    key={col}
-                                    type="button"
-                                    aria-label={`摘录颜色 ${m.nameZh}`}
-                                    onClick={() => setActiveColor(col)}
-                                    className={`h-6 w-6 rounded-full ${
-                                      activeColor === col
-                                        ? 'ring-2 ring-white ring-offset-2 ring-offset-[#25282E]'
-                                        : 'opacity-80'
-                                    }`}
-                                    style={{ backgroundColor: m.hex }}
-                                  />
-                                );
-                              })}
-                            </div>
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  onCreateTextExcerpt({
-                                    docId: activeDoc.id,
-                                    pageIdx: page.pageIdx,
-                                    passageId: passage.id,
-                                    normRect: passage.normRect,
-                                    style: activeStyle,
-                                    color: activeColor,
-                                    excerptText: passage.text,
-                                  });
-                                  setPendingSelection(null);
-                                }}
-                                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#0A84FF] px-3 text-xs font-medium text-white hover:bg-[#0070E0] whitespace-nowrap"
-                              >
-                                <Plus className="h-3.5 w-3.5" />
-                                <span>摘录入图</span>
-                              </button>
-                              <button
-                                type="button"
-                                aria-label="取消选择"
-                                onClick={() => setPendingSelection(null)}
-                                className="inline-flex min-h-[36px] items-center justify-center rounded-lg px-2 text-[#9CA3AF] hover:bg-white/10 hover:text-white"
-                              >
-                                <X className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        {/* Compact Floating Popover for Existing Anchor -> Locate in MindMap */}
-                        {isAnchorFocused && boundCard && (
-                          <div
-                            onClick={(e) => e.stopPropagation()}
-                            className="relative z-30 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#25282E] px-3 py-2 text-xs text-[#ECEEF2] shadow-lg border border-white/15"
-                          >
-                            <span className="truncate font-medium text-[#D1D5DB]">
-                              已关联卡片 {cardDisplayLabel(boundCard)}
-                            </span>
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  onLocateCardInMindMap(boundCard.id);
-                                  setSelectedAnchorId(null);
-                                }}
-                                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#0A84FF] px-3 text-xs font-medium text-white hover:bg-[#0070E0] whitespace-nowrap"
-                              >
-                                <LocateFixed className="h-3.5 w-3.5" />
-                                <span>定位脑图</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  onInspectCard(boundCard.id);
-                                  setSelectedAnchorId(null);
-                                }}
-                                className="inline-flex min-h-[36px] items-center gap-1 rounded-lg bg-white/10 px-2.5 text-xs font-medium text-[#ECEEF2] hover:bg-white/15 whitespace-nowrap"
-                              >
-                                <Edit3 className="h-3.5 w-3.5" />
-                                <span>详情</span>
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                  {page.passages.map((passage) => (
+                    <p
+                      key={passage.id}
+                      data-passage-text={passage.text}
+                      className={
+                        passage.heading
+                          ? 'text-[17px] sm:text-[19px] font-semibold tracking-tight text-[#101828]'
+                          : 'text-[15px] leading-[1.72] text-[#24292F]'
+                      }
+                    >
+                      {passage.text}
+                    </p>
+                  ))}
 
                   {/* Embedded Academic Figure Diagrams (selectable by Region Crop) */}
                   {page.diagrams?.map((diag) => (
@@ -729,44 +652,149 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
                   ))}
                 </div>
 
-                {/* Normalized Region Excerpt Overlays */}
+                {/* Normalized Region Excerpt Overlays (Tap to select -> 4-corner >=48px resize / body drag move) */}
                 {regionAnchors.map((anc) => {
                   if (anc.payload.kind !== 'Region') return null;
                   const meta = ANNOTATION_COLORS[anc.payload.color];
                   const boundCard = findCardForAnchor(anc.id);
                   const isPulsing = pulseAnchorId === anc.id;
-                  const r = anc.payload.normRect;
+                  const isSelected = selectedAnchorId === anc.id;
+                  const isAdjusting = boxAdjust?.anchorId === anc.id;
+                  const r = isAdjusting && boxAdjust ? boxAdjust.draftRect : anc.payload.normRect;
+                  const cornerHandles: Array<{
+                    handle: Exclude<RegionGestureTarget, 'None' | 'Body'>;
+                    label: string;
+                    posStyle: React.CSSProperties;
+                    cursorClass: string;
+                  }> = [
+                    {
+                      handle: 'TopLeft',
+                      label: '缩放左上角',
+                      posStyle: { left: 0, top: 0, transform: 'translate(-50%, -50%)' },
+                      cursorClass: 'cursor-nwse-resize',
+                    },
+                    {
+                      handle: 'TopRight',
+                      label: '缩放右上角',
+                      posStyle: { left: '100%', top: 0, transform: 'translate(-50%, -50%)' },
+                      cursorClass: 'cursor-nesw-resize',
+                    },
+                    {
+                      handle: 'BottomLeft',
+                      label: '缩放左下角',
+                      posStyle: { left: 0, top: '100%', transform: 'translate(-50%, -50%)' },
+                      cursorClass: 'cursor-nesw-resize',
+                    },
+                    {
+                      handle: 'BottomRight',
+                      label: '缩放右下角',
+                      posStyle: { left: '100%', top: '100%', transform: 'translate(-50%, -50%)' },
+                      cursorClass: 'cursor-nwse-resize',
+                    },
+                  ];
+
                   return (
-                    <button
+                    <div
                       key={anc.id}
                       data-crop-ignore="true"
+                      data-testid={`region-box-${anc.id}`}
+                      data-region-selected={isSelected ? 'true' : 'false'}
                       ref={(el) => {
                         anchorRefs.current[anc.id] = el;
                       }}
-                      type="button"
+                      role="group"
                       aria-label={`区域摘录 ${boundCard ? cardDisplayLabel(boundCard) : anc.id}`}
-                      onClick={(e) => {
+                      onPointerDown={(e) => {
+                        if (regionMode) return;
+                        if ((e.target as HTMLElement).closest('[data-region-handle="true"]')) return;
+                        if ((e.target as HTMLElement).closest('[data-region-locate="true"]')) return;
                         e.stopPropagation();
-                        if (boundCard) onLocateCardInMindMap(boundCard.id);
+                        if (!isSelected) {
+                          setSelectedAnchorId(anc.id);
+                          return;
+                        }
+                        // Priority 2 (Z-Order): Selected box body drag to translate position
+                        e.preventDefault();
+                        adjustDraftRef.current = {
+                          anchorId: anc.id,
+                          rect: anc.payload.normRect,
+                          moved: false,
+                        };
+                        setBoxAdjust({
+                          anchorId: anc.id,
+                          pageIdx: page.pageIdx,
+                          handle: 'Body',
+                          startClientX: e.clientX,
+                          startClientY: e.clientY,
+                          origRect: anc.payload.normRect,
+                          draftRect: anc.payload.normRect,
+                          moved: false,
+                        });
                       }}
-                      className={`absolute rounded-md transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0A84FF] ${
-                        isPulsing ? 'animate-anchor-pulse' : ''
-                      }`}
+                      className={`absolute rounded-md transition-shadow ${
+                        isSelected ? 'z-20 cursor-move touch-none' : 'z-10 cursor-pointer'
+                      } ${isPulsing ? 'animate-anchor-pulse' : ''}`}
                       style={{
                         left: `${r.x * 100}%`,
                         top: `${r.y * 100}%`,
                         width: `${r.width * 100}%`,
                         height: `${r.height * 100}%`,
-                        border: `2px solid ${meta.hex}`,
-                        backgroundColor: meta.fillRgba,
+                        border: isSelected ? '2px solid #0A84FF' : `2px solid ${meta.hex}`,
+                        backgroundColor: isSelected ? 'rgba(10, 132, 255, 0.14)' : meta.fillRgba,
+                        boxShadow: isSelected ? '0 0 0 2px rgba(10, 132, 255, 0.25)' : undefined,
                       }}
                     >
-                      <span
-                        className="absolute -top-6 left-0 rounded bg-[#25282E] px-2 py-0.5 text-[11px] font-medium text-[#ECEEF2] shadow whitespace-nowrap"
+                      <button
+                        type="button"
+                        data-region-locate="true"
+                        aria-label={`定位脑图 ${boundCard ? cardDisplayLabel(boundCard) : anc.id}`}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedAnchorId(anc.id);
+                          if (boundCard) onLocateCardInMindMap(boundCard.id);
+                        }}
+                        className="absolute -top-6 left-0 rounded bg-[#25282E] px-2 py-0.5 text-[11px] font-medium text-[#ECEEF2] shadow whitespace-nowrap hover:bg-[#0A84FF]"
                       >
-                        区域摘录 {boundCard ? cardDisplayLabel(boundCard) : ''} · 定位脑图
-                      </span>
-                    </button>
+                        区域摘录 {boundCard ? cardDisplayLabel(boundCard) : ''}
+                        {isSelected ? ' · 拖拽调节' : ' · 定位脑图'}
+                      </button>
+
+                      {/* Priority 1 (Z-Order): Four corner handles with >= 48px invisible hit zones */}
+                      {isSelected &&
+                        cornerHandles.map(({ handle, label, posStyle, cursorClass }) => (
+                          <button
+                            key={handle}
+                            type="button"
+                            data-region-handle="true"
+                            data-testid={`region-handle-${anc.id}-${handle}`}
+                            aria-label={`${label} ${boundCard ? cardDisplayLabel(boundCard) : anc.id}`}
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              e.preventDefault();
+                              adjustDraftRef.current = {
+                                anchorId: anc.id,
+                                rect: anc.payload.normRect,
+                                moved: false,
+                              };
+                              setBoxAdjust({
+                                anchorId: anc.id,
+                                pageIdx: page.pageIdx,
+                                handle,
+                                startClientX: e.clientX,
+                                startClientY: e.clientY,
+                                origRect: anc.payload.normRect,
+                                draftRect: anc.payload.normRect,
+                                moved: false,
+                              });
+                            }}
+                            style={posStyle}
+                            className={`absolute z-30 flex h-12 w-12 items-center justify-center touch-none bg-transparent focus-visible:outline-none ${cursorClass}`}
+                          >
+                            <span className="pointer-events-none h-3 w-3 rounded-full border-2 border-white bg-[#0A84FF] shadow" />
+                          </button>
+                        ))}
+                    </div>
                   );
                 })}
 

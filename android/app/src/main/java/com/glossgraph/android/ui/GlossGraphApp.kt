@@ -3,10 +3,13 @@ package com.glossgraph.android.ui
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -17,6 +20,7 @@ import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Book
+import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Style
@@ -24,203 +28,634 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.glossgraph.android.GlossTab
 import com.glossgraph.android.GlossUiState
 import com.glossgraph.android.GlossViewModel
+import com.glossgraph.android.core.AnchorPayload
 import com.glossgraph.android.core.AnnotationColor
 import com.glossgraph.android.core.Card
+import com.glossgraph.android.core.NormRect
+import com.glossgraph.android.ui.document.EditableRegionBox
+import com.glossgraph.android.ui.document.RegionBoxOverlay
 import com.glossgraph.android.ui.theme.GlossColors
+import com.glossgraph.android.ui.workspace.DesktopSplitWorkspace
+import com.glossgraph.android.ui.workspace.WorkspaceInspectorPanel
+import com.glossgraph.android.ui.workspace.WorkspaceLayoutRules
+import com.glossgraph.android.ui.workspace.WorkspaceTopBar
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GlossGraphApp(viewModel: GlossViewModel) {
     val state by viewModel.uiState.collectAsState()
+    val snackbarHostState = remember { SnackbarHostState() }
+    var pendingDeleteDocId by remember { mutableStateOf<String?>(null) }
 
-    Scaffold(
-        containerColor = GlossColors.SurfaceCanvas,
-        topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = GlossColors.SurfacePrimary,
-                    titleContentColor = GlossColors.TextPrimary
-                ),
-                title = {
-                    Text(
-                        text = when (state.activeTab) {
-                            GlossTab.Reader -> state.activeDocument?.title ?: "GlossGraph"
-                            GlossTab.MindMap -> "脑图画布"
-                            GlossTab.Cards -> "卡片库"
-                            GlossTab.Library -> "文档库"
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                },
-                actions = {
-                    IconButton(onClick = viewModel::undo, enabled = state.canUndo) {
-                        Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "撤销")
-                    }
-                    IconButton(onClick = viewModel::redo, enabled = state.canRedo) {
-                        Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "重做")
-                    }
-                    if (state.activeTab == GlossTab.MindMap) {
-                        IconButton(onClick = viewModel::autoTidyLayout) {
-                            Icon(Icons.Default.AutoFixHigh, contentDescription = "自动排版")
-                        }
-                    }
-                }
-            )
-        },
-        bottomBar = {
-            NavigationBar(containerColor = GlossColors.SurfacePrimary) {
-                NavigationBarItem(
-                    selected = state.activeTab == GlossTab.Reader,
-                    onClick = { viewModel.selectTab(GlossTab.Reader) },
-                    icon = { Icon(Icons.Default.Book, contentDescription = "精读") },
-                    label = { Text("精读") }
-                )
-                NavigationBarItem(
-                    selected = state.activeTab == GlossTab.MindMap,
-                    onClick = { viewModel.selectTab(GlossTab.MindMap) },
-                    icon = { Icon(Icons.Default.AccountTree, contentDescription = "脑图") },
-                    label = { Text("脑图") }
-                )
-                NavigationBarItem(
-                    selected = state.activeTab == GlossTab.Cards,
-                    onClick = { viewModel.selectTab(GlossTab.Cards) },
-                    icon = { Icon(Icons.Default.Style, contentDescription = "卡片") },
-                    label = { Text("卡片") }
-                )
-                NavigationBarItem(
-                    selected = state.activeTab == GlossTab.Library,
-                    onClick = { viewModel.selectTab(GlossTab.Library) },
-                    icon = { Icon(Icons.Default.Folder, contentDescription = "文档") },
-                    label = { Text("文档") }
-                )
-            }
+    val openDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importDocumentFromUri(uri)
         }
-    ) { padding ->
-        Box(modifier = Modifier.fillMaxSize().padding(padding)) {
-            when (state.activeTab) {
-                GlossTab.Reader -> ReaderTabView(state, viewModel)
-                GlossTab.MindMap -> MindMapCanvas(
-                    snapshot = state.snapshot,
-                    selectedNodeId = state.selectedNodeId,
-                    showBacklinks = state.showBacklinks,
-                    showNotes = state.showNotes,
-                    onSelectNode = viewModel::selectNode,
-                    onMoveNode = viewModel::moveNode,
-                    onJumpToSource = viewModel::jumpToCardSource
+    }
+    val launchImportDocument = remember(openDocLauncher) {
+        {
+            openDocLauncher.launch(
+                arrayOf(
+                    "application/pdf",
+                    "text/markdown",
+                    "text/plain",
+                    "image/*",
+                    "application/epub+zip"
                 )
-                GlossTab.Cards -> CardsTabView(state, viewModel)
-                GlossTab.Library -> LibraryTabView(state, viewModel)
-            }
-        }
-
-        val detailCard = state.selectedCardId?.let { state.snapshot.cards[it] }
-        if (detailCard != null && state.showCardSheet) {
-            CardDetailModalSheet(
-                card = detailCard,
-                state = state,
-                onDismiss = viewModel::dismissCardSheet,
-                onSave = { title, note, color ->
-                    viewModel.updateCard(detailCard.id, title, note, color)
-                },
-                onJumpToSource = { viewModel.jumpToCardSource(detailCard.id) },
-                onAddLink = { targetId -> viewModel.createLink(detailCard.id, targetId) },
-                onDeletePermanent = { viewModel.deleteCardPermanently(detailCard.id) }
             )
         }
     }
-}
 
-@Composable
-private fun ReaderTabView(state: GlossUiState, viewModel: GlossViewModel) {
-    val doc = state.activeDocument
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        if (doc == null) {
-            Text("请从文档库选择或导入 PDF / Markdown / 图片文档。", color = GlossColors.TextSecondary)
+    LaunchedEffect(state.errorMessage) {
+        val msg = state.errorMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message = msg, duration = SnackbarDuration.Short)
+        viewModel.clearErrorMessage()
+    }
+
+    LaunchedEffect(state.undoSnackbar?.seq) {
+        val event = state.undoSnackbar ?: return@LaunchedEffect
+        val res = snackbarHostState.showSnackbar(
+            message = event.message,
+            actionLabel = if (event.undoable) "撤销" else null,
+            duration = SnackbarDuration.Short
+        )
+        if (res == SnackbarResult.ActionPerformed && event.undoable) {
+            viewModel.undo()
+        }
+        viewModel.clearUndoSnackbar()
+    }
+
+    val renderMindMap: @Composable (Boolean) -> Unit = { openSheetOnTap ->
+        MindMapCanvas(
+            snapshot = state.snapshot,
+            selectedNodeId = state.selectedNodeId,
+            multiSelectedNodeIds = state.multiSelectedNodeIds,
+            reparentState = state.reparentState,
+            highlightedNodeId = state.highlightedNodeId,
+            showBacklinks = state.showBacklinks,
+            showNotes = state.showNotes,
+            selectedTagFilter = state.selectedTagFilter,
+            onSelectNode = { nodeId -> viewModel.selectNode(nodeId, openSheet = openSheetOnTap) },
+            onLongPressNode = viewModel::toggleMultiSelectNode,
+            onClearSelection = viewModel::clearNodeSelection,
+            onMoveNode = viewModel::moveNode,
+            onJumpToSource = viewModel::jumpToCardSource,
+            onAutoTidyLayout = viewModel::autoTidyLayout,
+            onToggleNotes = viewModel::toggleNotes,
+            onToggleBacklinks = viewModel::toggleBacklinks,
+            onSelectTagFilter = viewModel::selectTagFilter,
+            onStepMoveUp = viewModel::moveNodeStepUp,
+            onStepMoveDown = viewModel::moveNodeStepDown,
+            onIndentNode = viewModel::indentNode,
+            onOutdentNode = viewModel::outdentNode,
+            onDetachNode = viewModel::detachNode,
+            onStartReparent = viewModel::startReparentPicking,
+            onSelectReparentTarget = viewModel::selectReparentCandidate,
+            onCommitReparentAsRoot = viewModel::commitReparentAsRoot,
+            onCommitReparentOntoTarget = viewModel::commitReparentOntoTarget,
+            onCancelReparent = viewModel::cancelReparentPicking,
+            onGroupSelected = { viewModel.groupSelectedNodes() },
+            onBatchDetachSelected = viewModel::batchDetachSelectedNodes,
+            onClearMultiSelect = viewModel::clearMultiSelect,
+            resolveAssetFile = viewModel::resolveAssetFile,
+            liveRegionPreviews = state.liveRegionPreviews,
+            textureCache = viewModel.textureCache,
+            textureVersionByHash = state.textureVersionByHash
+        )
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(GlossColors.SurfaceCanvas)) {
+        val isLargeScreenDesktop = WorkspaceLayoutRules.isLargeScreenDesktopLayout(maxWidth.value)
+
+        if (isLargeScreenDesktop) {
+            val openDocs = remember(state.openDocIds, state.snapshot.documents) {
+                state.openDocIds.mapNotNull { state.snapshot.documents[it] }
+            }
+            Scaffold(
+                containerColor = GlossColors.SurfaceCanvas,
+                snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                topBar = {
+                    WorkspaceTopBar(
+                        openDocs = openDocs,
+                        activeDocId = state.activeDocId,
+                        layoutMode = state.layoutMode,
+                        inspectorOpen = state.inspectorOpen,
+                        canUndo = state.canUndo,
+                        canRedo = state.canRedo,
+                        onSelectDoc = viewModel::openDocument,
+                        onCloseDocTab = viewModel::closeDocumentTab,
+                        onImportClick = launchImportDocument,
+                        onSelectLayoutMode = viewModel::setLayoutMode,
+                        onUndo = viewModel::undo,
+                        onRedo = viewModel::redo,
+                        onOpenSearch = { viewModel.toggleSearchDialog(true) },
+                        onToggleInspector = viewModel::toggleInspector,
+                        onOpenHelp = { viewModel.toggleHelpDialog(true) }
+                    )
+                }
+            ) { padding ->
+                Row(modifier = Modifier.fillMaxSize().padding(padding)) {
+                    DesktopSplitWorkspace(
+                        layoutMode = state.layoutMode,
+                        splitRatio = state.splitRatio,
+                        onSplitRatioChange = viewModel::updateSplitRatio,
+                        onSplitRatioReset = viewModel::resetSplitRatio,
+                        readerPane = { suspendPdfRerender ->
+                            ReaderTabView(
+                                state = state,
+                                viewModel = viewModel,
+                                suspendPdfRerender = suspendPdfRerender
+                            )
+                        },
+                        mindMapPane = { renderMindMap(false) },
+                        modifier = Modifier.weight(1f).fillMaxHeight()
+                    )
+
+                    if (state.inspectorOpen) {
+                        WorkspaceInspectorPanel(
+                            state = state,
+                            onSelectTab = viewModel::setInspectorTab,
+                            onOpenDocument = viewModel::openDocument,
+                            onImportDocument = launchImportDocument,
+                            onRequestDeleteDocument = { pendingDeleteDocId = it },
+                            onSelectCard = { cardId ->
+                                val node = state.snapshot.mindMapNodes.values.firstOrNull { it.cardId == cardId }
+                                if (node != null) {
+                                    viewModel.selectNode(node.id, openSheet = false)
+                                } else {
+                                    viewModel.openCardSheet(cardId)
+                                    viewModel.dismissCardSheet()
+                                }
+                            },
+                            onSelectTagFilter = viewModel::selectTagFilter,
+                            onUpdateCard = viewModel::updateCard,
+                            onJumpToSource = viewModel::jumpToCardSource,
+                            onAddLink = viewModel::createLink,
+                            onDeleteCardPermanent = viewModel::deleteCardPermanently,
+                            resolveAssetFile = viewModel::resolveAssetFile,
+                            countCardsForDoc = viewModel::countCardsForDocument
+                        )
+                    }
+                }
+            }
         } else {
-            Surface(
-                color = GlossColors.PaperBg,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().weight(1f)
-            ) {
-                Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(
-                        text = doc.title,
-                        color = androidx.compose.ui.graphics.Color(0xFF111827),
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "${doc.format.badgeLabel} · 第 ${state.currentPageIdx + 1} / ${maxOf(1, doc.pageCount)} 页",
-                        color = androidx.compose.ui.graphics.Color(0xFF6B7280),
-                        fontSize = 12.sp
-                    )
-                    HorizontalDivider()
-                    val docAnchors = remember(state.snapshot.anchors, doc.id) {
-                        state.snapshot.anchors.values
-                            .filter { it.docId == doc.id }
-                            .sortedWith(compareBy({ it.pageIdx }, { it.createdAtMs }))
-                    }
-                    val listState = rememberLazyListState()
-                    LaunchedEffect(state.jumpRequestSeq, state.focusedAnchorId, doc.id) {
-                        val targetId = state.focusedAnchorId ?: return@LaunchedEffect
-                        val idx = docAnchors.indexOfFirst { it.id == targetId }
-                        if (idx >= 0) {
-                            listState.animateScrollToItem(idx)
+            // Phone (< 720dp) Single-Pane Switcher + Bottom Sheet sharing the same GlossViewModel
+            Scaffold(
+                containerColor = GlossColors.SurfaceCanvas,
+                snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                topBar = {
+                    TopAppBar(
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = GlossColors.SurfacePrimary,
+                            titleContentColor = GlossColors.TextPrimary
+                        ),
+                        title = {
+                            Text(
+                                text = when (state.activeTab) {
+                                    GlossTab.Reader -> state.activeDocument?.title ?: "GlossGraph"
+                                    GlossTab.MindMap -> "脑图画布"
+                                    GlossTab.Cards -> "卡片库"
+                                    GlossTab.Library -> "文档库"
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        },
+                        actions = {
+                            IconButton(onClick = viewModel::undo, enabled = state.canUndo) {
+                                Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "撤销")
+                            }
+                            IconButton(onClick = viewModel::redo, enabled = state.canRedo) {
+                                Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "重做")
+                            }
+                            if (state.activeTab == GlossTab.MindMap) {
+                                IconButton(onClick = viewModel::autoTidyLayout) {
+                                    Icon(Icons.Default.AutoFixHigh, contentDescription = "自动排版")
+                                }
+                            }
                         }
+                    )
+                },
+                bottomBar = {
+                    NavigationBar(containerColor = GlossColors.SurfacePrimary) {
+                        NavigationBarItem(
+                            selected = state.activeTab == GlossTab.Reader,
+                            onClick = { viewModel.selectTab(GlossTab.Reader) },
+                            icon = { Icon(Icons.Default.Book, contentDescription = "精读") },
+                            label = { Text("精读") }
+                        )
+                        NavigationBarItem(
+                            selected = state.activeTab == GlossTab.MindMap,
+                            onClick = { viewModel.selectTab(GlossTab.MindMap) },
+                            icon = { Icon(Icons.Default.AccountTree, contentDescription = "脑图") },
+                            label = { Text("脑图") }
+                        )
+                        NavigationBarItem(
+                            selected = state.activeTab == GlossTab.Cards,
+                            onClick = { viewModel.selectTab(GlossTab.Cards) },
+                            icon = { Icon(Icons.Default.Style, contentDescription = "卡片") },
+                            label = { Text("卡片") }
+                        )
+                        NavigationBarItem(
+                            selected = state.activeTab == GlossTab.Library,
+                            onClick = { viewModel.selectTab(GlossTab.Library) },
+                            icon = { Icon(Icons.Default.Folder, contentDescription = "文档") },
+                            label = { Text("文档") }
+                        )
                     }
+                }
+            ) { padding ->
+                Box(modifier = Modifier.fillMaxSize().padding(padding)) {
+                    when (state.activeTab) {
+                        GlossTab.Reader -> ReaderTabView(state, viewModel, suspendPdfRerender = false)
+                        GlossTab.MindMap -> renderMindMap(true)
+                        GlossTab.Cards -> CardsTabView(state, viewModel)
+                        GlossTab.Library -> LibraryTabView(state, viewModel)
+                    }
+                }
+
+                val detailCard = state.selectedCardId?.let { state.snapshot.cards[it] }
+                if (detailCard != null && state.showCardSheet) {
+                    CardDetailModalSheet(
+                        card = detailCard,
+                        state = state,
+                        onDismiss = viewModel::dismissCardSheet,
+                        onSave = { title, note, color ->
+                            viewModel.updateCard(detailCard.id, title, note, color)
+                        },
+                        onJumpToSource = { viewModel.jumpToCardSource(detailCard.id) },
+                        onAddLink = { targetId -> viewModel.createLink(detailCard.id, targetId) },
+                        onDeletePermanent = { viewModel.deleteCardPermanently(detailCard.id) }
+                    )
+                }
+            }
+        }
+    }
+
+    if (state.showSearchDialog) {
+        var query by remember { mutableStateOf("") }
+        val matchingCards = remember(query, state.snapshot.cards) {
+            val q = query.trim().lowercase()
+            state.snapshot.cards.values.filter { c ->
+                q.isEmpty() ||
+                    c.displayLabel().lowercase().contains(q) ||
+                    c.excerptText.lowercase().contains(q) ||
+                    c.noteMarkdown.lowercase().contains(q) ||
+                    c.tags.any { it.lowercase().contains(q) }
+            }.take(12)
+        }
+        AlertDialog(
+            onDismissRequest = { viewModel.toggleSearchDialog(false) },
+            containerColor = GlossColors.SurfaceElevated,
+            title = { Text("全局检索", color = GlossColors.TextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        placeholder = { Text("搜索卡片标题、批注或 #标签…") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     LazyColumn(
-                        state = listState,
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        modifier = Modifier.heightIn(max = 260.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        items(docAnchors, key = { it.id }) { anchor ->
-                            val card = state.snapshot.cards.values.firstOrNull { anchor.id in it.allAnchorIds() }
-                            val isFocused = anchor.id == state.focusedAnchorId
+                        items(matchingCards, key = { it.id }) { card ->
                             Surface(
-                                color = (card?.color ?: AnnotationColor.Yellow).let { GlossColors.annotationFill(it) },
+                                color = GlossColors.SurfaceSecondary,
                                 shape = RoundedCornerShape(8.dp),
-                                border = if (isFocused) BorderStroke(2.dp, GlossColors.Accent) else null,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { card?.let { viewModel.openCardSheet(it.id) } }
+                                    .clickable {
+                                        viewModel.toggleSearchDialog(false)
+                                        val node = state.snapshot.mindMapNodes.values.firstOrNull { it.cardId == card.id }
+                                        if (node != null) viewModel.selectNode(node.id, openSheet = false)
+                                        else viewModel.openCardSheet(card.id)
+                                    }
                             ) {
-                                Column(modifier = Modifier.padding(12.dp)) {
-                                    Text(
-                                        text = card?.excerptText ?: "摘录锚点",
-                                        color = androidx.compose.ui.graphics.Color(0xFF111827),
-                                        fontSize = 14.sp
-                                    )
-                                    Text(
-                                        text = "${card?.displayLabel().orEmpty()} · 第 ${anchor.pageIdx + 1} 页",
-                                        color = androidx.compose.ui.graphics.Color(0xFF4B5563),
-                                        fontSize = 11.sp
-                                    )
-                                }
+                                Text(
+                                    text = "${card.displayLabel()} · ${card.excerptText.ifBlank { card.noteMarkdown }.take(40)}",
+                                    color = GlossColors.TextPrimary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(10.dp)
+                                )
                             }
                         }
                     }
                 }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.toggleSearchDialog(false) }) { Text("关闭") }
             }
-            Button(
-                onClick = { viewModel.quickExcerptFromReader() },
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-                shape = RoundedCornerShape(12.dp)
+        )
+    }
+
+    if (state.showHelpDialog) {
+        AlertDialog(
+            onDismissRequest = { viewModel.toggleHelpDialog(false) },
+            containerColor = GlossColors.SurfaceElevated,
+            title = { Text("触控手势与快捷键", color = GlossColors.TextPrimary) },
+            text = {
+                Text(
+                    text = "• 单指拖拽平移脑图，轻扫触发惯性滑行\n" +
+                        "• 双指以中点为锚点捏合缩放（15%–400%）\n" +
+                        "• 点击卡片底部「重挂」进入跨分支点选重挂模式\n" +
+                        "• 长按多选节点，支持批量成组 / 批量重挂 / 批量脱离\n" +
+                        "• 双击中间分栏线复位 50%/50%\n" +
+                        "• 外接键盘：Alt+↑/↓ 同级排序 · Tab 降级 · Shift+Tab 升级 · Esc 取消",
+                    color = GlossColors.TextSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 20.sp
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.toggleHelpDialog(false) }) { Text("知道了") }
+            }
+        )
+    }
+
+    val pendingDoc = pendingDeleteDocId?.let { state.snapshot.documents[it] }
+    if (pendingDoc != null) {
+        val cardCount = viewModel.countCardsForDocument(pendingDoc.id)
+        AlertDialog(
+            onDismissRequest = { pendingDeleteDocId = null },
+            containerColor = GlossColors.SurfaceElevated,
+            title = { Text("删除文档", color = GlossColors.TextPrimary) },
+            text = {
+                Text(
+                    text = if (cardCount > 0) {
+                        "《${pendingDoc.title}》关联了 $cardCount 张知识卡片。是否保留这些卡片？"
+                    } else {
+                        "确定要删除《${pendingDoc.title}》吗？"
+                    },
+                    color = GlossColors.TextSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (cardCount > 0) {
+                        Button(onClick = {
+                            viewModel.deleteDocument(pendingDoc.id, keepCards = true)
+                            pendingDeleteDocId = null
+                        }) { Text("删除文档，保留卡片") }
+                    }
+                    OutlinedButton(onClick = {
+                        viewModel.deleteDocument(pendingDoc.id, keepCards = false)
+                        pendingDeleteDocId = null
+                    }) {
+                        Text(
+                            if (cardCount > 0) "同时删除 $cardCount 张卡片" else "确认删除",
+                            color = GlossColors.Danger
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteDocId = null }) { Text("取消") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun ReaderTabView(
+    state: GlossUiState,
+    viewModel: GlossViewModel,
+    suspendPdfRerender: Boolean = false
+) {
+    val doc = state.activeDocument
+    var cropMode by remember { mutableStateOf(false) }
+    var pageSize by remember { mutableStateOf(IntSize.Zero) }
+    var dragStart by remember { mutableStateOf<Offset?>(null) }
+    var dragCurrent by remember { mutableStateOf<Offset?>(null) }
+    @Suppress("UNUSED_VARIABLE")
+    val pdfRerenderFrozen = suspendPdfRerender
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        if (doc == null) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("请从文档库选择或导入 PDF / Markdown / TXT / 图片 / EPUB 文档。", color = GlossColors.TextSecondary)
+            }
+        } else {
+            // Compact pure-region capture toolbar (touch targets >= 48dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("高亮摘录并加入脑图")
+                FilterChip(
+                    selected = cropMode,
+                    onClick = { cropMode = !cropMode },
+                    leadingIcon = { Icon(Icons.Default.Crop, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    label = { Text(if (cropMode) "拖拽框选区域中" else "框选区域截图") },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(AnnotationColor.entries) { color ->
+                        FilterChip(
+                            selected = state.activeRegionColor == color,
+                            onClick = { viewModel.selectRegionColor(color) },
+                            label = { Text(color.displayNameZh.take(1), fontSize = 12.sp) },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                color = GlossColors.PaperBg,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .onSizeChanged { pageSize = it }
+                    .pointerInput(cropMode, pageSize, state.activeRegionColor, doc.id) {
+                        if (!cropMode) return@pointerInput
+                        detectDragGestures(
+                            onDragStart = { offset ->
+                                dragStart = offset
+                                dragCurrent = offset
+                            },
+                            onDrag = { change, _ ->
+                                change.consume()
+                                dragCurrent = change.position
+                            },
+                            onDragCancel = {
+                                dragStart = null
+                                dragCurrent = null
+                            },
+                            onDragEnd = {
+                                val s = dragStart
+                                val e = dragCurrent
+                                dragStart = null
+                                dragCurrent = null
+                                if (s != null && e != null && pageSize.width > 0 && pageSize.height > 0) {
+                                    val minX = (minOf(s.x, e.x) / pageSize.width).coerceIn(0f, 1f)
+                                    val minY = (minOf(s.y, e.y) / pageSize.height).coerceIn(0f, 1f)
+                                    val maxX = (maxOf(s.x, e.x) / pageSize.width).coerceIn(0f, 1f)
+                                    val maxY = (maxOf(s.y, e.y) / pageSize.height).coerceIn(0f, 1f)
+                                    val w = maxX - minX
+                                    val h = maxY - minY
+                                    if (w >= 0.04f && h >= 0.03f) {
+                                        viewModel.createRegionExcerptFromReader(
+                                            normRect = NormRect(minX, minY, w, h),
+                                            color = state.activeRegionColor
+                                        )
+                                        cropMode = false
+                                    }
+                                }
+                            }
+                        )
+                    }
+            ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = doc.title,
+                            color = androidx.compose.ui.graphics.Color(0xFF111827),
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "${doc.format.badgeLabel} · 第 ${state.currentPageIdx + 1} / ${maxOf(1, doc.pageCount)} 页",
+                            color = androidx.compose.ui.graphics.Color(0xFF6B7280),
+                            fontSize = 12.sp
+                        )
+                        HorizontalDivider()
+                        val docAnchors = remember(state.snapshot.anchors, doc.id) {
+                            state.snapshot.anchors.values
+                                .filter { it.docId == doc.id }
+                                .sortedWith(compareBy({ it.pageIdx }, { it.createdAtMs }))
+                        }
+                        val listState = rememberLazyListState()
+                        LaunchedEffect(state.jumpRequestSeq, state.focusedAnchorId, doc.id) {
+                            val targetId = state.focusedAnchorId ?: return@LaunchedEffect
+                            val idx = docAnchors.indexOfFirst { it.id == targetId }
+                            if (idx >= 0) {
+                                listState.animateScrollToItem(idx)
+                            }
+                        }
+                        LazyColumn(
+                            state = listState,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            items(docAnchors, key = { it.id }) { anchor ->
+                                val card = state.snapshot.cards.values.firstOrNull { anchor.id in it.allAnchorIds() }
+                                val isFocused = anchor.id == state.focusedAnchorId
+                                Surface(
+                                    color = (card?.color ?: AnnotationColor.Blue).let { GlossColors.annotationFill(it) },
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(
+                                        width = if (isFocused) 2.dp else 1.dp,
+                                        color = if (isFocused) GlossColors.Accent else GlossColors.annotationStroke(card?.color ?: AnnotationColor.Blue)
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .clickable { card?.let { viewModel.openCardSheet(it.id) } }
+                                ) {
+                                    Column(modifier = Modifier.padding(12.dp)) {
+                                        Text(
+                                            text = card?.displayLabel().orEmpty().ifBlank { "区域截图锚点" },
+                                            color = androidx.compose.ui.graphics.Color(0xFF111827),
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 14.sp
+                                        )
+                                        if (!card?.excerptText.isNullOrBlank()) {
+                                            Text(
+                                                text = card!!.excerptText,
+                                                color = androidx.compose.ui.graphics.Color(0xFF374151),
+                                                fontSize = 13.sp
+                                            )
+                                        }
+                                        Text(
+                                            text = "区域截图 · 第 ${anchor.pageIdx + 1} 页",
+                                            color = androidx.compose.ui.graphics.Color(0xFF4B5563),
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Existing region boxes overlay: tap to select, drag 4 corners (>=48dp) to resize,
+                    // drag interior to move, with strict Z-Order: Corner > Body > Document Scroll
+                    val editableBoxes = remember(state.snapshot.anchors, state.snapshot.cards, doc.id, state.currentPageIdx) {
+                        state.snapshot.anchors.values
+                            .filter { it.docId == doc.id && it.pageIdx == state.currentPageIdx }
+                            .mapNotNull { anchor ->
+                                val region = anchor.payload as? AnchorPayload.Region ?: return@mapNotNull null
+                                val boundCard = state.snapshot.cards.values.firstOrNull { anchor.id in it.allAnchorIds() }
+                                    ?: return@mapNotNull null
+                                EditableRegionBox(
+                                    anchorId = anchor.id,
+                                    cardId = boundCard.id,
+                                    normRect = region.normRect,
+                                    color = region.color
+                                )
+                            }
+                    }
+                    RegionBoxOverlay(
+                        boxes = editableBoxes,
+                        selectedAnchorId = state.selectedRegionAnchorId,
+                        enabled = !cropMode,
+                        onSelectBox = viewModel::selectRegionBox,
+                        onLiveAdjust = viewModel::onLiveRegionBoxAdjust,
+                        onCommitAdjust = viewModel::commitRegionBoxAdjustment
+                    )
+
+                    // Active drag selection overlay for creating a new region card
+                    val s = dragStart
+                    val e = dragCurrent
+                    if (cropMode && s != null && e != null) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val left = minOf(s.x, e.x)
+                            val top = minOf(s.y, e.y)
+                            val rectSize = Size(kotlin.math.abs(e.x - s.x), kotlin.math.abs(e.y - s.y))
+                            drawRect(
+                                color = GlossColors.Accent.copy(alpha = 0.22f),
+                                topLeft = Offset(left, top),
+                                size = rectSize
+                            )
+                            drawRect(
+                                color = GlossColors.Accent,
+                                topLeft = Offset(left, top),
+                                size = rectSize,
+                                style = Stroke(width = 3f)
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -228,46 +663,88 @@ private fun ReaderTabView(state: GlossUiState, viewModel: GlossViewModel) {
 
 @Composable
 private fun CardsTabView(state: GlossUiState, viewModel: GlossViewModel) {
-    val cards = remember(state.snapshot.cards) {
-        state.snapshot.cards.values.sortedByDescending { it.seqNo }
+    val allTags = remember(state.snapshot.cards) {
+        state.snapshot.cards.values.flatMap { it.tags }.distinct().sorted()
     }
-    LazyColumn(
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        items(cards, key = { it.id }) { card ->
-            Surface(
-                color = GlossColors.SurfaceElevated,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { viewModel.openCardSheet(card.id) }
+    val cards = remember(state.snapshot.cards, state.selectedTagFilter) {
+        val filter = state.selectedTagFilter
+        state.snapshot.cards.values
+            .filter { filter == null || filter in it.tags }
+            .sortedByDescending { it.seqNo }
+    }
+    Column(modifier = Modifier.fillMaxSize()) {
+        if (allTags.isNotEmpty()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = card.displayLabel(),
-                            color = GlossColors.TextPrimary,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 14.sp
-                        )
-                        Text(
-                            text = card.color?.displayNameZh ?: "默认",
-                            color = GlossColors.TextSecondary,
-                            fontSize = 12.sp
-                        )
-                    }
-                    Text(
-                        text = card.excerptText,
-                        color = GlossColors.TextSecondary,
-                        fontSize = 13.sp,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis
+                item {
+                    FilterChip(
+                        selected = state.selectedTagFilter == null,
+                        onClick = { viewModel.selectTagFilter(null) },
+                        label = { Text("全部标签") },
+                        modifier = Modifier.heightIn(min = 48.dp)
                     )
+                }
+                items(allTags) { tag ->
+                    FilterChip(
+                        selected = state.selectedTagFilter == tag,
+                        onClick = { viewModel.selectTagFilter(if (state.selectedTagFilter == tag) null else tag) },
+                        label = { Text("#$tag") },
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    )
+                }
+            }
+        }
+        LazyColumn(
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            items(cards, key = { it.id }) { card ->
+                val hasSource = state.snapshot.resolvableSourceAnchor(card) != null
+                Surface(
+                    color = GlossColors.SurfaceElevated,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clickable { viewModel.openCardSheet(card.id) }
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = card.displayLabel(),
+                                color = GlossColors.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp
+                            )
+                            Text(
+                                text = if (hasSource) (card.color?.displayNameZh ?: "默认") else "无原文回溯",
+                                color = GlossColors.TextSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                        if (card.excerptText.isNotBlank()) {
+                            Text(
+                                text = card.excerptText,
+                                color = GlossColors.TextSecondary,
+                                fontSize = 13.sp,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (card.tags.isNotEmpty()) {
+                            Text(
+                                text = card.tags.joinToString("  ") { "#$it" },
+                                color = GlossColors.Accent,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
                 }
             }
         }

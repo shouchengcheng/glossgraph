@@ -280,6 +280,30 @@ class WorkspaceEngine(initial: WorkspaceSnapshot = WorkspaceSnapshot()) {
         return card to createdNode
     }
 
+    /**
+     * Updates a Region anchor's normalized bounds and optionally its versioned `imageBlobHash`.
+     * Returns the previous `(NormRect, imageBlobHash)` pair so callers can roll back on disk/DB error.
+     */
+    fun updateRegionAnchor(
+        anchorId: String,
+        normRect: NormRect,
+        imageBlobHash: String? = null,
+        recordUndo: Boolean = true
+    ): Pair<NormRect, String> {
+        val existing = current.anchors[anchorId] ?: throw CoreException.CardNotFound(anchorId)
+        val payload = existing.payload as? AnchorPayload.Region
+            ?: throw IllegalArgumentException("Anchor $anchorId is not a Region anchor")
+        val nextPayload = payload.copy(
+            normRect = normRect,
+            imageBlobHash = imageBlobHash?.takeIf { it.isNotBlank() } ?: payload.imageBlobHash
+        )
+        val nextAnchors = current.anchors.toMutableMap().apply {
+            put(anchorId, existing.copy(payload = nextPayload))
+        }
+        pushHistory(current.copy(anchors = nextAnchors), recordUndo = recordUndo)
+        return payload.normRect to payload.imageBlobHash
+    }
+
     fun updateCard(
         cardId: String,
         customTitle: String? = current.cards[cardId]?.customTitle,
@@ -312,22 +336,76 @@ class WorkspaceEngine(initial: WorkspaceSnapshot = WorkspaceSnapshot()) {
     }
 
     fun reparentMindMapNode(nodeId: String, newParentId: String?) {
-        val node = current.mindMapNodes[nodeId] ?: throw CoreException.NodeNotFound(nodeId)
-        if (newParentId != null) {
-            if (!current.mindMapNodes.containsKey(newParentId)) {
-                throw CoreException.NodeNotFound(newParentId)
-            }
-            var cursor: String? = newParentId
-            while (cursor != null) {
-                if (cursor == nodeId) throw CoreException.CycleDetected()
-                cursor = current.mindMapNodes[cursor]?.parentId
-            }
-        }
-        val siblingCount = current.mindMapNodes.values.count { it.parentId == newParentId && it.id != nodeId }
-        val nextNodes = current.mindMapNodes.toMutableMap().apply {
-            put(nodeId, node.copy(parentId = newParentId, orderIndex = siblingCount))
-        }
-        pushHistory(current.copy(mindMapNodes = nextNodes))
+        moveNode(nodeId = nodeId, newParentId = newParentId, targetIndex = null)
+    }
+
+    fun moveNode(
+        nodeId: String,
+        newParentId: String?,
+        targetIndex: Int? = null,
+        showNotes: Boolean = true
+    ): RelationMutationResult {
+        val result = MindMapRelationOps.moveNode(
+            snapshot = current,
+            nodeId = nodeId,
+            newParentId = newParentId,
+            targetIndex = targetIndex,
+            showNotes = showNotes
+        )
+        pushHistory(result.nextSnapshot)
+        return result
+    }
+
+    fun moveSiblingStep(
+        nodeId: String,
+        delta: Int,
+        showNotes: Boolean = true
+    ): RelationMutationResult? {
+        val result = MindMapRelationOps.moveSiblingStep(current, nodeId, delta, showNotes) ?: return null
+        pushHistory(result.nextSnapshot)
+        return result
+    }
+
+    fun detachNode(nodeId: String, showNotes: Boolean = true): RelationMutationResult {
+        val result = MindMapRelationOps.detachNode(current, nodeId, showNotes)
+        pushHistory(result.nextSnapshot)
+        return result
+    }
+
+    fun indentNode(nodeId: String, showNotes: Boolean = true): RelationMutationResult? {
+        val result = MindMapRelationOps.indentNode(current, nodeId, showNotes) ?: return null
+        pushHistory(result.nextSnapshot)
+        return result
+    }
+
+    fun outdentNode(nodeId: String, showNotes: Boolean = true): RelationMutationResult? {
+        val result = MindMapRelationOps.outdentNode(current, nodeId, showNotes) ?: return null
+        pushHistory(result.nextSnapshot)
+        return result
+    }
+
+    fun groupNodes(
+        nodeIds: Collection<String>,
+        groupTitle: String? = "分组主题",
+        nowMs: Long = System.currentTimeMillis(),
+        showNotes: Boolean = true
+    ): RelationMutationResult? {
+        val result = MindMapRelationOps.groupNodes(current, nodeIds, groupTitle, nowMs, showNotes)
+            ?: return null
+        pushHistory(result.nextSnapshot)
+        return result
+    }
+
+    fun batchMoveNodes(
+        nodeIds: Collection<String>,
+        newParentId: String?,
+        targetIndex: Int? = null,
+        showNotes: Boolean = true
+    ): RelationMutationResult? {
+        val result = MindMapRelationOps.batchMoveNodes(current, nodeIds, newParentId, targetIndex, showNotes)
+            ?: return null
+        pushHistory(result.nextSnapshot)
+        return result
     }
 
     fun moveMindMapNode(nodeId: String, x: Float, y: Float, recordUndo: Boolean = true) {
@@ -367,7 +445,7 @@ class WorkspaceEngine(initial: WorkspaceSnapshot = WorkspaceSnapshot()) {
         pushHistory(current.copy(mindMapNodes = nextNodes))
     }
 
-    fun deleteCardPermanently(cardId: String) {
+    fun deleteCardPermanently(cardId: String): List<String> {
         val card = current.cards[cardId] ?: throw CoreException.CardNotFound(cardId)
         val nextCards = current.cards.toMutableMap().apply { remove(cardId) }
         val nextNodes = current.mindMapNodes.toMutableMap()
@@ -384,11 +462,22 @@ class WorkspaceEngine(initial: WorkspaceSnapshot = WorkspaceSnapshot()) {
         val nextLinks = current.cardLinks.filterValues { it.sourceId != cardId && it.targetId != cardId }
         val referencedAnchors = nextCards.values.flatMap { it.allAnchorIds() }.toSet()
         val nextAnchors = current.anchors.toMutableMap()
+        val removedRegionHashes = mutableListOf<String>()
         for (aid in card.allAnchorIds()) {
             if (aid !in referencedAnchors) {
-                nextAnchors.remove(aid)
+                val removed = nextAnchors.remove(aid)
+                val region = removed?.payload as? AnchorPayload.Region
+                if (region != null && region.imageBlobHash.isNotBlank()) {
+                    removedRegionHashes.add(region.imageBlobHash)
+                }
             }
         }
+        // Only mark hashes as deletable if no remaining anchor still references them
+        val stillReferencedHashes = nextAnchors.values
+            .mapNotNull { (it.payload as? AnchorPayload.Region)?.imageBlobHash }
+            .toSet()
+        val deletableHashes = removedRegionHashes.filter { it !in stillReferencedHashes }.distinct()
+
         pushHistory(
             current.copy(
                 cards = nextCards,
@@ -397,6 +486,7 @@ class WorkspaceEngine(initial: WorkspaceSnapshot = WorkspaceSnapshot()) {
                 anchors = nextAnchors
             )
         )
+        return deletableHashes
     }
 
     fun mergeCards(sourceNodeId: String, targetNodeId: String, nowMs: Long = System.currentTimeMillis()) {

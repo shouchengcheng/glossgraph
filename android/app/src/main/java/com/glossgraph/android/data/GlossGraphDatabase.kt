@@ -15,8 +15,40 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
 import com.glossgraph.android.core.*
+import java.io.File
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+
+/**
+ * Resolves the Desktop-compatible Folder-First Vault layout under `<vaultDir>/.glossgraph/`.
+ * - Database: `<vaultDir>/.glossgraph/glossgraph.db` (SQLite WAL, Schema v4)
+ * - Region screenshot PNGs: `<vaultDir>/.glossgraph/assets/<hash>.png` (fallback to `blobs/`)
+ */
+data class VaultPaths(val vaultDir: File) {
+    val glossDir: File get() = File(vaultDir, ".glossgraph")
+    val dbFile: File get() = File(glossDir, "glossgraph.db")
+    val assetsDir: File get() = File(glossDir, "assets")
+    val blobsDir: File get() = File(glossDir, "blobs")
+
+    fun ensureDirectories() {
+        if (!glossDir.exists()) glossDir.mkdirs()
+        if (!assetsDir.exists()) assetsDir.mkdirs()
+    }
+
+    fun assetFileForHash(blobHash: String): File = File(assetsDir, "$blobHash.png")
+
+    fun resolveAssetFile(blobHash: String, legacyFilesDir: File? = null): File? {
+        val primary = File(assetsDir, "$blobHash.png")
+        if (primary.exists()) return primary
+        val fallbackVaultBlob = File(blobsDir, "$blobHash.png")
+        if (fallbackVaultBlob.exists()) return fallbackVaultBlob
+        if (legacyFilesDir != null) {
+            val legacy = File(File(legacyFilesDir, "blobs"), "$blobHash.png")
+            if (legacy.exists()) return legacy
+        }
+        return null
+    }
+}
 
 @Entity(
     tableName = "documents",
@@ -184,6 +216,45 @@ interface GlossGraphDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMeta(meta: WorkspaceMetaEntity)
 
+    @Query("UPDATE anchors SET payload_json = :payloadJson WHERE id = :anchorId")
+    suspend fun updateAnchorPayload(anchorId: String, payloadJson: String)
+
+    @Query("DELETE FROM cards WHERE id = :cardId")
+    suspend fun deleteCardById(cardId: String)
+
+    @Query("DELETE FROM anchors WHERE id IN (:anchorIds)")
+    suspend fun deleteAnchorsByIds(anchorIds: List<String>)
+
+    @Transaction
+    suspend fun commitCardPermanentDeletion(cardId: String, orphanAnchorIds: List<String>) {
+        deleteCardById(cardId)
+        if (orphanAnchorIds.isNotEmpty()) {
+            deleteAnchorsByIds(orphanAnchorIds)
+        }
+    }
+
+    /**
+     * Atomically persists MindMap relation mutations (`parent_id`, contiguous `order_index`,
+     * auto-expanded `collapsed`, reflowed coordinates, and optional new group card) inside
+     * a single SQLite WAL transaction without wiping unrelated workspace rows.
+     */
+    @Transaction
+    suspend fun commitMindMapRelationChange(
+        insertedCards: List<CardEntity>,
+        updatedNodes: List<MindMapNodeEntity>,
+        nextSeqNo: Long?
+    ) {
+        if (insertedCards.isNotEmpty()) {
+            upsertCards(insertedCards)
+        }
+        if (updatedNodes.isNotEmpty()) {
+            upsertNodes(updatedNodes)
+        }
+        if (nextSeqNo != null) {
+            upsertMeta(WorkspaceMetaEntity("next_card_seq_no", nextSeqNo.toString()))
+        }
+    }
+
     @Query("DELETE FROM card_links") suspend fun clearLinks()
     @Query("DELETE FROM mindmap_nodes") suspend fun clearNodes()
     @Query("DELETE FROM card_anchors") suspend fun clearCardAnchors()
@@ -234,10 +305,22 @@ abstract class GlossGraphDatabase : RoomDatabase() {
     abstract fun dao(): GlossGraphDao
 
     companion object {
-        fun open(context: Context, dbName: String = "glossgraph.db"): GlossGraphDatabase =
-            Room.databaseBuilder(context.applicationContext, GlossGraphDatabase::class.java, dbName)
+        fun defaultVaultPaths(context: Context): VaultPaths =
+            VaultPaths(File(context.applicationContext.filesDir, "vault"))
+
+        fun open(
+            context: Context,
+            vaultPaths: VaultPaths = defaultVaultPaths(context)
+        ): GlossGraphDatabase {
+            vaultPaths.ensureDirectories()
+            return Room.databaseBuilder(
+                context.applicationContext,
+                GlossGraphDatabase::class.java,
+                vaultPaths.dbFile.absolutePath
+            )
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()
+        }
     }
 }
 
@@ -369,6 +452,58 @@ class WorkspaceRepository(private val dao: GlossGraphDao) {
             nodes = nodeEntities,
             links = linkEntities,
             nextSeqNo = snapshot.nextCardSeqNo
+        )
+    }
+
+    suspend fun updateRegionAnchorPayloadAtomic(anchor: Anchor) {
+        val payloadJson = json.encodeToString(AnchorPayload.serializer(), anchor.payload)
+        dao.updateAnchorPayload(anchor.id, payloadJson)
+    }
+
+    suspend fun deleteCardAtomic(cardId: String, orphanAnchorIds: List<String>) {
+        dao.commitCardPermanentDeletion(cardId, orphanAnchorIds)
+    }
+
+    suspend fun commitMindMapRelationChange(
+        snapshot: WorkspaceSnapshot,
+        affectedNodeIds: List<String>,
+        createdGroupCard: Card? = null
+    ) {
+        val insertedCards = if (createdGroupCard != null) {
+            listOf(
+                CardEntity(
+                    id = createdGroupCard.id,
+                    seqNo = createdGroupCard.seqNo,
+                    anchorId = createdGroupCard.anchorId,
+                    customTitle = createdGroupCard.customTitle,
+                    color = createdGroupCard.color?.name,
+                    excerptText = createdGroupCard.excerptText,
+                    noteMarkdown = createdGroupCard.noteMarkdown,
+                    tagsJson = json.encodeToString(createdGroupCard.tags),
+                    createdAtMs = createdGroupCard.createdAtMs,
+                    updatedAtMs = createdGroupCard.updatedAtMs
+                )
+            )
+        } else {
+            emptyList()
+        }
+        val updatedNodes = affectedNodeIds.mapNotNull { nid ->
+            snapshot.mindMapNodes[nid]?.let { n ->
+                MindMapNodeEntity(
+                    id = n.id,
+                    cardId = n.cardId,
+                    parentId = n.parentId,
+                    x = n.x,
+                    y = n.y,
+                    collapsed = if (n.collapsed) 1 else 0,
+                    orderIndex = n.orderIndex
+                )
+            }
+        }
+        dao.commitMindMapRelationChange(
+            insertedCards = insertedCards,
+            updatedNodes = updatedNodes,
+            nextSeqNo = if (createdGroupCard != null) snapshot.nextCardSeqNo else null
         )
     }
 }

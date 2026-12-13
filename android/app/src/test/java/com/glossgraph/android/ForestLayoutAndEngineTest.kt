@@ -187,4 +187,26 @@ class ForestLayoutAndEngineTest {
         assertFalse(engine.snapshot.cards.containsKey(card.id))
         assertFalse(engine.snapshot.mindMapNodes.containsKey(node!!.id))
     }
+
+    @Test
+    fun vaultPathsMatchDesktopDotGlossgraphLayoutAndResolveAssetsFirst() {
+        val tempRoot = java.nio.file.Files.createTempDirectory("glossgraph-vault-test").toFile()
+        try {
+            val paths = com.glossgraph.android.data.VaultPaths(tempRoot)
+            paths.ensureDirectories()
+            assertEquals(java.io.File(java.io.File(tempRoot, ".glossgraph"), "glossgraph.db"), paths.dbFile)
+            assertTrue(paths.assetsDir.exists())
+
+            val blobFallback = java.io.File(paths.blobsDir, "hash-a.png")
+            paths.blobsDir.mkdirs()
+            blobFallback.writeBytes(byteArrayOf(1, 2, 3))
+            assertEquals(blobFallback, paths.resolveAssetFile("hash-a"))
+
+            val primaryAsset = paths.assetFileForHash("hash-a")
+            primaryAsset.writeBytes(byteArrayOf(4, 5, 6))
+            assertEquals(primaryAsset, paths.resolveAssetFile("hash-a"))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }

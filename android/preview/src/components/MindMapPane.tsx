@@ -1,26 +1,35 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  LayoutGrid,
-  Maximize2,
-  GitBranch,
-  FileText,
-  Plus,
-  ChevronRight,
-  ChevronDown,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   BookOpen,
-  Link2,
+  CheckSquare,
+  ChevronDown,
+  ChevronRight,
+  Edit3,
   Eye,
   EyeOff,
-  Trash2,
-  Target,
-  Edit3,
+  GitBranch,
+  GitFork,
+  Layers,
+  LayoutGrid,
+  Link2,
+  Maximize2,
+  Plus,
+  Split,
+  Tag,
+  X,
 } from 'lucide-react';
 import {
   ANNOTATION_COLORS,
   MindMapNode,
+  NormRect,
   WorkspaceSnapshot,
   cardAllAnchorIds,
   cardCustomTitleTrimmed,
+  cardDisplayLabel,
   cardResolvableSourceAnchor,
   cardSeqLabel,
 } from '../core/types';
@@ -30,54 +39,121 @@ import {
   computeVisibleNodeIds,
   estimateNodeSize,
 } from '../core/layout';
+import {
+  CameraTransform,
+  applyCentroidZoomAndPan,
+  computeFitToViewCamera,
+  computeVisibleWorldRect,
+  intersectsWorldViewport,
+  nodeFilterAlpha,
+  safeCentroidDelta,
+  stepInertialFling,
+  worldToScreen,
+} from '../core/mindmapCamera';
+import {
+  canDetach,
+  canIndent,
+  canMoveDown,
+  canMoveUp,
+  canOutdent,
+  collectSubtreeNodeIds,
+  orderedSiblings,
+} from '../core/mindmapRelations';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { RegionCropPreview } from './RegionCropPreview';
+
+export type ReparentPlacement = 'asChild' | 'insertBefore' | 'insertAfter';
+
+export interface ReparentPickState {
+  sourceNodeIds: string[];
+  forbiddenNodeIds: Set<string>;
+  candidateTargetNodeId: string | null;
+}
 
 interface MindMapPaneProps {
   snapshot: WorkspaceSnapshot;
   selectedNodeId: string | null;
+  multiSelectedNodeIds: string[];
   pulseNodeId: string | null;
   locateRequestSeq: number;
   showBacklinks: boolean;
   showNotes: boolean;
+  selectedTagFilter: string | null;
   hoistRootId: string | null;
+  liveRegionOverrides?: Record<string, NormRect>;
   onSelectNode: (nodeId: string | null) => void;
+  onToggleMultiSelectNode: (nodeId: string) => void;
+  onClearMultiSelect: () => void;
   onMoveNode: (nodeId: string, x: number, y: number, commitUndo: boolean) => void;
   onToggleCollapse: (nodeId: string) => void;
   onToggleBacklinks: () => void;
   onToggleNotes: () => void;
+  onSelectTagFilter: (tag: string | null) => void;
   onToggleHoist: (nodeId: string | null) => void;
   onAutoTidyLayout: () => void;
   onAddChildNode: (parentNodeId: string | null) => void;
   onJumpToSource: (cardId: string) => void;
   onInspectCard: (cardId: string) => void;
-  onRemoveNodeFromMindMap: (nodeId: string) => void;
+  onStepMoveNode: (nodeId: string, delta: -1 | 1) => void;
+  onIndentNode: (nodeId: string) => void;
+  onOutdentNode: (nodeId: string) => void;
+  onDetachNode: (nodeId: string) => void;
+  onCommitReparent: (
+    sourceNodeIds: string[],
+    targetNodeId: string | null,
+    placement: ReparentPlacement | 'root'
+  ) => void;
+  onGroupNodes: (nodeIds: string[]) => void;
+  onBatchDetachNodes: (nodeIds: string[]) => void;
 }
 
 export const MindMapPane: React.FC<MindMapPaneProps> = ({
   snapshot,
   selectedNodeId,
+  multiSelectedNodeIds,
   pulseNodeId,
   locateRequestSeq,
   showBacklinks,
   showNotes,
+  selectedTagFilter,
   hoistRootId,
+  liveRegionOverrides = {},
   onSelectNode,
+  onToggleMultiSelectNode,
+  onClearMultiSelect,
   onMoveNode,
   onToggleCollapse,
   onToggleBacklinks,
   onToggleNotes,
+  onSelectTagFilter,
   onToggleHoist,
   onAutoTidyLayout,
   onAddChildNode,
   onJumpToSource,
   onInspectCard,
-  onRemoveNodeFromMindMap,
+  onStepMoveNode,
+  onIndentNode,
+  onOutdentNode,
+  onDetachNode,
+  onCommitReparent,
+  onGroupNodes,
+  onBatchDetachNodes,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const [pan, setPan] = useState({ x: 32, y: 36 });
-  const [zoom, setZoom] = useState(0.92);
-  const [panning, setPanning] = useState<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const worldLayerRef = useRef<HTMLDivElement | null>(null);
+  const zoomTextRef = useRef<HTMLSpanElement | null>(null);
+  const nodeDomRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  // Zero-rerender GPU camera state mutated strictly outside React render cycle
+  const cameraRef = useRef<CameraTransform>({ panX: 32, panY: 36, zoom: 0.92 });
+  const flingRafRef = useRef<number>(0);
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const prevPointerCountRef = useRef<number>(0);
+  const prevCentroidRef = useRef<{ x: number; y: number } | null>(null);
+  const prevPinchDistRef = useRef<number | null>(null);
+  const velocitySamplesRef = useRef<Array<{ x: number; y: number; t: number }>>([]);
+  const panMovedRef = useRef<boolean>(false);
+
   const [draggingNode, setDraggingNode] = useState<{
     nodeId: string;
     startClientX: number;
@@ -86,6 +162,9 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
     origY: number;
     moved: boolean;
   } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const [reparentState, setReparentState] = useState<ReparentPickState | null>(null);
+  const [tagMenuOpen, setTagMenuOpen] = useState(false);
 
   const forest = useMemo(() => buildForestIndex(snapshot), [snapshot]);
   const linkIndex = useMemo(() => buildLinkIndex(snapshot.cardLinks), [snapshot.cardLinks]);
@@ -99,19 +178,112 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
     [snapshot.mindMapNodes, visibleIds]
   );
 
+  const availableTags = useMemo(() => {
+    const set = new Set<string>();
+    Object.values(snapshot.cards).forEach((c) => c.tags.forEach((t) => set.add(t)));
+    return Array.from(set).sort();
+  }, [snapshot.cards]);
+
   const nodeSizes = useMemo(() => {
     const map: Record<string, { width: number; height: number }> = {};
     for (const n of visibleNodes) {
       const card = snapshot.cards[n.cardId];
       const primaryAnchor = card ? cardResolvableSourceAnchor(snapshot, card) : undefined;
-      const hasVisualRegion =
-        primaryAnchor?.payload.kind === 'Region' || Boolean(card?.detachedImageDataUrl);
-      map[n.id] = estimateNodeSize(card, hasVisualRegion, showNotes);
+      const regionPayload =
+        primaryAnchor?.payload.kind === 'Region' ? primaryAnchor.payload : undefined;
+      const activeRect =
+        (primaryAnchor && liveRegionOverrides[primaryAnchor.id]) ?? regionPayload?.normRect;
+      const hasVisualRegion = Boolean(regionPayload) || Boolean(card?.detachedImageDataUrl);
+      map[n.id] = estimateNodeSize(
+        card,
+        hasVisualRegion,
+        showNotes,
+        activeRect,
+        regionPayload?.pageAspectRatio ?? 1.25
+      );
     }
     return map;
-  }, [visibleNodes, snapshot, showNotes]);
+  }, [visibleNodes, snapshot, showNotes, liveRegionOverrides]);
 
-  const fitView = () => {
+  const nodeSizesRef = useRef(nodeSizes);
+  nodeSizesRef.current = nodeSizes;
+  const visibleNodesRef = useRef(visibleNodes);
+  visibleNodesRef.current = visibleNodes;
+
+  // Apply GPU transform + screen-space modulo dot grid + frustum culling with ZERO React setState!
+  const applyCameraToDom = useCallback(() => {
+    const cam = cameraRef.current;
+    const world = worldLayerRef.current;
+    const container = containerRef.current;
+    if (world) {
+      world.style.transform = `translate3d(${cam.panX}px, ${cam.panY}px, 0) scale(${cam.zoom})`;
+    }
+    if (container) {
+      let step = 28 * cam.zoom;
+      if (step < 14) step *= 2;
+      else if (step > 64) step *= 0.5;
+      step = Math.max(14, step);
+      const startX = ((cam.panX % step) + step) % step;
+      const startY = ((cam.panY % step) + step) % step;
+      container.style.backgroundSize = `${step}px ${step}px`;
+      container.style.backgroundPosition = `${startX}px ${startY}px`;
+
+      // World-space frustum culling directly on node DOM visibility
+      const rect = container.getBoundingClientRect();
+      if (rect.width > 1 && rect.height > 1) {
+        const visibleWorld = computeVisibleWorldRect(cam, rect.width, rect.height, 140);
+        for (const n of visibleNodesRef.current) {
+          const dom = nodeDomRefs.current[n.id];
+          if (!dom) continue;
+          const sz = nodeSizesRef.current[n.id] ?? { width: 240, height: 100 };
+          const inView = intersectsWorldViewport(n.x, n.y, sz.width, sz.height, visibleWorld);
+          dom.style.visibility = inView ? 'visible' : 'hidden';
+        }
+      }
+    }
+    if (zoomTextRef.current) {
+      zoomTextRef.current.textContent = `${Math.round(cam.zoom * 100)}%`;
+    }
+  }, []);
+
+  const cancelFling = useCallback(() => {
+    if (flingRafRef.current) {
+      window.cancelAnimationFrame(flingRafRef.current);
+      flingRafRef.current = 0;
+    }
+  }, []);
+
+  const startInertialFling = useCallback(
+    (initialVx: number, initialVy: number) => {
+      cancelFling();
+      let vx = initialVx;
+      let vy = initialVy;
+      let lastTime = performance.now();
+      const tick = (now: number) => {
+        const dt = Math.min(0.05, Math.max(0.004, (now - lastTime) / 1000));
+        lastTime = now;
+        const step = stepInertialFling(vx, vy, dt);
+        cameraRef.current = {
+          ...cameraRef.current,
+          panX: cameraRef.current.panX + step.dx,
+          panY: cameraRef.current.panY + step.dy,
+        };
+        applyCameraToDom();
+        vx = step.nextVx;
+        vy = step.nextVy;
+        if (!step.done) {
+          flingRafRef.current = window.requestAnimationFrame(tick);
+        } else {
+          flingRafRef.current = 0;
+        }
+      };
+      flingRafRef.current = window.requestAnimationFrame(tick);
+    },
+    [applyCameraToDom, cancelFling]
+  );
+
+  const fitView = useCallback(() => {
+    cancelFling();
     const el = containerRef.current;
     if (!el || visibleNodes.length === 0) return;
     const rect = el.getBoundingClientRect();
@@ -120,86 +292,239 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
     let maxX = -Infinity;
     let maxY = -Infinity;
     for (const n of visibleNodes) {
-      const sz = nodeSizes[n.id] ?? { width: 236, height: 88 };
+      const sz = nodeSizes[n.id] ?? { width: 240, height: 96 };
       minX = Math.min(minX, n.x);
       minY = Math.min(minY, n.y);
       maxX = Math.max(maxX, n.x + sz.width);
       maxY = Math.max(maxY, n.y + sz.height);
     }
-    const contentW = Math.max(200, maxX - minX + 96);
-    const contentH = Math.max(200, maxY - minY + 120);
-    const nextZoom = Math.min(1.15, Math.max(0.45, Math.min(rect.width / contentW, rect.height / contentH)));
-    const centerX = (minX + maxX) * 0.5;
-    const centerY = (minY + maxY) * 0.5;
-    setZoom(nextZoom);
-    setPan({
-      x: Math.round(rect.width * 0.5 - centerX * nextZoom),
-      y: Math.round(rect.height * 0.5 - centerY * nextZoom),
-    });
-  };
+    cameraRef.current = computeFitToViewCamera(
+      { left: minX, top: minY, right: maxX, bottom: maxY },
+      rect.width,
+      rect.height
+    );
+    applyCameraToDom();
+  }, [applyCameraToDom, cancelFling, nodeSizes, visibleNodes]);
 
-  // Frame entire seed forest cleanly on first mount
+  const resetZoom100 = useCallback(() => {
+    cancelFling();
+    const el = containerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const cx = rect.width * 0.5;
+    const cy = rect.height * 0.5;
+    const cur = cameraRef.current;
+    const factor = 1.0 / cur.zoom;
+    cameraRef.current = applyCentroidZoomAndPan(cur, cx, cy, factor, 0, 0);
+    applyCameraToDom();
+  }, [applyCameraToDom, cancelFling]);
+
   const didInitialFitRef = useRef(false);
   useEffect(() => {
     if (didInitialFitRef.current) return;
     didInitialFitRef.current = true;
     const raf = window.requestAnimationFrame(() => fitView());
     return () => window.cancelAnimationFrame(raf);
-  }, []);
+  }, [fitView]);
 
-  // Center on located node when requested from Reader or Card Library
+  useEffect(() => {
+    applyCameraToDom();
+  }, [visibleNodes, nodeSizes, applyCameraToDom]);
+
+  useEffect(() => () => cancelFling(), [cancelFling]);
+
+  // Center on located node when requested from Reader or Inspector
   useEffect(() => {
     if (locateRequestSeq === 0 || !selectedNodeId) return;
     const node = snapshot.mindMapNodes[selectedNodeId];
     const el = containerRef.current;
     if (!node || !el) return;
+    cancelFling();
     const rect = el.getBoundingClientRect();
-    const sz = nodeSizes[node.id] ?? { width: 236, height: 88 };
-    const targetZoom = Math.max(zoom, 0.95);
-    setZoom(targetZoom);
-    setPan({
-      x: Math.round(rect.width * 0.5 - (node.x + sz.width * 0.5) * targetZoom),
-      y: Math.round(rect.height * 0.45 - (node.y + sz.height * 0.5) * targetZoom),
-    });
+    const sz = nodeSizes[node.id] ?? { width: 240, height: 96 };
+    const targetZoom = Math.max(cameraRef.current.zoom, 0.95);
+    cameraRef.current = {
+      zoom: targetZoom,
+      panX: Math.round(rect.width * 0.5 - (node.x + sz.width * 0.5) * targetZoom),
+      panY: Math.round(rect.height * 0.45 - (node.y + sz.height * 0.5) * targetZoom),
+    };
+    applyCameraToDom();
   }, [locateRequestSeq]);
 
+  // External physical keyboard shortcuts (`Alt+↑/↓`, `Tab`, `Shift+Tab`, `Esc`)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'Escape') {
+        if (reparentState) {
+          e.preventDefault();
+          setReparentState(null);
+        } else if (multiSelectedNodeIds.length > 0) {
+          e.preventDefault();
+          onClearMultiSelect();
+        } else if (selectedNodeId) {
+          e.preventDefault();
+          onSelectNode(null);
+        }
+        return;
+      }
+      if (!selectedNodeId || reparentState) return;
+      if (e.altKey && e.key === 'ArrowUp') {
+        e.preventDefault();
+        onStepMoveNode(selectedNodeId, -1);
+      } else if (e.altKey && e.key === 'ArrowDown') {
+        e.preventDefault();
+        onStepMoveNode(selectedNodeId, 1);
+      } else if (e.key === 'Tab') {
+        e.preventDefault();
+        if (e.shiftKey) onOutdentNode(selectedNodeId);
+        else onIndentNode(selectedNodeId);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    reparentState,
+    multiSelectedNodeIds.length,
+    selectedNodeId,
+    onClearMultiSelect,
+    onSelectNode,
+    onStepMoveNode,
+    onIndentNode,
+    onOutdentNode,
+  ]);
+
+  const startReparentPicking = useCallback(
+    (sourceNodeIds: string[]) => {
+      const valid = sourceNodeIds.filter((id) => Boolean(snapshot.mindMapNodes[id]));
+      if (valid.length === 0) return;
+      const forbidden = collectSubtreeNodeIds(snapshot.mindMapNodes, valid);
+      setReparentState({
+        sourceNodeIds: valid,
+        forbiddenNodeIds: forbidden,
+        candidateTargetNodeId: null,
+      });
+    },
+    [snapshot.mindMapNodes]
+  );
+
+  // Unified 1-finger pan + 2-finger centroid pinch + anti-jump handoff + fling
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    cancelFling();
     const target = e.target as HTMLElement;
     if (target.closest('[data-mindmap-node="true"]') || target.closest('[data-mindmap-ui="true"]')) {
       return;
     }
     e.currentTarget.setPointerCapture(e.pointerId);
-    setPanning({
-      startX: e.clientX,
-      startY: e.clientY,
-      origX: pan.x,
-      origY: pan.y,
-    });
-    onSelectNode(null);
+    const rect = e.currentTarget.getBoundingClientRect();
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+    activePointersRef.current.set(e.pointerId, { x: localX, y: localY });
+    panMovedRef.current = false;
+
+    const pts = Array.from(activePointersRef.current.values());
+    prevPointerCountRef.current = pts.length;
+    if (pts.length === 1) {
+      prevCentroidRef.current = { x: pts[0].x, y: pts[0].y };
+      prevPinchDistRef.current = null;
+      velocitySamplesRef.current = [{ x: localX, y: localY, t: performance.now() }];
+    } else if (pts.length >= 2) {
+      const cx = (pts[0].x + pts[1].x) * 0.5;
+      const cy = (pts[0].y + pts[1].y) * 0.5;
+      prevCentroidRef.current = { x: cx, y: cy };
+      prevPinchDistRef.current = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      velocitySamplesRef.current = [];
+    }
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (draggingNode) {
-      const dx = (e.clientX - draggingNode.startClientX) / zoom;
-      const dy = (e.clientY - draggingNode.startClientY) / zoom;
-      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+      const cam = cameraRef.current;
+      const dx = (e.clientX - draggingNode.startClientX) / cam.zoom;
+      const dy = (e.clientY - draggingNode.startClientY) / cam.zoom;
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+        if (longPressTimerRef.current) {
+          window.clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
         setDraggingNode((prev) => (prev ? { ...prev, moved: true } : null));
       }
-      onMoveNode(draggingNode.nodeId, Math.round(draggingNode.origX + dx), Math.round(draggingNode.origY + dy), false);
+      onMoveNode(
+        draggingNode.nodeId,
+        Math.round(draggingNode.origX + dx),
+        Math.round(draggingNode.origY + dy),
+        false
+      );
       return;
     }
-    if (panning) {
-      setPan({
-        x: Math.round(panning.origX + (e.clientX - panning.startX)),
-        y: Math.round(panning.origY + (e.clientY - panning.startY)),
-      });
+
+    if (!activePointersRef.current.has(e.pointerId)) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+    activePointersRef.current.set(e.pointerId, { x: localX, y: localY });
+
+    const pts = Array.from(activePointersRef.current.values());
+    const pointerCountChanged = pts.length !== prevPointerCountRef.current;
+    prevPointerCountRef.current = pts.length;
+
+    if (pts.length >= 2) {
+      const cx = (pts[0].x + pts[1].x) * 0.5;
+      const cy = (pts[0].y + pts[1].y) * 0.5;
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const prevC = prevCentroidRef.current ?? { x: cx, y: cy };
+      const prevD = prevPinchDistRef.current ?? dist;
+      const zoomFactor = !pointerCountChanged && prevD > 8 ? dist / prevD : 1;
+      const delta = safeCentroidDelta(prevC.x, prevC.y, cx, cy, pointerCountChanged);
+      if (Math.abs(delta.dx) > 1 || Math.abs(delta.dy) > 1 || Math.abs(zoomFactor - 1) > 0.005) {
+        panMovedRef.current = true;
+      }
+      cameraRef.current = applyCentroidZoomAndPan(
+        cameraRef.current,
+        cx,
+        cy,
+        zoomFactor,
+        delta.dx,
+        delta.dy
+      );
+      applyCameraToDom();
+      prevCentroidRef.current = { x: cx, y: cy };
+      prevPinchDistRef.current = dist;
+    } else if (pts.length === 1) {
+      const p = pts[0];
+      const prevC = prevCentroidRef.current ?? p;
+      const delta = safeCentroidDelta(prevC.x, prevC.y, p.x, p.y, pointerCountChanged);
+      if (Math.abs(delta.dx) > 2 || Math.abs(delta.dy) > 2) {
+        panMovedRef.current = true;
+      }
+      if (!pointerCountChanged) {
+        cameraRef.current = {
+          ...cameraRef.current,
+          panX: cameraRef.current.panX + delta.dx,
+          panY: cameraRef.current.panY + delta.dy,
+        };
+        applyCameraToDom();
+        const now = performance.now();
+        velocitySamplesRef.current.push({ x: p.x, y: p.y, t: now });
+        if (velocitySamplesRef.current.length > 6) {
+          velocitySamplesRef.current.shift();
+        }
+      }
+      prevCentroidRef.current = { x: p.x, y: p.y };
+      prevPinchDistRef.current = null;
     }
   };
 
   const handleCanvasPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (longPressTimerRef.current) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
     if (draggingNode) {
-      const dx = (e.clientX - draggingNode.startClientX) / zoom;
-      const dy = (e.clientY - draggingNode.startClientY) / zoom;
+      const cam = cameraRef.current;
+      const dx = (e.clientX - draggingNode.startClientX) / cam.zoom;
+      const dy = (e.clientY - draggingNode.startClientY) / cam.zoom;
       if (draggingNode.moved) {
         onMoveNode(
           draggingNode.nodeId,
@@ -209,30 +534,69 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
         );
       }
       setDraggingNode(null);
+      return;
     }
-    if (panning) {
+
+    if (activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.delete(e.pointerId);
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
-      setPanning(null);
+      const remaining = Array.from(activePointersRef.current.values());
+      prevPointerCountRef.current = remaining.length;
+
+      if (remaining.length === 1) {
+        // Smooth 2->1 finger handoff: reset centroid anchor to prevent jump
+        prevCentroidRef.current = { x: remaining[0].x, y: remaining[0].y };
+        prevPinchDistRef.current = null;
+        velocitySamplesRef.current = [];
+      } else if (remaining.length === 0) {
+        if (!panMovedRef.current) {
+          if (reparentState?.candidateTargetNodeId) {
+            setReparentState((prev) => (prev ? { ...prev, candidateTargetNodeId: null } : null));
+          } else if (!reparentState) {
+            onSelectNode(null);
+          }
+        } else {
+          // Compute release velocity for inertial fling
+          const samples = velocitySamplesRef.current;
+          if (samples.length >= 2) {
+            const first = samples[0];
+            const last = samples[samples.length - 1];
+            const dt = (last.t - first.t) / 1000;
+            if (dt > 0.008 && dt < 0.25) {
+              const vx = (last.x - first.x) / dt;
+              const vy = (last.y - first.y) / dt;
+              if (Math.hypot(vx, vy) > 120) {
+                startInertialFling(vx, vy);
+              }
+            }
+          }
+        }
+        prevCentroidRef.current = null;
+        prevPinchDistRef.current = null;
+        velocitySamplesRef.current = [];
+      }
     }
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    cancelFling();
     const el = containerRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
     const pointerX = e.clientX - rect.left;
     const pointerY = e.clientY - rect.top;
-    const factor = e.deltaY < 0 ? 1.09 : 0.92;
-    const nextZoom = Math.min(2.2, Math.max(0.35, zoom * factor));
-    const worldX = (pointerX - pan.x) / zoom;
-    const worldY = (pointerY - pan.y) / zoom;
-    setZoom(nextZoom);
-    setPan({
-      x: Math.round(pointerX - worldX * nextZoom),
-      y: Math.round(pointerY - worldY * nextZoom),
-    });
+    const factor = e.deltaY < 0 ? 1.1 : 0.91;
+    cameraRef.current = applyCentroidZoomAndPan(
+      cameraRef.current,
+      pointerX,
+      pointerY,
+      factor,
+      0,
+      0
+    );
+    applyCameraToDom();
   };
 
   const nodeByCardId = useMemo(() => {
@@ -245,91 +609,46 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
 
   const selectedNode = selectedNodeId ? snapshot.mindMapNodes[selectedNodeId] : null;
   const selectedCard = selectedNode ? snapshot.cards[selectedNode.cardId] : null;
+  const multiSelectedSet = useMemo(() => new Set(multiSelectedNodeIds), [multiSelectedNodeIds]);
+
+  // Compute viewport-clamped popover coordinates for candidate target node B
+  const reparentPopoverLayout = useMemo(() => {
+    if (!reparentState?.candidateTargetNodeId || !containerRef.current) return null;
+    const targetNode = snapshot.mindMapNodes[reparentState.candidateTargetNodeId];
+    if (!targetNode) return null;
+    const rect = containerRef.current.getBoundingClientRect();
+    const sz = nodeSizes[targetNode.id] ?? { width: 240, height: 96 };
+    const screenPt = worldToScreen(
+      targetNode.x + sz.width * 0.5,
+      targetNode.y,
+      cameraRef.current
+    );
+    const popW = 264;
+    const popH = 152;
+    const margin = 12;
+    const left = Math.max(margin, Math.min(rect.width - popW - margin, screenPt.x - popW * 0.5));
+    const preferredTop = screenPt.y - popH - margin;
+    const top =
+      preferredTop < 64
+        ? Math.min(rect.height - popH - 72, Math.max(64, screenPt.y + 32))
+        : preferredTop;
+    const targetCard = snapshot.cards[targetNode.cardId];
+    return {
+      node: targetNode,
+      label: targetCard ? cardDisplayLabel(targetCard) : targetNode.id,
+      left,
+      top,
+    };
+  }, [reparentState, snapshot.mindMapNodes, snapshot.cards, nodeSizes]);
 
   return (
     <section
       aria-label="脑图森林画布"
       className="relative flex h-full flex-col bg-[#16171A] overflow-hidden"
     >
-      {/* Compact Canvas Action Toolbar */}
-      <div className="z-10 flex items-center justify-between gap-2 border-b border-white/[0.08] bg-[#1D1F23] px-3 py-2">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
-          <button
-            type="button"
-            onClick={onAutoTidyLayout}
-            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#25282E] px-2.5 text-xs font-medium text-[#ECEEF2] hover:bg-[#2E323A] border border-white/[0.08] whitespace-nowrap shrink-0"
-          >
-            <LayoutGrid className="h-3.5 w-3.5 text-[#0A84FF]" />
-            <span>自动排版</span>
-          </button>
-          <button
-            type="button"
-            onClick={fitView}
-            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#25282E] px-2.5 text-xs font-medium text-[#ECEEF2] hover:bg-[#2E323A] border border-white/[0.08] whitespace-nowrap shrink-0"
-          >
-            <Maximize2 className="h-3.5 w-3.5" />
-            <span>居中适图</span>
-          </button>
-          <button
-            type="button"
-            onClick={onToggleBacklinks}
-            aria-pressed={showBacklinks}
-            className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap shrink-0 border transition-colors ${
-              showBacklinks
-                ? 'bg-[#0A84FF]/15 text-[#ECEEF2] border-[#0A84FF]/50'
-                : 'bg-[#25282E] text-[#9CA3AF] border-white/[0.08]'
-            }`}
-          >
-            <GitBranch className="h-3.5 w-3.5" />
-            <span>双链虚线</span>
-          </button>
-          <button
-            type="button"
-            onClick={onToggleNotes}
-            aria-pressed={showNotes}
-            className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap shrink-0 border transition-colors ${
-              showNotes
-                ? 'bg-[#0A84FF]/15 text-[#ECEEF2] border-[#0A84FF]/50'
-                : 'bg-[#25282E] text-[#9CA3AF] border-white/[0.08]'
-            }`}
-          >
-            {showNotes ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-            <span>批注小框</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onAddChildNode(selectedNodeId)}
-            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#0A84FF] px-2.5 text-xs font-medium text-white hover:bg-[#0070E0] whitespace-nowrap shrink-0"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>{selectedNodeId ? '子节点' : '新卡片'}</span>
-          </button>
-        </div>
-
-        <div className="hidden xl:flex items-center gap-1 shrink-0 text-xs text-[#9CA3AF]">
-          <button
-            type="button"
-            aria-label="缩小画布"
-            onClick={() => setZoom((z) => Math.max(0.35, Number((z - 0.1).toFixed(2))))}
-            className="rounded px-2 py-1 hover:bg-white/10 hover:text-[#ECEEF2]"
-          >
-            −
-          </button>
-          <span className="font-mono-tabular w-11 text-center">{Math.round(zoom * 100)}%</span>
-          <button
-            type="button"
-            aria-label="放大画布"
-            onClick={() => setZoom((z) => Math.min(2.2, Number((z + 0.1).toFixed(2))))}
-            className="rounded px-2 py-1 hover:bg-white/10 hover:text-[#ECEEF2]"
-          >
-            +
-          </button>
-        </div>
-      </div>
-
       {/* Hoist Focus Banner */}
       {hoistRootId && snapshot.mindMapNodes[hoistRootId] && (
-        <div className="z-10 flex items-center justify-between border-b border-[#0A84FF]/30 bg-[#0A84FF]/10 px-4 py-1.5 text-xs text-[#DCEBFF]">
+        <div className="z-20 flex items-center justify-between border-b border-[#0A84FF]/30 bg-[#0A84FF]/10 px-4 py-1.5 text-xs text-[#DCEBFF]">
           <span>分支专注模式：仅显示当前子树</span>
           <button
             type="button"
@@ -341,26 +660,62 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
         </div>
       )}
 
-      {/* Infinite Dot-Grid Canvas */}
+      {/* Infinite 60/120FPS GPU-Transformed Dot-Grid Canvas */}
       <div
         ref={containerRef}
         data-testid="mindmap-canvas"
         onPointerDown={handleCanvasPointerDown}
         onPointerMove={handleCanvasPointerMove}
         onPointerUp={handleCanvasPointerUp}
+        onPointerCancel={handleCanvasPointerUp}
         onWheel={handleWheel}
         className="relative flex-1 overflow-hidden touch-none cursor-grab active:cursor-grabbing"
         style={{
           backgroundImage: 'radial-gradient(rgba(255,255,255,0.11) 1px, transparent 1px)',
-          backgroundSize: `${Math.max(14, Math.round(24 * zoom))}px ${Math.max(14, Math.round(24 * zoom))}px`,
-          backgroundPosition: `${pan.x}px ${pan.y}px`,
+          backgroundSize: '26px 26px',
+          backgroundPosition: '32px 36px',
         }}
       >
-        {/* World Transform Layer */}
+        {/* Top Non-Blocking ReparentPicking Guide Banner */}
+        {reparentState && (
+          <div
+            data-mindmap-ui="true"
+            data-testid="reparent-banner"
+            onPointerDown={(e) => e.stopPropagation()}
+            className="absolute top-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-[#0A84FF]/60 bg-[#25282E]/95 backdrop-blur-md px-3.5 py-2 shadow-2xl max-w-[94%]"
+          >
+            <GitFork className="h-4 w-4 shrink-0 text-[#0A84FF]" />
+            <span className="text-xs font-medium text-[#ECEEF2] whitespace-nowrap">
+              {reparentState.sourceNodeIds.length > 1
+                ? `点选目标节点以批量重挂 ${reparentState.sourceNodeIds.length} 张卡片`
+                : '请点选合法目标节点（画布仍可自由平移缩放）'}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                onCommitReparent(reparentState.sourceNodeIds, null, 'root');
+                setReparentState(null);
+              }}
+              className="inline-flex min-h-[36px] items-center rounded-xl border border-white/15 bg-[#1D1F23] px-2.5 text-xs font-medium text-[#ECEEF2] hover:bg-white/10 whitespace-nowrap"
+            >
+              设为独立根节点
+            </button>
+            <button
+              type="button"
+              onClick={() => setReparentState(null)}
+              className="inline-flex min-h-[36px] items-center rounded-xl px-2.5 text-xs font-medium text-[#9CA3AF] hover:bg-white/10 hover:text-white whitespace-nowrap"
+            >
+              取消
+            </button>
+          </div>
+        )}
+
+        {/* GPU World Transform Layer */}
         <div
-          className="absolute left-0 top-0 origin-top-left"
+          ref={worldLayerRef}
+          className="absolute left-0 top-0 origin-top-left will-change-transform"
           style={{
-            transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+            transform: 'translate3d(32px, 36px, 0) scale(0.92)',
           }}
         >
           {/* SVG Edges Layer */}
@@ -370,13 +725,12 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
             height="1"
             style={{ position: 'absolute', left: 0, top: 0 }}
           >
-            {/* Tree Parent-Child Bézier Curves */}
             {visibleNodes.map((node) => {
               if (!node.parentId || !visibleIds.has(node.parentId)) return null;
               const parent = snapshot.mindMapNodes[node.parentId];
               if (!parent) return null;
-              const pSize = nodeSizes[parent.id] ?? { width: 236, height: 88 };
-              const cSize = nodeSizes[node.id] ?? { width: 236, height: 88 };
+              const pSize = nodeSizes[parent.id] ?? { width: 240, height: 96 };
+              const cSize = nodeSizes[node.id] ?? { width: 240, height: 96 };
               const x1 = parent.x + pSize.width;
               const y1 = parent.y + pSize.height * 0.5;
               const x2 = node.x;
@@ -394,14 +748,13 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
               );
             })}
 
-            {/* Dashed Cross-Branch Bidirectional Links */}
             {showBacklinks &&
               Object.values(snapshot.cardLinks).map((link) => {
                 const srcNode = nodeByCardId[link.sourceId];
                 const dstNode = nodeByCardId[link.targetId];
                 if (!srcNode || !dstNode) return null;
-                const sSize = nodeSizes[srcNode.id] ?? { width: 236, height: 88 };
-                const dSize = nodeSizes[dstNode.id] ?? { width: 236, height: 88 };
+                const sSize = nodeSizes[srcNode.id] ?? { width: 240, height: 96 };
+                const dSize = nodeSizes[dstNode.id] ?? { width: 240, height: 96 };
                 const x1 = srcNode.x + sSize.width * 0.5;
                 const y1 = srcNode.y + sSize.height * 0.5;
                 const x2 = dstNode.x + dSize.width * 0.5;
@@ -435,7 +788,7 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
               })}
           </svg>
 
-          {/* Draggable MindMap Cards */}
+          {/* MindMap Cards */}
           {visibleNodes.map((node) => {
             const card = snapshot.cards[node.cardId];
             if (!card) return null;
@@ -447,23 +800,54 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
             const primaryAnchor = cardResolvableSourceAnchor(snapshot, card);
             const isRegion = primaryAnchor?.payload.kind === 'Region';
             const colorMeta = card.color ? ANNOTATION_COLORS[card.color] : null;
-            const isSelected = node.id === selectedNodeId;
+            const isMultiSelected = multiSelectedSet.has(node.id);
+            const isCandidateTarget = reparentState?.candidateTargetNodeId === node.id;
+            const isForbiddenReparent = Boolean(reparentState?.forbiddenNodeIds.has(node.id));
+            const isSelected = node.id === selectedNodeId || isMultiSelected || isCandidateTarget;
             const isPulsing = node.id === pulseNodeId;
             const childIds = forest.childrenByParent[node.id] ?? [];
             const outCount = (linkIndex.outgoing[card.id] ?? []).length;
             const inCount = (linkIndex.incoming[card.id] ?? []).length;
             const linkCount = outCount + inCount;
-            const sz = nodeSizes[node.id] ?? { width: 236, height: 88 };
+            const sz = nodeSizes[node.id] ?? { width: 240, height: 96 };
+
+            const tagAlpha = nodeFilterAlpha(card, selectedTagFilter);
+            const effectiveOpacity = isForbiddenReparent ? Math.min(tagAlpha, 0.25) : tagAlpha;
 
             return (
               <div
                 key={node.id}
+                ref={(el) => {
+                  nodeDomRefs.current[node.id] = el;
+                }}
                 data-mindmap-node="true"
+                data-node-id={node.id}
+                data-parent-id={node.parentId ?? ''}
+                data-order-index={node.orderIndex}
+                data-tag-dimmed={tagAlpha < 1 ? 'true' : 'false'}
+                data-reparent-forbidden={isForbiddenReparent ? 'true' : 'false'}
                 data-testid={`mindmap-node-${card.seqNo}`}
                 onPointerDown={(e) => {
                   e.stopPropagation();
                   if ((e.target as HTMLElement).closest('button')) return;
+                  if (reparentState) {
+                    if (!isForbiddenReparent) {
+                      setReparentState((prev) =>
+                        prev ? { ...prev, candidateTargetNodeId: node.id } : null
+                      );
+                    }
+                    return;
+                  }
+                  if (e.shiftKey || multiSelectedNodeIds.length > 0) {
+                    onToggleMultiSelectNode(node.id);
+                    return;
+                  }
                   onSelectNode(node.id);
+                  if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
+                  longPressTimerRef.current = window.setTimeout(() => {
+                    onToggleMultiSelectNode(node.id);
+                    setDraggingNode(null);
+                  }, 420);
                   setDraggingNode({
                     nodeId: node.id,
                     startClientX: e.clientX,
@@ -477,20 +861,26 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
                   left: `${node.x}px`,
                   top: `${node.y}px`,
                   width: `${sz.width}px`,
+                  opacity: effectiveOpacity,
                   borderColor: isSelected
                     ? '#0A84FF'
                     : colorMeta
                     ? colorMeta.borderRgba
                     : 'rgba(255,255,255,0.14)',
                 }}
-                className={`absolute rounded-xl bg-[#25282E] border transition-shadow select-none ${
+                className={`absolute rounded-xl bg-[#25282E] border transition-[shadow,opacity] select-none ${
+                  isForbiddenReparent
+                    ? 'cursor-not-allowed'
+                    : reparentState
+                    ? 'cursor-pointer ring-1 ring-[#0A84FF]/40'
+                    : ''
+                } ${
                   isSelected
                     ? 'shadow-[0_0_0_2px_rgba(10,132,255,0.45),0_10px_28px_rgba(0,0,0,0.45)] z-20'
                     : 'shadow-[0_4px_14px_rgba(0,0,0,0.32)] hover:bg-[#292D34] z-10'
                 } ${isPulsing ? 'animate-anchor-pulse' : ''}`}
               >
                 <div className="p-3 space-y-2">
-                  {/* Optional Custom Title (hidden when absent per GlossGraph design) */}
                   {customTitle && (
                     <div className="flex items-center justify-between gap-2">
                       <h3 className="text-[13px] font-semibold text-[#ECEEF2] truncate">
@@ -506,12 +896,12 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
                     </div>
                   )}
 
-                  {/* Real Region Screenshot Preview (or Preserved Screenshot after Source Doc Deleted) */}
                   {isRegion && primaryAnchor && primaryAnchor.payload.kind === 'Region' ? (
                     <RegionCropPreview
                       anchor={primaryAnchor}
                       document={snapshot.documents[primaryAnchor.docId]}
-                      maxHeight={148}
+                      liveNormRect={liveRegionOverrides[primaryAnchor.id]}
+                      maxHeight={184}
                       fallbackWidth={212}
                     />
                   ) : card.detachedImageDataUrl ? (
@@ -526,21 +916,18 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
                     </div>
                   ) : null}
 
-                  {/* Excerpt Body */}
                   {card.excerptText && (
                     <p className="text-[12.5px] leading-[1.52] text-[#D7DCE4] line-clamp-4">
                       {card.excerptText}
                     </p>
                   )}
 
-                  {/* Inline Markdown Commentary Box */}
                   {showNotes && card.noteMarkdown.trim().length > 0 && (
                     <div className="rounded-lg bg-[#1D1F23] px-2.5 py-2 border border-white/[0.06]">
                       <MarkdownRenderer markdown={card.noteMarkdown} compact />
                     </div>
                   )}
 
-                  {/* Quiet Unboxed Footer Metadata */}
                   <div className="flex items-center justify-between pt-0.5 text-[11px] text-[#8E96A4]">
                     <div className="flex items-center gap-1.5 font-mono-tabular">
                       <span>{cardSeqLabel(card)}</span>
@@ -573,11 +960,10 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
                     </div>
 
                     <div className="flex items-center gap-1">
-                      {primaryAnchor && (
+                      {primaryAnchor && !reparentState && (
                         <button
                           type="button"
                           aria-label={`回溯原文 ${cardSeqLabel(card)}`}
-                          title={`回溯至第 ${primaryAnchor.pageIdx + 1} 页`}
                           onPointerDown={(e) => e.stopPropagation()}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -589,24 +975,29 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
                           <span>回溯</span>
                         </button>
                       )}
-                      <button
-                        type="button"
-                        aria-label={`编辑卡片 ${cardSeqLabel(card)}`}
-                        title="编辑卡片详情"
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onSelectNode(node.id);
-                          onInspectCard(card.id);
-                        }}
-                        className="rounded p-1 text-[#9CA3AF] hover:bg-white/10 hover:text-[#ECEEF2]"
-                      >
-                        <Edit3 className="h-3.5 w-3.5" />
-                      </button>
+                      {!reparentState && (
+                        <button
+                          type="button"
+                          aria-label={`编辑卡片 ${cardSeqLabel(card)}`}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectNode(node.id);
+                            onInspectCard(card.id);
+                          }}
+                          className="rounded p-1 text-[#9CA3AF] hover:bg-white/10 hover:text-[#ECEEF2]"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                       {childIds.length > 0 && (
                         <button
                           type="button"
-                          aria-label={node.collapsed ? `展开子节点 ${cardSeqLabel(card)}` : `折叠子节点 ${cardSeqLabel(card)}`}
+                          aria-label={
+                            node.collapsed
+                              ? `展开子节点 ${cardSeqLabel(card)}`
+                              : `折叠子节点 ${cardSeqLabel(card)}`
+                          }
                           onPointerDown={(e) => e.stopPropagation()}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -632,63 +1023,331 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
           })}
         </div>
 
-        {/* Contextual Selection Action Dock (Thumb-Zone Ergonomic) */}
-        {selectedNode && selectedCard && (
+        {/* Viewport-Clamped 3-Way Reparent Placement Popover */}
+        {reparentState && reparentPopoverLayout && (
           <div
             data-mindmap-ui="true"
+            data-testid="reparent-popover"
             onPointerDown={(e) => e.stopPropagation()}
-            className="pointer-events-auto absolute bottom-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 rounded-2xl bg-[#25282E]/95 backdrop-blur-md px-2 py-1.5 shadow-xl border border-white/15 max-w-[94%] overflow-x-auto"
+            style={{
+              left: `${reparentPopoverLayout.left}px`,
+              top: `${reparentPopoverLayout.top}px`,
+              width: '264px',
+            }}
+            className="absolute z-40 rounded-2xl border border-[#0A84FF]/70 bg-[#25282E] p-3 shadow-2xl space-y-2"
           >
-            {Boolean(cardResolvableSourceAnchor(snapshot, selectedCard)) && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate text-xs font-semibold text-[#ECEEF2]">
+                挂载至 {reparentPopoverLayout.label}
+              </span>
               <button
                 type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onJumpToSource(selectedCard.id);
-                }}
-                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#0A84FF] px-3 text-xs font-medium text-white hover:bg-[#0070E0] whitespace-nowrap shrink-0"
+                aria-label="关闭挂载选项"
+                onClick={() =>
+                  setReparentState((prev) => (prev ? { ...prev, candidateTargetNodeId: null } : null))
+                }
+                className="rounded p-0.5 text-[#9CA3AF] hover:text-white"
               >
-                <BookOpen className="h-3.5 w-3.5" />
-                <span>回溯原文</span>
+                <X className="h-3.5 w-3.5" />
               </button>
-            )}
+            </div>
             <button
               type="button"
-              onClick={() => onInspectCard(selectedCard.id)}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-2.5 text-xs font-medium text-[#ECEEF2] hover:bg-white/10 whitespace-nowrap shrink-0"
+              onClick={() => {
+                onCommitReparent(
+                  reparentState.sourceNodeIds,
+                  reparentPopoverLayout.node.id,
+                  'asChild'
+                );
+                setReparentState(null);
+              }}
+              className="w-full min-h-[44px] rounded-xl bg-[#0A84FF] text-xs font-medium text-white hover:bg-[#0070E0]"
             >
-              <FileText className="h-3.5 w-3.5" />
-              <span>批注与双链</span>
+              作为子节点
             </button>
-            <button
-              type="button"
-              onClick={() => onAddChildNode(selectedNode.id)}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-2.5 text-xs font-medium text-[#ECEEF2] hover:bg-white/10 whitespace-nowrap shrink-0"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>加子节点</span>
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                onToggleHoist(hoistRootId === selectedNode.id ? null : selectedNode.id)
-              }
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-2.5 text-xs font-medium text-[#ECEEF2] hover:bg-white/10 whitespace-nowrap shrink-0"
-            >
-              <Target className="h-3.5 w-3.5" />
-              <span>{hoistRootId === selectedNode.id ? '退出专注' : '专注分支'}</span>
-            </button>
-            <button
-              type="button"
-              aria-label="移出脑图"
-              onClick={() => onRemoveNodeFromMindMap(selectedNode.id)}
-              className="inline-flex min-h-[38px] items-center gap-1 rounded-xl px-2.5 text-xs font-medium text-[#F87171] hover:bg-[#E55353]/15 whitespace-nowrap shrink-0"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>移出脑图</span>
-            </button>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  onCommitReparent(
+                    reparentState.sourceNodeIds,
+                    reparentPopoverLayout.node.id,
+                    'insertBefore'
+                  );
+                  setReparentState(null);
+                }}
+                className="min-h-[44px] rounded-xl border border-white/15 bg-[#1D1F23] text-xs font-medium text-[#ECEEF2] hover:bg-white/10"
+              >
+                插在其前
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onCommitReparent(
+                    reparentState.sourceNodeIds,
+                    reparentPopoverLayout.node.id,
+                    'insertAfter'
+                  );
+                  setReparentState(null);
+                }}
+                className="min-h-[44px] rounded-xl border border-white/15 bg-[#1D1F23] text-xs font-medium text-[#ECEEF2] hover:bg-white/10"
+              >
+                插在其后
+              </button>
+            </div>
           </div>
         )}
+
+        {/* Bottom Safe-Area Control Stack: Multi-Select OR Single-Step Adjust + Floating Capsule */}
+        <div
+          data-mindmap-ui="true"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="pointer-events-none absolute bottom-3 left-1/2 z-30 flex -translate-x-1/2 flex-col items-center gap-2 max-w-[96%]"
+        >
+          {/* Multi-Select Batch Toolbar */}
+          {multiSelectedNodeIds.length > 0 && !reparentState && (
+            <div
+              data-testid="multiselect-batch-bar"
+              className="pointer-events-auto flex items-center gap-1 rounded-2xl border border-[#0A84FF]/60 bg-[#25282E]/95 backdrop-blur-md px-2.5 py-1.5 shadow-2xl overflow-x-auto max-w-full"
+            >
+              <span className="px-2 text-xs font-semibold text-[#93C5FD] whitespace-nowrap">
+                已选 {multiSelectedNodeIds.length} 项
+              </span>
+              <button
+                type="button"
+                onClick={() => onGroupNodes(multiSelectedNodeIds)}
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#0A84FF] px-3 text-xs font-medium text-white hover:bg-[#0070E0] whitespace-nowrap"
+              >
+                <Layers className="h-3.5 w-3.5" />
+                <span>成组</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => startReparentPicking(multiSelectedNodeIds)}
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl px-2.5 text-xs font-medium text-[#ECEEF2] hover:bg-white/10 whitespace-nowrap"
+              >
+                <GitFork className="h-3.5 w-3.5" />
+                <span>批量重挂</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onBatchDetachNodes(multiSelectedNodeIds)}
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl px-2.5 text-xs font-medium text-[#ECEEF2] hover:bg-white/10 whitespace-nowrap"
+              >
+                <Split className="h-3.5 w-3.5" />
+                <span>批量脱离</span>
+              </button>
+              <button
+                type="button"
+                onClick={onClearMultiSelect}
+                className="inline-flex min-h-[44px] items-center gap-1 rounded-xl px-2.5 text-xs font-medium text-[#9CA3AF] hover:bg-white/10 hover:text-white whitespace-nowrap"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>取消</span>
+              </button>
+            </div>
+          )}
+
+          {/* Single-Step Local Hierarchy Adjust Bar (>= 48px touch height) */}
+          {selectedNode && selectedCard && multiSelectedNodeIds.length === 0 && !reparentState && (
+            <div
+              data-testid="node-adjust-bar"
+              className="pointer-events-auto flex items-center gap-1 rounded-2xl border border-white/15 bg-[#25282E]/95 backdrop-blur-md px-2 py-1 shadow-xl overflow-x-auto max-w-full"
+            >
+              <button
+                type="button"
+                disabled={!canMoveUp(snapshot, selectedNode.id)}
+                onClick={() => onStepMoveNode(selectedNode.id, -1)}
+                className="inline-flex min-h-[48px] min-w-[48px] items-center justify-center gap-1 rounded-xl px-2.5 text-xs font-medium text-[#ECEEF2] hover:bg-white/10 disabled:opacity-35 whitespace-nowrap"
+              >
+                <ArrowUp className="h-3.5 w-3.5" />
+                <span>上移</span>
+              </button>
+              <button
+                type="button"
+                disabled={!canMoveDown(snapshot, selectedNode.id)}
+                onClick={() => onStepMoveNode(selectedNode.id, 1)}
+                className="inline-flex min-h-[48px] min-w-[48px] items-center justify-center gap-1 rounded-xl px-2.5 text-xs font-medium text-[#ECEEF2] hover:bg-white/10 disabled:opacity-35 whitespace-nowrap"
+              >
+                <ArrowDown className="h-3.5 w-3.5" />
+                <span>下移</span>
+              </button>
+              <button
+                type="button"
+                disabled={!canIndent(snapshot, selectedNode.id)}
+                onClick={() => onIndentNode(selectedNode.id)}
+                className="inline-flex min-h-[48px] min-w-[48px] items-center justify-center gap-1 rounded-xl px-2.5 text-xs font-medium text-[#ECEEF2] hover:bg-white/10 disabled:opacity-35 whitespace-nowrap"
+              >
+                <ArrowRight className="h-3.5 w-3.5" />
+                <span>降级</span>
+              </button>
+              <button
+                type="button"
+                disabled={!canOutdent(snapshot, selectedNode.id)}
+                onClick={() => onOutdentNode(selectedNode.id)}
+                className="inline-flex min-h-[48px] min-w-[48px] items-center justify-center gap-1 rounded-xl px-2.5 text-xs font-medium text-[#ECEEF2] hover:bg-white/10 disabled:opacity-35 whitespace-nowrap"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>升级</span>
+              </button>
+              <button
+                type="button"
+                disabled={!canDetach(snapshot, selectedNode.id)}
+                onClick={() => onDetachNode(selectedNode.id)}
+                className="inline-flex min-h-[48px] min-w-[48px] items-center justify-center gap-1 rounded-xl px-2.5 text-xs font-medium text-[#ECEEF2] hover:bg-white/10 disabled:opacity-35 whitespace-nowrap"
+              >
+                <Split className="h-3.5 w-3.5" />
+                <span>脱离</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => startReparentPicking([selectedNode.id])}
+                className="inline-flex min-h-[48px] min-w-[48px] items-center justify-center gap-1 rounded-xl bg-[#0A84FF]/20 px-3 text-xs font-semibold text-[#60A5FA] hover:bg-[#0A84FF]/30 whitespace-nowrap"
+              >
+                <GitFork className="h-3.5 w-3.5" />
+                <span>重挂</span>
+              </button>
+              <button
+                type="button"
+                aria-label="进入多选模式"
+                onClick={() => onToggleMultiSelectNode(selectedNode.id)}
+                className="inline-flex min-h-[48px] items-center justify-center gap-1 rounded-xl px-2.5 text-xs font-medium text-[#9CA3AF] hover:bg-white/10 hover:text-[#ECEEF2] whitespace-nowrap"
+              >
+                <CheckSquare className="h-3.5 w-3.5" />
+                <span>多选</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onAddChildNode(selectedNode.id)}
+                className="inline-flex min-h-[48px] items-center justify-center gap-1 rounded-xl px-2.5 text-xs font-medium text-[#ECEEF2] hover:bg-white/10 whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>子节点</span>
+              </button>
+            </div>
+          )}
+
+          {/* Bottom Safe-Area Floating Control Capsule (1:1 Rust Desktop) */}
+          <div
+            data-testid="mindmap-floating-controls"
+            className="pointer-events-auto relative flex items-center gap-0.5 rounded-2xl border border-white/12 bg-[#1D1F23]/92 backdrop-blur-md px-1.5 py-1 shadow-xl max-w-full"
+          >
+            <button
+              type="button"
+              aria-label="居中适图"
+              onClick={fitView}
+              className="inline-flex min-h-[36px] items-center gap-1 rounded-xl px-2 text-[11px] font-medium text-[#ECEEF2] hover:bg-white/10 whitespace-nowrap shrink-0"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+              <span>适图</span>
+            </button>
+            <button
+              type="button"
+              data-testid="mindmap-zoom-reset"
+              title="点击重置 100%"
+              onClick={resetZoom100}
+              className="inline-flex min-h-[36px] min-w-[46px] items-center justify-center rounded-xl bg-[#25282E] px-1.5 text-[11px] font-mono-tabular font-medium text-[#ECEEF2] hover:bg-[#2E323A] whitespace-nowrap shrink-0"
+            >
+              <span ref={zoomTextRef}>92%</span>
+            </button>
+            <button
+              type="button"
+              aria-label="自动排版"
+              onClick={onAutoTidyLayout}
+              className="inline-flex min-h-[36px] items-center gap-1 rounded-xl px-2 text-[11px] font-medium text-[#ECEEF2] hover:bg-white/10 whitespace-nowrap shrink-0"
+            >
+              <LayoutGrid className="h-3.5 w-3.5 text-[#0A84FF]" />
+              <span>排版</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={showNotes}
+              onClick={onToggleNotes}
+              className={`inline-flex min-h-[36px] items-center gap-1 rounded-xl px-2 text-[11px] font-medium whitespace-nowrap shrink-0 ${
+                showNotes ? 'bg-[#0A84FF]/18 text-[#93C5FD]' : 'text-[#9CA3AF] hover:bg-white/10'
+              }`}
+            >
+              {showNotes ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+              <span>批注</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={showBacklinks}
+              onClick={onToggleBacklinks}
+              className={`inline-flex min-h-[36px] items-center gap-1 rounded-xl px-2 text-[11px] font-medium whitespace-nowrap shrink-0 ${
+                showBacklinks
+                  ? 'bg-[#0A84FF]/18 text-[#93C5FD]'
+                  : 'text-[#9CA3AF] hover:bg-white/10'
+              }`}
+            >
+              <GitBranch className="h-3.5 w-3.5" />
+              <span>双链</span>
+            </button>
+            <button
+              type="button"
+              aria-label="标签筛选"
+              aria-expanded={tagMenuOpen}
+              onClick={() => setTagMenuOpen((v) => !v)}
+              className={`inline-flex min-h-[36px] items-center gap-1 rounded-xl px-2 text-[11px] font-medium whitespace-nowrap shrink-0 ${
+                selectedTagFilter
+                  ? 'bg-[#0A84FF] text-white'
+                  : 'text-[#ECEEF2] hover:bg-white/10'
+              }`}
+            >
+              <Tag className="h-3.5 w-3.5" />
+              <span>{selectedTagFilter ? `#${selectedTagFilter}` : '标签'}</span>
+            </button>
+            <button
+              type="button"
+              aria-label="新建脑图卡片"
+              onClick={() => onAddChildNode(selectedNodeId)}
+              className="inline-flex min-h-[36px] items-center gap-1 rounded-xl bg-[#0A84FF] px-2 text-[11px] font-medium text-white hover:bg-[#0070E0] whitespace-nowrap shrink-0"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>新卡片</span>
+            </button>
+          </div>
+
+          {/* Tag Filter Dropdown anchored above floating capsule */}
+          {tagMenuOpen && (
+            <div
+              data-testid="tag-filter-menu"
+              className="pointer-events-auto absolute bottom-12 right-0 z-40 min-w-[160px] rounded-xl border border-white/15 bg-[#25282E] p-1.5 shadow-2xl space-y-1"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  onSelectTagFilter(null);
+                  setTagMenuOpen(false);
+                }}
+                className={`w-full rounded-lg px-2.5 py-1.5 text-left text-xs ${
+                  selectedTagFilter === null
+                    ? 'bg-[#0A84FF]/20 text-[#ECEEF2] font-medium'
+                    : 'text-[#9CA3AF] hover:bg-white/10'
+                }`}
+              >
+                全部显示
+              </button>
+              {availableTags.map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  onClick={() => {
+                    onSelectTagFilter(selectedTagFilter === tag ? null : tag);
+                    setTagMenuOpen(false);
+                  }}
+                  className={`w-full rounded-lg px-2.5 py-1.5 text-left text-xs ${
+                    selectedTagFilter === tag
+                      ? 'bg-[#0A84FF] text-white font-medium'
+                      : 'text-[#ECEEF2] hover:bg-white/10'
+                  }`}
+                >
+                  #{tag}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     </section>
   );
