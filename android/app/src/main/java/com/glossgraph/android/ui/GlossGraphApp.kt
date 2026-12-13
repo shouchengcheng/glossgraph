@@ -4,6 +4,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -12,8 +13,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AccountTree
@@ -30,22 +35,30 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.glossgraph.android.DocumentPageRenderState
 import com.glossgraph.android.GlossTab
 import com.glossgraph.android.GlossUiState
 import com.glossgraph.android.GlossViewModel
 import com.glossgraph.android.core.AnchorPayload
 import com.glossgraph.android.core.AnnotationColor
 import com.glossgraph.android.core.Card
+import com.glossgraph.android.core.Document
+import com.glossgraph.android.core.DocumentFormat
 import com.glossgraph.android.core.NormRect
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 import com.glossgraph.android.ui.document.EditableRegionBox
+import com.glossgraph.android.ui.document.ReaderViewportRules
 import com.glossgraph.android.ui.document.RegionBoxOverlay
 import com.glossgraph.android.ui.theme.GlossColors
 import com.glossgraph.android.ui.workspace.DesktopSplitWorkspace
@@ -445,12 +458,45 @@ private fun ReaderTabView(
     suspendPdfRerender: Boolean = false
 ) {
     val doc = state.activeDocument
-    var cropMode by remember { mutableStateOf(false) }
-    var pageSize by remember { mutableStateOf(IntSize.Zero) }
-    var dragStart by remember { mutableStateOf<Offset?>(null) }
-    var dragCurrent by remember { mutableStateOf<Offset?>(null) }
-    @Suppress("UNUSED_VARIABLE")
-    val pdfRerenderFrozen = suspendPdfRerender
+    var cropMode by remember(doc?.id) { mutableStateOf(false) }
+    var viewportWidthPx by remember { mutableIntStateOf(0) }
+    var stableRenderWidthPx by remember { mutableIntStateOf(0) }
+    val pageListState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+
+    LaunchedEffect(viewportWidthPx, suspendPdfRerender) {
+        val resolved = ReaderViewportRules.resolveStableRenderWidthPx(
+            currentStableWidthPx = stableRenderWidthPx,
+            measuredWidthPx = viewportWidthPx,
+            suspendPdfRerender = suspendPdfRerender
+        )
+        if (resolved != stableRenderWidthPx) {
+            stableRenderWidthPx = resolved
+        }
+    }
+
+    LaunchedEffect(doc?.id) {
+        if (doc != null) {
+            val targetIdx = state.currentPageIdx.coerceIn(0, maxOf(0, doc.pageCount - 1))
+            pageListState.scrollToItem(targetIdx)
+        }
+    }
+
+    LaunchedEffect(state.jumpRequestSeq, doc?.id) {
+        if (doc != null && state.jumpRequestSeq > 0) {
+            val targetIdx = state.currentPageIdx.coerceIn(0, maxOf(0, doc.pageCount - 1))
+            pageListState.animateScrollToItem(targetIdx)
+        }
+    }
+
+    LaunchedEffect(pageListState, doc?.id) {
+        if (doc == null || doc.format != DocumentFormat.Pdf) return@LaunchedEffect
+        snapshotFlow { pageListState.firstVisibleItemIndex }
+            .distinctUntilChanged()
+            .collect { visibleIdx ->
+                viewModel.setCurrentPage(visibleIdx)
+            }
+    }
 
     Column(
         modifier = Modifier
@@ -460,10 +506,15 @@ private fun ReaderTabView(
     ) {
         if (doc == null) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("请从文档库选择或导入 PDF / Markdown / TXT / 图片 / EPUB 文档。", color = GlossColors.TextSecondary)
+                Text(
+                    "请从文档库选择或导入 PDF / Markdown / TXT / 图片 / EPUB 文档。",
+                    color = GlossColors.TextSecondary
+                )
             }
         } else {
-            // Compact pure-region capture toolbar (touch targets >= 48dp)
+            val totalPages = maxOf(1, doc.pageCount)
+
+            // Compact pure-region capture & page navigation toolbar (touch targets >= 48dp)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -473,10 +524,52 @@ private fun ReaderTabView(
                     selected = cropMode,
                     onClick = { cropMode = !cropMode },
                     leadingIcon = { Icon(Icons.Default.Crop, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                    label = { Text(if (cropMode) "拖拽框选区域中" else "框选区域截图") },
+                    label = { Text(if (cropMode) "拖拽框选中" else "框选截图", fontSize = 12.sp) },
                     modifier = Modifier.heightIn(min = 48.dp)
                 )
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+
+                if (doc.format == DocumentFormat.Pdf && totalPages > 1) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = {
+                                val prev = (state.currentPageIdx - 1).coerceAtLeast(0)
+                                viewModel.setCurrentPage(prev)
+                                coroutineScope.launch { pageListState.animateScrollToItem(prev) }
+                            },
+                            enabled = state.currentPageIdx > 0
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "上一页",
+                                tint = GlossColors.TextPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Text(
+                            text = "${state.currentPageIdx + 1} / $totalPages",
+                            color = GlossColors.TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        IconButton(
+                            onClick = {
+                                val next = (state.currentPageIdx + 1).coerceAtMost(totalPages - 1)
+                                viewModel.setCurrentPage(next)
+                                coroutineScope.launch { pageListState.animateScrollToItem(next) }
+                            },
+                            enabled = state.currentPageIdx < totalPages - 1
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowForward,
+                                contentDescription = "下一页",
+                                tint = GlossColors.TextPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     items(AnnotationColor.entries) { color ->
                         FilterChip(
                             selected = state.activeRegionColor == color,
@@ -488,173 +581,491 @@ private fun ReaderTabView(
                 }
             }
 
-            Surface(
-                color = GlossColors.PaperBg,
-                shape = RoundedCornerShape(12.dp),
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .onSizeChanged { pageSize = it }
-                    .pointerInput(cropMode, pageSize, state.activeRegionColor, doc.id) {
-                        if (!cropMode) return@pointerInput
-                        detectDragGestures(
-                            onDragStart = { offset ->
-                                dragStart = offset
-                                dragCurrent = offset
-                            },
-                            onDrag = { change, _ ->
-                                change.consume()
-                                dragCurrent = change.position
-                            },
-                            onDragCancel = {
-                                dragStart = null
-                                dragCurrent = null
-                            },
-                            onDragEnd = {
-                                val s = dragStart
-                                val e = dragCurrent
-                                dragStart = null
-                                dragCurrent = null
-                                if (s != null && e != null && pageSize.width > 0 && pageSize.height > 0) {
-                                    val minX = (minOf(s.x, e.x) / pageSize.width).coerceIn(0f, 1f)
-                                    val minY = (minOf(s.y, e.y) / pageSize.height).coerceIn(0f, 1f)
-                                    val maxX = (maxOf(s.x, e.x) / pageSize.width).coerceIn(0f, 1f)
-                                    val maxY = (maxOf(s.y, e.y) / pageSize.height).coerceIn(0f, 1f)
-                                    val w = maxX - minX
-                                    val h = maxY - minY
-                                    if (w >= 0.04f && h >= 0.03f) {
+                    .onSizeChanged { size ->
+                        if (size.width > 0) {
+                            viewportWidthPx = size.width
+                            val resolved = ReaderViewportRules.resolveStableRenderWidthPx(
+                                currentStableWidthPx = stableRenderWidthPx,
+                                measuredWidthPx = size.width,
+                                suspendPdfRerender = suspendPdfRerender
+                            )
+                            if (resolved != stableRenderWidthPx) {
+                                stableRenderWidthPx = resolved
+                            }
+                        }
+                    }
+            ) {
+                when (doc.format) {
+                    DocumentFormat.Pdf -> {
+                        LazyColumn(
+                            state = pageListState,
+                            userScrollEnabled = !cropMode,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            contentPadding = PaddingValues(bottom = 24.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            items(
+                                count = totalPages,
+                                key = { pageIdx -> "${doc.id}:$pageIdx" }
+                            ) { pageIdx ->
+                                ReaderPdfPageCard(
+                                    doc = doc,
+                                    pageIdx = pageIdx,
+                                    totalPages = totalPages,
+                                    renderWidthPx = stableRenderWidthPx,
+                                    cropMode = cropMode,
+                                    state = state,
+                                    viewModel = viewModel,
+                                    onFinishCrop = { normRect ->
                                         viewModel.createRegionExcerptFromReader(
-                                            normRect = NormRect(minX, minY, w, h),
+                                            normRect = normRect,
+                                            pageIdx = pageIdx,
                                             color = state.activeRegionColor
                                         )
                                         cropMode = false
                                     }
-                                }
-                            }
-                        )
-                    }
-            ) {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    Column(
-                        modifier = Modifier.padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(
-                            text = doc.title,
-                            color = androidx.compose.ui.graphics.Color(0xFF111827),
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "${doc.format.badgeLabel} · 第 ${state.currentPageIdx + 1} / ${maxOf(1, doc.pageCount)} 页",
-                            color = androidx.compose.ui.graphics.Color(0xFF6B7280),
-                            fontSize = 12.sp
-                        )
-                        HorizontalDivider()
-                        val docAnchors = remember(state.snapshot.anchors, doc.id) {
-                            state.snapshot.anchors.values
-                                .filter { it.docId == doc.id }
-                                .sortedWith(compareBy({ it.pageIdx }, { it.createdAtMs }))
-                        }
-                        val listState = rememberLazyListState()
-                        LaunchedEffect(state.jumpRequestSeq, state.focusedAnchorId, doc.id) {
-                            val targetId = state.focusedAnchorId ?: return@LaunchedEffect
-                            val idx = docAnchors.indexOfFirst { it.id == targetId }
-                            if (idx >= 0) {
-                                listState.animateScrollToItem(idx)
-                            }
-                        }
-                        LazyColumn(
-                            state = listState,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            items(docAnchors, key = { it.id }) { anchor ->
-                                val card = state.snapshot.cards.values.firstOrNull { anchor.id in it.allAnchorIds() }
-                                val isFocused = anchor.id == state.focusedAnchorId
-                                Surface(
-                                    color = (card?.color ?: AnnotationColor.Blue).let { GlossColors.annotationFill(it) },
-                                    shape = RoundedCornerShape(8.dp),
-                                    border = BorderStroke(
-                                        width = if (isFocused) 2.dp else 1.dp,
-                                        color = if (isFocused) GlossColors.Accent else GlossColors.annotationStroke(card?.color ?: AnnotationColor.Blue)
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .clickable { card?.let { viewModel.openCardSheet(it.id) } }
-                                ) {
-                                    Column(modifier = Modifier.padding(12.dp)) {
-                                        Text(
-                                            text = card?.displayLabel().orEmpty().ifBlank { "区域截图锚点" },
-                                            color = androidx.compose.ui.graphics.Color(0xFF111827),
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontSize = 14.sp
-                                        )
-                                        if (!card?.excerptText.isNullOrBlank()) {
-                                            Text(
-                                                text = card!!.excerptText,
-                                                color = androidx.compose.ui.graphics.Color(0xFF374151),
-                                                fontSize = 13.sp
-                                            )
-                                        }
-                                        Text(
-                                            text = "区域截图 · 第 ${anchor.pageIdx + 1} 页",
-                                            color = androidx.compose.ui.graphics.Color(0xFF4B5563),
-                                            fontSize = 11.sp
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Existing region boxes overlay: tap to select, drag 4 corners (>=48dp) to resize,
-                    // drag interior to move, with strict Z-Order: Corner > Body > Document Scroll
-                    val editableBoxes = remember(state.snapshot.anchors, state.snapshot.cards, doc.id, state.currentPageIdx) {
-                        state.snapshot.anchors.values
-                            .filter { it.docId == doc.id && it.pageIdx == state.currentPageIdx }
-                            .mapNotNull { anchor ->
-                                val region = anchor.payload as? AnchorPayload.Region ?: return@mapNotNull null
-                                val boundCard = state.snapshot.cards.values.firstOrNull { anchor.id in it.allAnchorIds() }
-                                    ?: return@mapNotNull null
-                                EditableRegionBox(
-                                    anchorId = anchor.id,
-                                    cardId = boundCard.id,
-                                    normRect = region.normRect,
-                                    color = region.color ?: boundCard.color ?: AnnotationColor.Blue
                                 )
                             }
-                    }
-                    RegionBoxOverlay(
-                        boxes = editableBoxes,
-                        selectedAnchorId = state.selectedRegionAnchorId,
-                        enabled = !cropMode,
-                        onSelectBox = viewModel::selectRegionBox,
-                        onLiveAdjust = viewModel::onLiveRegionBoxAdjust,
-                        onCommitAdjust = viewModel::commitRegionBoxAdjustment
-                    )
-
-                    // Active drag selection overlay for creating a new region card
-                    val s = dragStart
-                    val e = dragCurrent
-                    if (cropMode && s != null && e != null) {
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val left = minOf(s.x, e.x)
-                            val top = minOf(s.y, e.y)
-                            val rectSize = Size(kotlin.math.abs(e.x - s.x), kotlin.math.abs(e.y - s.y))
-                            drawRect(
-                                color = GlossColors.Accent.copy(alpha = 0.22f),
-                                topLeft = Offset(left, top),
-                                size = rectSize
-                            )
-                            drawRect(
-                                color = GlossColors.Accent,
-                                topLeft = Offset(left, top),
-                                size = rectSize,
-                                style = Stroke(width = 3f)
-                            )
                         }
                     }
+
+                    DocumentFormat.Image -> {
+                        ReaderPdfPageCard(
+                            doc = doc,
+                            pageIdx = 0,
+                            totalPages = 1,
+                            renderWidthPx = stableRenderWidthPx,
+                            cropMode = cropMode,
+                            state = state,
+                            viewModel = viewModel,
+                            onFinishCrop = { normRect ->
+                                viewModel.createRegionExcerptFromReader(
+                                    normRect = normRect,
+                                    pageIdx = 0,
+                                    color = state.activeRegionColor
+                                )
+                                cropMode = false
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+
+                    DocumentFormat.Markdown,
+                    DocumentFormat.PlainText,
+                    DocumentFormat.Epub -> {
+                        ReaderTextDocumentCard(
+                            doc = doc,
+                            cropMode = cropMode,
+                            state = state,
+                            viewModel = viewModel,
+                            onFinishCrop = { normRect ->
+                                viewModel.createRegionExcerptFromReader(
+                                    normRect = normRect,
+                                    pageIdx = 0,
+                                    color = state.activeRegionColor
+                                )
+                                cropMode = false
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReaderPdfPageCard(
+    doc: Document,
+    pageIdx: Int,
+    totalPages: Int,
+    renderWidthPx: Int,
+    cropMode: Boolean,
+    state: GlossUiState,
+    viewModel: GlossViewModel,
+    onFinishCrop: (NormRect) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var pageSize by remember(doc.id, pageIdx) { mutableStateOf(IntSize.Zero) }
+    var dragStart by remember(doc.id, pageIdx, cropMode) { mutableStateOf<Offset?>(null) }
+    var dragCurrent by remember(doc.id, pageIdx, cropMode) { mutableStateOf<Offset?>(null) }
+    var retryNonce by remember(doc.id, pageIdx) { mutableIntStateOf(0) }
+
+    val pageRenderState by produceState<DocumentPageRenderState?>(
+        null,
+        doc.id,
+        doc.filePath,
+        pageIdx,
+        renderWidthPx,
+        retryNonce
+    ) {
+        if (renderWidthPx <= 0) {
+            value = null
+            return@produceState
+        }
+        value = null
+        value = viewModel.renderDocumentPage(
+            doc = doc,
+            pageIdx = pageIdx,
+            targetWidthPx = renderWidthPx
+        )
+    }
+    val readyState = pageRenderState as? DocumentPageRenderState.Ready
+    val errorState = pageRenderState as? DocumentPageRenderState.Error
+    val isLoading = pageRenderState == null
+
+    val editableBoxes = remember(state.snapshot.anchors, state.snapshot.cards, doc.id, pageIdx) {
+        state.snapshot.anchors.values
+            .filter { it.docId == doc.id && it.pageIdx == pageIdx }
+            .mapNotNull { anchor ->
+                val region = anchor.payload as? AnchorPayload.Region ?: return@mapNotNull null
+                val boundCard = state.snapshot.cards.values.firstOrNull { anchor.id in it.allAnchorIds() }
+                    ?: return@mapNotNull null
+                EditableRegionBox(
+                    anchorId = anchor.id,
+                    cardId = boundCard.id,
+                    normRect = region.normRect,
+                    color = region.color ?: boundCard.color ?: AnnotationColor.Blue
+                )
+            }
+    }
+
+    Surface(
+        color = GlossColors.PaperBg,
+        shape = RoundedCornerShape(10.dp),
+        shadowElevation = 2.dp,
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .onSizeChanged { pageSize = it }
+                .pointerInput(cropMode, pageSize, doc.id, pageIdx) {
+                    if (!cropMode) return@pointerInput
+                    detectDragGestures(
+                        onDragStart = { offset ->
+                            dragStart = offset
+                            dragCurrent = offset
+                        },
+                        onDrag = { change, _ ->
+                            change.consume()
+                            dragCurrent = change.position
+                        },
+                        onDragCancel = {
+                            dragStart = null
+                            dragCurrent = null
+                        },
+                        onDragEnd = {
+                            val s = dragStart
+                            val e = dragCurrent
+                            dragStart = null
+                            dragCurrent = null
+                            if (s != null && e != null && pageSize.width > 0 && pageSize.height > 0) {
+                                val minX = (minOf(s.x, e.x) / pageSize.width).coerceIn(0f, 1f)
+                                val minY = (minOf(s.y, e.y) / pageSize.height).coerceIn(0f, 1f)
+                                val maxX = (maxOf(s.x, e.x) / pageSize.width).coerceIn(0f, 1f)
+                                val maxY = (maxOf(s.y, e.y) / pageSize.height).coerceIn(0f, 1f)
+                                val w = maxX - minX
+                                val h = maxY - minY
+                                if (w >= 0.04f && h >= 0.03f) {
+                                    onFinishCrop(NormRect(minX, minY, w, h))
+                                }
+                            }
+                        }
+                    )
+                }
+        ) {
+            if (readyState != null) {
+                val pageBitmap = readyState.bitmap
+                val bitmapAspect = (pageBitmap.width.toFloat() / pageBitmap.height.coerceAtLeast(1).toFloat())
+                    .coerceIn(0.25f, 4.0f)
+                Image(
+                    bitmap = pageBitmap,
+                    contentDescription = "${doc.title} 第 ${pageIdx + 1} 页",
+                    contentScale = ContentScale.FillWidth,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(bitmapAspect)
+                )
+            } else if (isLoading) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(0.707f)
+                        .background(GlossColors.PaperBg)
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = GlossColors.Accent,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(28.dp)
+                        )
+                        Text(
+                            text = if (renderWidthPx <= 0) {
+                                "正在测量文档视口…"
+                            } else {
+                                "正在渲染第 ${pageIdx + 1} / $totalPages 页…"
+                            },
+                            color = Color(0xFF6B7280),
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            } else {
+                // Fallback paper view for built-in demo doc or explicit error diagnostics
+                val pageAnchors = remember(state.snapshot.anchors, doc.id, pageIdx) {
+                    state.snapshot.anchors.values
+                        .filter { it.docId == doc.id && it.pageIdx == pageIdx }
+                        .sortedBy { it.createdAtMs }
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 360.dp)
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = doc.title,
+                        color = Color(0xFF111827),
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "${doc.format.badgeLabel} · 第 ${pageIdx + 1} / $totalPages 页",
+                        color = Color(0xFF6B7280),
+                        fontSize = 12.sp
+                    )
+                    HorizontalDivider()
+                    if (doc.id.startsWith("doc-demo-")) {
+                        Text(
+                            text = "示例文档页：点击右上角或文档库「导入文档」可加载本机真实 PDF 并实时渲染每一页。",
+                            color = Color(0xFF4B5563),
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp
+                        )
+                    } else {
+                        Text(
+                            text = errorState?.reason ?: "无法渲染该 PDF 页面，请重新导入该文档。",
+                            color = Color(0xFFB91C1C),
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp
+                        )
+                        OutlinedButton(
+                            onClick = { retryNonce++ },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text("重试渲染第 ${pageIdx + 1} 页")
+                        }
+                    }
+                    pageAnchors.forEach { anchor ->
+                        val card = state.snapshot.cards.values.firstOrNull { anchor.id in it.allAnchorIds() }
+                        val isFocused = anchor.id == state.focusedAnchorId
+                        Surface(
+                            color = GlossColors.annotationFill(card?.color ?: AnnotationColor.Blue),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(
+                                width = if (isFocused) 2.dp else 1.dp,
+                                color = if (isFocused) GlossColors.Accent else GlossColors.annotationStroke(card?.color ?: AnnotationColor.Blue)
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .clickable { card?.let { viewModel.openCardSheet(it.id) } }
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    text = card?.displayLabel().orEmpty().ifBlank { "区域截图锚点" },
+                                    color = Color(0xFF111827),
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp
+                                )
+                                if (!card?.excerptText.isNullOrBlank()) {
+                                    Text(
+                                        text = card!!.excerptText,
+                                        color = Color(0xFF374151),
+                                        fontSize = 13.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Existing region boxes overlay aligned directly to this PDF page
+            if (editableBoxes.isNotEmpty()) {
+                RegionBoxOverlay(
+                    boxes = editableBoxes,
+                    selectedAnchorId = state.selectedRegionAnchorId,
+                    enabled = !cropMode,
+                    onSelectBox = viewModel::selectRegionBox,
+                    onLiveAdjust = viewModel::onLiveRegionBoxAdjust,
+                    onCommitAdjust = viewModel::commitRegionBoxAdjustment,
+                    modifier = Modifier.matchParentSize()
+                )
+            }
+
+            // Active drag selection rectangle for creating a new region card on this page
+            val s = dragStart
+            val e = dragCurrent
+            if (cropMode && s != null && e != null) {
+                Canvas(modifier = Modifier.matchParentSize()) {
+                    val left = minOf(s.x, e.x)
+                    val top = minOf(s.y, e.y)
+                    val rectSize = Size(kotlin.math.abs(e.x - s.x), kotlin.math.abs(e.y - s.y))
+                    drawRect(
+                        color = GlossColors.Accent.copy(alpha = 0.22f),
+                        topLeft = Offset(left, top),
+                        size = rectSize
+                    )
+                    drawRect(
+                        color = GlossColors.Accent,
+                        topLeft = Offset(left, top),
+                        size = rectSize,
+                        style = Stroke(width = 3f)
+                    )
+                }
+            }
+
+            // Subtle page index badge
+            Surface(
+                color = Color(0xAA16171A),
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(8.dp)
+            ) {
+                Text(
+                    text = "P${pageIdx + 1}",
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReaderTextDocumentCard(
+    doc: Document,
+    cropMode: Boolean,
+    state: GlossUiState,
+    viewModel: GlossViewModel,
+    onFinishCrop: (NormRect) -> Unit
+) {
+    var pageSize by remember(doc.id) { mutableStateOf(IntSize.Zero) }
+    var dragStart by remember(doc.id, cropMode) { mutableStateOf<Offset?>(null) }
+    var dragCurrent by remember(doc.id, cropMode) { mutableStateOf<Offset?>(null) }
+
+    val textState by produceState<Pair<Boolean, String?>>(
+        initialValue = true to null,
+        key1 = doc.id,
+        key2 = doc.filePath
+    ) {
+        value = false to viewModel.loadDocumentText(doc)
+    }
+    val (isLoading, rawText) = textState
+
+    Surface(
+        color = GlossColors.PaperBg,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged { pageSize = it }
+            .pointerInput(cropMode, pageSize, doc.id) {
+                if (!cropMode) return@pointerInput
+                detectDragGestures(
+                    onDragStart = { offset ->
+                        dragStart = offset
+                        dragCurrent = offset
+                    },
+                    onDrag = { change, _ ->
+                        change.consume()
+                        dragCurrent = change.position
+                    },
+                    onDragCancel = {
+                        dragStart = null
+                        dragCurrent = null
+                    },
+                    onDragEnd = {
+                        val s = dragStart
+                        val e = dragCurrent
+                        dragStart = null
+                        dragCurrent = null
+                        if (s != null && e != null && pageSize.width > 0 && pageSize.height > 0) {
+                            val minX = (minOf(s.x, e.x) / pageSize.width).coerceIn(0f, 1f)
+                            val minY = (minOf(s.y, e.y) / pageSize.height).coerceIn(0f, 1f)
+                            val maxX = (maxOf(s.x, e.x) / pageSize.width).coerceIn(0f, 1f)
+                            val maxY = (maxOf(s.y, e.y) / pageSize.height).coerceIn(0f, 1f)
+                            val w = maxX - minX
+                            val h = maxY - minY
+                            if (w >= 0.04f && h >= 0.03f) {
+                                onFinishCrop(NormRect(minX, minY, w, h))
+                            }
+                        }
+                    }
+                )
+            }
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState(), enabled = !cropMode)
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = doc.title,
+                    color = Color(0xFF111827),
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                HorizontalDivider()
+                when {
+                    isLoading -> Text("正在读取文档内容…", color = Color(0xFF6B7280), fontSize = 13.sp)
+                    !rawText.isNullOrBlank() -> Text(
+                        text = rawText,
+                        color = Color(0xFF1F2937),
+                        fontSize = 14.sp,
+                        lineHeight = 22.sp
+                    )
+                    else -> Text(
+                        text = "未读取到可显示的文本内容。",
+                        color = Color(0xFF6B7280),
+                        fontSize = 13.sp
+                    )
+                }
+            }
+
+            val s = dragStart
+            val e = dragCurrent
+            if (cropMode && s != null && e != null) {
+                Canvas(modifier = Modifier.matchParentSize()) {
+                    val left = minOf(s.x, e.x)
+                    val top = minOf(s.y, e.y)
+                    val rectSize = Size(kotlin.math.abs(e.x - s.x), kotlin.math.abs(e.y - s.y))
+                    drawRect(
+                        color = GlossColors.Accent.copy(alpha = 0.22f),
+                        topLeft = Offset(left, top),
+                        size = rectSize
+                    )
+                    drawRect(
+                        color = GlossColors.Accent,
+                        topLeft = Offset(left, top),
+                        size = rectSize,
+                        style = Stroke(width = 3f)
+                    )
                 }
             }
         }

@@ -196,6 +196,11 @@ class ForestLayoutAndEngineTest {
             paths.ensureDirectories()
             assertEquals(java.io.File(java.io.File(tempRoot, ".glossgraph"), "glossgraph.db"), paths.dbFile)
             assertTrue(paths.assetsDir.exists())
+            assertTrue(paths.documentsDir.exists())
+            assertEquals(
+                java.io.File(paths.documentsDir, "doc_abc_1.pdf"),
+                paths.documentFile("doc/abc:1", "PDF")
+            )
 
             val blobFallback = java.io.File(paths.blobsDir, "hash-a.png")
             paths.blobsDir.mkdirs()

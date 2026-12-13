@@ -1,6 +1,7 @@
 package com.glossgraph.android
 
 import android.app.Application
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -8,6 +9,7 @@ import android.graphics.Paint
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.OpenableColumns
+import android.util.Log
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
@@ -19,12 +21,16 @@ import com.glossgraph.android.data.RegionPersistRequest
 import com.glossgraph.android.data.VaultPaths
 import com.glossgraph.android.data.WorkspaceRepository
 import com.glossgraph.android.doc.AndroidPdfRendererPool
+import com.glossgraph.android.doc.DocumentImportHelper
+import com.glossgraph.android.doc.LocalFileCopyResult
+import com.glossgraph.android.doc.PdfRenderResult
 import com.glossgraph.android.graph.*
 import com.glossgraph.android.ui.mindmap.RegionBitmapTextureCache
 import com.glossgraph.android.ui.workspace.InspectorTab
 import com.glossgraph.android.ui.workspace.WorkspaceLayoutMode
 import com.glossgraph.android.ui.workspace.WorkspaceLayoutRules
 import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
@@ -75,6 +81,17 @@ data class UndoSnackbarEvent(
     val message: String,
     val undoable: Boolean = true
 )
+
+sealed interface DocumentPageRenderState {
+    data class Ready(
+        val bitmap: ImageBitmap,
+        val widthPx: Int,
+        val heightPx: Int,
+        val durationMs: Long
+    ) : DocumentPageRenderState
+
+    data class Error(val reason: String) : DocumentPageRenderState
+}
 
 data class GlossUiState(
     val snapshot: WorkspaceSnapshot = WorkspaceSnapshot(),
@@ -155,6 +172,7 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         assetStore.shutdown()
+        rendererPool.close()
         textureCache.evictAll()
         cachedPageImageByKey.clear()
     }
@@ -332,6 +350,13 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openDocument(docId: String) {
         if (!engine.snapshot.documents.containsKey(docId)) return
+        val prevActiveId = _uiState.value.activeDocId
+        if (prevActiveId != null && prevActiveId != docId) {
+            evictUiPageCacheForDocument(prevActiveId)
+            viewModelScope.launch {
+                rendererPool.evictAndReleaseDocument(prevActiveId)
+            }
+        }
         val curOpen = _uiState.value.openDocIds
         val nextOpen = if (docId in curOpen) curOpen else curOpen + docId
         val nextLayout = if (_uiState.value.layoutMode == WorkspaceLayoutMode.MindMapOnly) {
@@ -349,15 +374,22 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    private fun evictUiPageCacheForDocument(docId: String) {
+        val prefix = "$docId:"
+        cachedPageImageByKey.keys.filter { it.startsWith(prefix) }.forEach {
+            cachedPageImageByKey.remove(it)
+        }
+    }
+
     /**
      * Closes an open document tab and immediately evicts its cached PDF page bitmaps
      * from memory so closed tabs do not retain large GPU/heap textures.
      */
     fun closeDocumentTab(docId: String) {
         rendererPool.evictDocument(docId)
-        val prefix = "$docId:"
-        cachedPageImageByKey.keys.filter { it.startsWith(prefix) }.forEach {
-            cachedPageImageByKey.remove(it)
+        evictUiPageCacheForDocument(docId)
+        viewModelScope.launch {
+            rendererPool.evictAndReleaseDocument(docId)
         }
         val nextOpen = _uiState.value.openDocIds.filterNot { it == docId }
         val nextActive = if (_uiState.value.activeDocId == docId) {
@@ -390,55 +422,204 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
 
     fun countCardsForDocument(docId: String): Int = engine.getCardsBoundToDocument(docId).size
 
+    fun setCurrentPage(pageIdx: Int) {
+        val doc = _uiState.value.activeDocument ?: return
+        val clamped = pageIdx.coerceIn(0, maxOf(0, doc.pageCount - 1))
+        if (clamped != _uiState.value.currentPageIdx) {
+            publish(currentPageIdx = clamped)
+        }
+    }
+
+    suspend fun renderDocumentPage(
+        doc: Document,
+        pageIdx: Int,
+        targetWidthPx: Int
+    ): DocumentPageRenderState {
+        val result = when (doc.format) {
+            DocumentFormat.Pdf -> rendererPool.renderPageResult(
+                docId = doc.id,
+                filePath = doc.filePath,
+                pageIndex = pageIdx,
+                targetWidthPx = targetWidthPx
+            )
+            DocumentFormat.Image -> rendererPool.loadImageResult(
+                docId = doc.id,
+                filePath = doc.filePath,
+                targetWidthPx = targetWidthPx
+            )
+            else -> PdfRenderResult.Failure("当前文档格式（${doc.format.badgeLabel}）不支持位图页面渲染")
+        }
+        return when (result) {
+            is PdfRenderResult.Success -> {
+                val imageBitmap = result.bitmap.asImageBitmap()
+                cachedPageImageByKey["${doc.id}:$pageIdx"] = imageBitmap
+                DocumentPageRenderState.Ready(
+                    bitmap = imageBitmap,
+                    widthPx = result.widthPx,
+                    heightPx = result.heightPx,
+                    durationMs = result.durationMs
+                )
+            }
+            is PdfRenderResult.Failure -> DocumentPageRenderState.Error(result.reason)
+        }
+    }
+
+    suspend fun loadDocumentText(doc: Document): String? =
+        rendererPool.loadTextFromPath(doc.filePath)
+
+    private sealed interface PreparedImportOutcome {
+        data class Success(val document: Document, val localFile: File, val copiedBytes: Long) : PreparedImportOutcome
+        data class Failure(val errorMessage: String) : PreparedImportOutcome
+    }
+
     fun importDocumentFromUri(uri: Uri) {
-        val resolver = getApplication<Application>().contentResolver
-        var displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "未命名文档.pdf"
-        var fileSize = 0L
+        val app = getApplication<Application>()
+        val resolver = app.contentResolver
         runCatching {
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
-                ?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                        if (nameIdx >= 0) cursor.getString(nameIdx)?.let { displayName = it }
-                        if (sizeIdx >= 0) fileSize = cursor.getLong(sizeIdx)
+            resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                var displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "未命名文档.pdf"
+                runCatching {
+                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                        ?.use { cursor ->
+                            if (cursor.moveToFirst()) {
+                                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                if (nameIdx >= 0) cursor.getString(nameIdx)?.let { displayName = it }
+                            }
+                        }
+                }
+
+                val mimeType = runCatching { resolver.getType(uri) }.getOrNull().orEmpty().lowercase()
+                val extFromName = displayName.substringAfterLast('.', "").takeIf { displayName.contains('.') }.orEmpty()
+                val format = DocumentFormat.fromExtension(extFromName) ?: when {
+                    mimeType.contains("pdf") -> DocumentFormat.Pdf
+                    mimeType.startsWith("image/") -> DocumentFormat.Image
+                    mimeType.contains("markdown") -> DocumentFormat.Markdown
+                    mimeType.startsWith("text/") -> DocumentFormat.PlainText
+                    mimeType.contains("epub") -> DocumentFormat.Epub
+                    else -> DocumentFormat.Pdf
+                }
+                val resolvedExt = extFromName.ifBlank {
+                    when (format) {
+                        DocumentFormat.Pdf -> "pdf"
+                        DocumentFormat.Image -> mimeType.substringAfter('/', "png").substringBefore(';')
+                        DocumentFormat.Markdown -> "md"
+                        DocumentFormat.PlainText -> "txt"
+                        DocumentFormat.Epub -> "epub"
                     }
                 }
+                val title = displayName.substringBeforeLast('.').ifBlank { displayName }
+                val now = System.currentTimeMillis()
+                val docId = "doc-${UUID.randomUUID()}"
+
+                vaultPaths.ensureDirectories()
+                val localFile = vaultPaths.documentFile(docId, resolvedExt)
+                val copyResult = DocumentImportHelper.copyStreamToLocalFile(
+                    openStream = { resolver.openInputStream(uri) },
+                    targetFile = localFile
+                )
+                if (copyResult is LocalFileCopyResult.Failure) {
+                    Log.e(LOG_TAG, "importDocument copy failed: uri=$uri reason=${copyResult.reason}", copyResult.cause)
+                    return@withContext PreparedImportOutcome.Failure(copyResult.reason)
+                }
+                val copied = copyResult as LocalFileCopyResult.Success
+                Log.i(
+                    LOG_TAG,
+                    "importDocument copied local file: docId=$docId title=$title format=$format " +
+                        "bytes=${copied.byteCount} path=${copied.file.absolutePath}"
+                )
+
+                var pageCount = 1
+                if (format == DocumentFormat.Pdf) {
+                    val inspect = rendererPool.inspectPdf(copied.file.absolutePath)
+                    if (inspect.errorMessage != null || inspect.pageCount <= 0) {
+                        runCatching { copied.file.delete() }
+                        val reason = inspect.errorMessage ?: "PDF 文档页数为 0，无法渲染"
+                        Log.e(LOG_TAG, "importDocument PDF inspect failed: docId=$docId reason=$reason")
+                        return@withContext PreparedImportOutcome.Failure(reason)
+                    }
+                    pageCount = inspect.pageCount
+                    Log.i(
+                        LOG_TAG,
+                        "importDocument PDF ready: docId=$docId bytes=${copied.byteCount} pageCount=$pageCount"
+                    )
+                }
+
+                PreparedImportOutcome.Success(
+                    document = Document(
+                        id = docId,
+                        title = title,
+                        filePath = copied.file.absolutePath,
+                        relativePath = displayName,
+                        format = format,
+                        pageCount = pageCount,
+                        fingerprint = DocumentFingerprint(copied.byteCount, "import-$now"),
+                        createdAtMs = now
+                    ),
+                    localFile = copied.file,
+                    copiedBytes = copied.byteCount
+                )
+            }
+
+            if (outcome is PreparedImportOutcome.Failure) {
+                publish(errorMessage = outcome.errorMessage)
+                return@launch
+            }
+            val success = outcome as PreparedImportOutcome.Success
+            val doc = success.document
+
+            // Register and immediately persist to `.glossgraph/glossgraph.db` before activating
+            persistJob?.cancel()
+            engine.registerDocument(doc)
+            val persistError = withContext(Dispatchers.IO) {
+                runCatching { repository.saveSnapshot(engine.snapshot) }.exceptionOrNull()
+            }
+            if (persistError != null) {
+                engine.deleteDocument(doc.id, keepCards = true)
+                withContext(Dispatchers.IO) { runCatching { success.localFile.delete() } }
+                val reason = "文档元数据写入数据库失败：${persistError.message ?: persistError.javaClass.simpleName}"
+                Log.e(LOG_TAG, "importDocument DB persist failed: docId=${doc.id}", persistError)
+                publish(errorMessage = reason)
+                return@launch
+            }
+
+            // Evict previous document page caches and native PdfRenderer handle before activating new doc
+            cachedPageImageByKey.clear()
+            rendererPool.clearAllAndRelease()
+
+            val nextOpen = (_uiState.value.openDocIds + doc.id).distinct()
+            val nextLayout = if (_uiState.value.layoutMode == WorkspaceLayoutMode.MindMapOnly) {
+                WorkspaceLayoutMode.Split
+            } else {
+                _uiState.value.layoutMode
+            }
+            publish(
+                activeTab = GlossTab.Reader,
+                layoutMode = nextLayout,
+                openDocIds = nextOpen,
+                activeDocId = doc.id,
+                currentPageIdx = 0,
+                focusedAnchorId = null,
+                selectedRegionAnchorId = null,
+                errorMessage = null
+            )
+            Log.i(
+                LOG_TAG,
+                "importDocument activated: docId=${doc.id} bytes=${success.copiedBytes} pageCount=${doc.pageCount}"
+            )
         }
-        val ext = displayName.substringAfterLast('.', "")
-        val format = DocumentFormat.fromExtension(ext) ?: DocumentFormat.Pdf
-        val title = displayName.substringBeforeLast('.').ifBlank { displayName }
-        val now = System.currentTimeMillis()
-        val doc = Document(
-            id = "doc-${UUID.randomUUID()}",
-            title = title,
-            filePath = uri.toString(),
-            relativePath = displayName,
-            format = format,
-            pageCount = 1,
-            fingerprint = DocumentFingerprint(fileSize, "import-$now"),
-            createdAtMs = now
-        )
-        engine.registerDocument(doc)
-        val nextOpen = (_uiState.value.openDocIds + doc.id).distinct()
-        publish(
-            activeTab = GlossTab.Reader,
-            openDocIds = nextOpen,
-            activeDocId = doc.id,
-            currentPageIdx = 0,
-            focusedAnchorId = null,
-            selectedRegionAnchorId = null
-        )
-        scheduleDebouncedSave()
     }
 
     fun deleteDocument(docId: String, keepCards: Boolean) {
         val prevSnapshot = engine.snapshot
         val result = engine.deleteDocument(docId = docId, keepCards = keepCards)
         rendererPool.evictDocument(docId)
-        val prefix = "$docId:"
-        cachedPageImageByKey.keys.filter { it.startsWith(prefix) }.forEach {
-            cachedPageImageByKey.remove(it)
+        evictUiPageCacheForDocument(docId)
+        viewModelScope.launch {
+            rendererPool.evictAndReleaseDocument(docId)
         }
         val snap = engine.snapshot
         val cur = _uiState.value
@@ -778,7 +959,7 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
                             runCatching {
                                 rendererPool.getOrRenderPageForCrop(
                                     docId = doc.id,
-                                    uri = Uri.parse(doc.filePath),
+                                    filePath = doc.filePath,
                                     pageIndex = anchor.pageIdx
                                 )
                             }.getOrNull()
@@ -851,11 +1032,13 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
 
     fun createRegionExcerptFromReader(
         normRect: NormRect,
+        pageIdx: Int = _uiState.value.currentPageIdx,
         color: AnnotationColor = _uiState.value.activeRegionColor,
         caption: String = ""
     ) {
         val docId = _uiState.value.activeDocId ?: return
-        val pageIdx = _uiState.value.currentPageIdx
+        val doc = engine.snapshot.documents[docId] ?: return
+        val clampedPageIdx = pageIdx.coerceIn(0, maxOf(0, doc.pageCount - 1))
         val parentId = _uiState.value.selectedNodeId ?: engine.snapshot.mindMapNodes.keys.firstOrNull()
         val sizes = estimateAllNodeSizes(engine.snapshot, _uiState.value.showNotes)
         val (nx, ny) = suggestChildPositionWithSizes(engine.snapshot, parentId, nodeSizes = sizes)
@@ -864,23 +1047,53 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
 
         val (card, node) = engine.createRegionExcerpt(
             docId = docId,
-            pageIdx = pageIdx,
+            pageIdx = clampedPageIdx,
             normRect = normRect,
             imageBlobHash = tempBlobHash,
             caption = caption,
             color = color,
             mindMap = MindMapInsertSpec(parentId = parentId, x = nx, y = ny)
         )
+
+        val cachedPageBitmap = rendererPool.peekCachedPage(docId, clampedPageIdx)
+        if (cachedPageBitmap != null && !cachedPageBitmap.isRecycled) {
+            val fastSlice = rendererPool.cropBitmapZeroEncode(cachedPageBitmap, normRect)
+            textureCache.putBitmap(tempBlobHash, fastSlice)
+        }
+
         publish(
+            currentPageIdx = clampedPageIdx,
             selectedNodeId = node?.id,
             selectedCardId = card.id,
             selectedRegionAnchorId = card.anchorId,
-            inspectorTab = InspectorTab.Detail
+            inspectorTab = InspectorTab.Detail,
+            textureVersionByHash = _uiState.value.textureVersionByHash + (tempBlobHash to rev)
         )
+
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 vaultPaths.ensureDirectories()
+                val pageBitmap = cachedPageBitmap?.takeIf { !it.isRecycled }
+                    ?: when (doc.format) {
+                        DocumentFormat.Pdf -> rendererPool.getOrRenderPageForCrop(doc.id, doc.filePath, clampedPageIdx)
+                        DocumentFormat.Image -> rendererPool.loadImageFromPath(doc.id, doc.filePath, 1280)
+                        else -> null
+                    }
+                    ?: synthesizeFallbackPageBitmap(doc.title, clampedPageIdx)
+
+                val cropped = rendererPool.cropBitmapZeroEncode(pageBitmap, normRect)
+                textureCache.putBitmap(tempBlobHash, cropped)
+                val outFile = vaultPaths.assetFileForHash(tempBlobHash)
+                runCatching {
+                    FileOutputStream(outFile).use { stream ->
+                        cropped.compress(Bitmap.CompressFormat.PNG, 92, stream)
+                        stream.flush()
+                    }
+                }
             }
+            publish(
+                textureVersionByHash = _uiState.value.textureVersionByHash + (tempBlobHash to (rev + 1L))
+            )
             scheduleDebouncedSave()
         }
     }
@@ -975,5 +1188,9 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
             publish()
             scheduleDebouncedSave()
         }
+    }
+
+    private companion object {
+        private const val LOG_TAG = "GlossPdf"
     }
 }

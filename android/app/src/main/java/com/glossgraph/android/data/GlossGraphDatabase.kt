@@ -29,10 +29,18 @@ data class VaultPaths(val vaultDir: File) {
     val dbFile: File get() = File(glossDir, "glossgraph.db")
     val assetsDir: File get() = File(glossDir, "assets")
     val blobsDir: File get() = File(glossDir, "blobs")
+    val documentsDir: File get() = File(vaultDir, "documents")
 
     fun ensureDirectories() {
         if (!glossDir.exists()) glossDir.mkdirs()
         if (!assetsDir.exists()) assetsDir.mkdirs()
+        if (!documentsDir.exists()) documentsDir.mkdirs()
+    }
+
+    fun documentFile(docId: String, extension: String): File {
+        val safeId = docId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        val cleanExt = extension.lowercase().replace(Regex("[^a-z0-9]"), "").ifBlank { "pdf" }
+        return File(documentsDir, "$safeId.$cleanExt")
     }
 
     fun assetFileForHash(blobHash: String): File = File(assetsDir, "$blobHash.png")
