@@ -50,6 +50,8 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
@@ -84,7 +86,7 @@ jobs:
           fi
 
           VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER))
-          SAFE_TAG="$(echo "${TAG}" | tr -c 'A-Za-z0-9._-' '-')"
+          SAFE_TAG="$(printf '%s' "${TAG}" | tr -c 'A-Za-z0-9._-' '-')"
 
           {
             echo "short_sha=${SHORT_SHA}"
@@ -250,14 +252,17 @@ jobs:
             ASSETS+=("dist-android/glossgraph-android-debug.apk")
           fi
 
-          PRERELEASE_FLAG=()
-          if [[ "${IS_PRERELEASE}" == "true" ]]; then
-            PRERELEASE_FLAG+=(--prerelease)
-          fi
-
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${ASSETS[@]}" --clobber
-            gh release edit "${TAG}" --title "${TITLE}" --notes-file dist-android/release-notes.md "${PRERELEASE_FLAG[@]}"
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              gh release edit "${TAG}" --title "${TITLE}" --notes-file dist-android/release-notes.md --prerelease
+            else
+              gh release edit "${TAG}" --title "${TITLE}" --notes-file dist-android/release-notes.md --prerelease=false
+            fi
           else
-            gh release create "${TAG}" "${ASSETS[@]}" --title "${TITLE}" --notes-file dist-android/release-notes.md "${PRERELEASE_FLAG[@]}"
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              gh release create "${TAG}" "${ASSETS[@]}" --title "${TITLE}" --notes-file dist-android/release-notes.md --prerelease
+            else
+              gh release create "${TAG}" "${ASSETS[@]}" --title "${TITLE}" --notes-file dist-android/release-notes.md
+            fi
           fi

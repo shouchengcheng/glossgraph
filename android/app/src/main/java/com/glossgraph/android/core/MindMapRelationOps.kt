@@ -554,7 +554,11 @@ object MindMapRelationOps {
             val card = snapshot.cards[node.cardId]
             val anchor = card?.let { snapshot.resolvableSourceAnchor(it) }
             val regionRect = (anchor?.payload as? AnchorPayload.Region)?.normRect
-            node.id to estimateNodeSizeForRegionCard(card, regionRect, showNotes)
+            node.id to estimateNodeSizeForRegionCard(
+                card = card,
+                regionRect = regionRect,
+                showNotes = showNotes
+            )
         }
         val positions = computeForestLayoutWithSizes(snapshot, nodeSizes = sizes)
         val nextNodes = snapshot.mindMapNodes.toMutableMap()

@@ -621,7 +621,7 @@ private fun ReaderTabView(
                                     anchorId = anchor.id,
                                     cardId = boundCard.id,
                                     normRect = region.normRect,
-                                    color = region.color
+                                    color = region.color ?: boundCard.color ?: AnnotationColor.Blue
                                 )
                             }
                     }

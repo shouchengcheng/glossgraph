@@ -179,7 +179,7 @@ data class Anchor(
     val docId: String,
     val pageIdx: Int,
     val payload: AnchorPayload,
-    val createdAtMs: Long
+    val createdAtMs: Long = 0L
 ) {
     fun focusRect(): NormRect? = when (val p = payload) {
         is AnchorPayload.Text -> p.quadPoints
@@ -227,7 +227,7 @@ data class Document(
     val format: DocumentFormat = DocumentFormat.Pdf,
     val pageCount: Int,
     val fingerprint: DocumentFingerprint,
-    val createdAtMs: Long
+    val createdAtMs: Long = 0L
 )
 
 @Serializable
@@ -238,11 +238,11 @@ data class Card(
     val extraAnchorIds: List<String> = emptyList(),
     val customTitle: String? = null,
     val color: AnnotationColor? = null,
-    val excerptText: String,
+    val excerptText: String = "",
     val noteMarkdown: String = "",
     val tags: List<String> = emptyList(),
-    val createdAtMs: Long,
-    val updatedAtMs: Long
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L
 ) {
     fun allAnchorIds(): List<String> {
         val result = mutableListOf<String>()
@@ -277,7 +277,7 @@ data class CardLink(
     val sourceId: String,
     val targetId: String,
     val label: String? = null,
-    val createdAtMs: Long
+    val createdAtMs: Long = 0L
 )
 
 data class WorkspaceSnapshot(

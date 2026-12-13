@@ -126,7 +126,11 @@ fun MindMapCanvas(
             val card = snapshot.cards[node.cardId]
             val primaryAnchor = card?.let { snapshot.resolvableSourceAnchor(it) }
             val regionRect = (primaryAnchor?.payload as? AnchorPayload.Region)?.normRect
-            node.id to estimateNodeSizeForRegionCard(card, regionRect, showNotes)
+            node.id to estimateNodeSizeForRegionCard(
+                card = card,
+                regionRect = regionRect,
+                showNotes = showNotes
+            )
         }
     }
 
@@ -319,8 +323,8 @@ fun MindMapCanvas(
                 }
         ) {
             for (node in nodeList) {
+                val card = snapshot.cards[node.cardId] ?: continue
                 key(node.id) {
-                    val card = snapshot.cards[node.cardId] ?: continue
                     val estSize = nodeEstimatedSizes[node.id]
                     val isForbiddenReparent = reparentState?.forbiddenNodeIds?.contains(node.id) == true
                     val isCandidateTarget = reparentState?.candidateTargetNodeId == node.id
@@ -387,14 +391,15 @@ fun MindMapCanvas(
             val cSize = nodeEstimatedSizes[candidateNode.id]
             val worldCenterX = candidateNode.x + (cSize?.width ?: 240f) * 0.5f
             val worldTopY = candidateNode.y
-            val screenCenter = MindMapCameraMath.worldToScreen(
-                Offset(worldCenterX, worldTopY),
-                camera.snapshot()
+            val (screenCenterX, screenCenterY) = MindMapCameraMath.worldToScreen(
+                worldX = worldCenterX,
+                worldY = worldTopY,
+                camera = camera.snapshot()
             )
             val targetCard = snapshot.cards[candidateNode.cardId]
             MindMapReparentPlacementPopover(
-                targetScreenX = screenCenter.x,
-                targetScreenY = screenCenter.y,
+                targetScreenX = screenCenterX,
+                targetScreenY = screenCenterY,
                 viewportSize = viewportSize,
                 targetLabel = targetCard?.displayLabel() ?: candidateNode.id,
                 onSelectPlacement = { placement ->
