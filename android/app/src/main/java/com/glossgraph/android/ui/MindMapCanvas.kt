@@ -2,14 +2,11 @@ package com.glossgraph.android.ui
 
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -18,7 +15,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.TransformOrigin
@@ -32,17 +32,18 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.glossgraph.android.LiveRegionPreview
 import com.glossgraph.android.ReparentPickState
 import com.glossgraph.android.ReparentPlacement
@@ -340,6 +341,7 @@ fun MindMapCanvas(
                         isHighlighted = isHighlighted,
                         isForbiddenTarget = isForbiddenReparent,
                         reparentPickingActive = reparentState != null,
+                        multiSelectActive = multiSelectedNodeIds.isNotEmpty(),
                         showNotes = showNotes,
                         effectiveAlpha = effectiveAlpha,
                         estimatedWidthWorld = estSize?.width ?: 240f,
@@ -359,11 +361,6 @@ fun MindMapCanvas(
                                 onLongPressNode(node.id)
                             } else {
                                 onSelectNode(node.id)
-                            }
-                        },
-                        onLongPressNode = {
-                            if (reparentState == null) {
-                                onLongPressNode(node.id)
                             }
                         },
                         onMoveNode = onMoveNode,
@@ -432,7 +429,8 @@ fun MindMapCanvas(
                     onIndent = { onIndentNode(selectedNodeId) },
                     onOutdent = { onOutdentNode(selectedNodeId) },
                     onDetach = { onDetachNode(selectedNodeId) },
-                    onStartReparent = { onStartReparent(setOf(selectedNodeId)) }
+                    onStartReparent = { onStartReparent(setOf(selectedNodeId)) },
+                    onEnterMultiSelect = { onLongPressNode(selectedNodeId) }
                 )
             }
 
@@ -458,7 +456,6 @@ fun MindMapCanvas(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MindMapCardNodeItem(
     node: MindMapNode,
@@ -468,6 +465,7 @@ private fun MindMapCardNodeItem(
     isHighlighted: Boolean,
     isForbiddenTarget: Boolean,
     reparentPickingActive: Boolean,
+    multiSelectActive: Boolean,
     showNotes: Boolean,
     effectiveAlpha: Float,
     estimatedWidthWorld: Float,
@@ -479,19 +477,39 @@ private fun MindMapCardNodeItem(
     textureVersionByHash: Map<String, Long>,
     resolveAssetFile: (String) -> File?,
     onTapNode: () -> Unit,
-    onLongPressNode: () -> Unit,
     onMoveNode: (String, Float, Float) -> Unit,
     onJumpToSource: (String) -> Unit
 ) {
     val accentColor = card.color?.let { GlossColors.annotationStroke(it) } ?: GlossColors.BorderStrong
     val latestNode by rememberUpdatedState(node)
+    val latestOnTap by rememberUpdatedState(onTapNode)
     val latestOnMove by rememberUpdatedState(onMoveNode)
-    val latestReparentActive by rememberUpdatedState(reparentPickingActive)
+    val latestDragAllowed by rememberUpdatedState(!reparentPickingActive && !multiSelectActive && !isForbiddenTarget)
+
+    val holdVisualState = remember(node.id) { CardHoldVisualState() }
+    val hapticFeedback = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val coroutineScope = rememberCoroutineScope()
+    val cardShape = RoundedCornerShape(10.dp)
 
     Box(
         modifier = Modifier
+            .zIndex(if (holdVisualState.isDragging) 50f else if (isSelected) 10f else 0f)
             .offset { IntOffset(node.x.roundToInt(), node.y.roundToInt()) }
             .width(240.dp)
+            .cardHoldToDrag(
+                nodeId = node.id,
+                enabled = !isForbiddenTarget,
+                dragAllowedProvider = { latestDragAllowed },
+                origWorldPositionProvider = { latestNode.x to latestNode.y },
+                camera = camera,
+                visualState = holdVisualState,
+                hapticFeedback = hapticFeedback,
+                coroutineScope = coroutineScope,
+                density = density,
+                onTapNode = { latestOnTap() },
+                onCommitMove = { id, finalX, finalY -> latestOnMove(id, finalX, finalY) }
+            )
             .graphicsLayer {
                 val vp = viewportSizeProvider()
                 val visibleWorld = MindMapCameraMath.computeVisibleWorldRect(
@@ -500,15 +518,26 @@ private fun MindMapCardNodeItem(
                     viewportHeightPx = vp.height.toFloat().coerceAtLeast(1f)
                 )
                 val inView = MindMapCameraMath.intersectsViewport(
-                    nodeX = node.x,
-                    nodeY = node.y,
+                    nodeX = node.x + holdVisualState.dragOffsetWorldX,
+                    nodeY = node.y + holdVisualState.dragOffsetWorldY,
                     nodeWidth = estimatedWidthWorld,
                     nodeHeight = estimatedHeightWorld,
                     visibleWorld = visibleWorld
                 )
-                alpha = if (inView) effectiveAlpha else 0f
+                alpha = if (inView || holdVisualState.isDragging) effectiveAlpha else 0f
+                translationX = holdVisualState.dragOffsetWorldX
+                translationY = holdVisualState.dragOffsetWorldY
+                val liftScale = if (holdVisualState.isDragging) {
+                    CardHoldDragConstants.CARD_DRAG_LIFT_SCALE
+                } else {
+                    1f
+                }
+                scaleX = liftScale
+                scaleY = liftScale
+                shadowElevation = if (holdVisualState.isDragging) 14.dp.toPx() else 0f
+                shape = cardShape
             }
-            .background(GlossColors.SurfaceElevated, RoundedCornerShape(10.dp))
+            .background(GlossColors.SurfaceElevated, cardShape)
             .border(
                 width = when {
                     isHighlighted -> 2.5.dp
@@ -520,21 +549,43 @@ private fun MindMapCardNodeItem(
                     isSelected -> GlossColors.Accent
                     else -> accentColor.copy(alpha = 0.65f)
                 },
-                shape = RoundedCornerShape(10.dp)
+                shape = cardShape
             )
-            .pointerInput(node.id) {
-                detectDragGestures { change, dragAmount ->
-                    if (latestReparentActive) return@detectDragGestures
-                    change.consume()
-                    val current = latestNode
-                    latestOnMove(current.id, current.x + dragAmount.x, current.y + dragAmount.y)
+            .drawWithContent {
+                drawContent()
+                val charge = holdVisualState.chargeProgress
+                if (charge > 0f && !holdVisualState.isDragging) {
+                    // Minimalist low-saturation top-edge charge progress (200ms..1000ms)
+                    val barHeight = 2.5.dp.toPx()
+                    val insetX = 8.dp.toPx()
+                    val trackWidth = (size.width - insetX * 2f).coerceAtLeast(0f)
+                    val radius = CornerRadius(barHeight * 0.5f, barHeight * 0.5f)
+                    drawRoundRect(
+                        color = GlossColors.BorderStrong.copy(alpha = 0.35f),
+                        topLeft = Offset(insetX, 2.dp.toPx()),
+                        size = Size(trackWidth, barHeight),
+                        cornerRadius = radius
+                    )
+                    drawRoundRect(
+                        color = GlossColors.Accent.copy(alpha = 0.55f),
+                        topLeft = Offset(insetX, 2.dp.toPx()),
+                        size = Size(trackWidth * charge, barHeight),
+                        cornerRadius = radius
+                    )
+                }
+                if (holdVisualState.isDragging) {
+                    // Accent highlight stroke drawn in GPU phase on drag activation
+                    val strokeW = 2.5.dp.toPx()
+                    val r = 10.dp.toPx()
+                    drawRoundRect(
+                        color = GlossColors.Accent,
+                        topLeft = Offset(strokeW * 0.5f, strokeW * 0.5f),
+                        size = Size(size.width - strokeW, size.height - strokeW),
+                        cornerRadius = CornerRadius(r, r),
+                        style = Stroke(width = strokeW)
+                    )
                 }
             }
-            .combinedClickable(
-                enabled = !isForbiddenTarget,
-                onClick = onTapNode,
-                onLongClick = onLongPressNode
-            )
             .padding(12.dp)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {

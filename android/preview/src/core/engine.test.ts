@@ -44,6 +44,12 @@ import { DEFAULT_LAYOUT_CONFIG, cardResolvableSourceAnchor } from './types';
 import { clampNormRect, computeCropViewportTransform } from './regionCrop';
 import { buildDocumentFromText } from './documentImport';
 import {
+  CARD_DRAG_FEEDBACK_DELAY_MS,
+  CARD_DRAG_HOLD_TIMEOUT_MS,
+  CardHoldDragStateMachine,
+  computeCardHoldChargeProgress,
+} from './cardHoldDrag';
+import {
   MINDMAP_MAX_ZOOM,
   MINDMAP_MIN_ZOOM,
   applyCentroidZoomAndPan,
@@ -622,5 +628,105 @@ test('groupMindMapNodes and batchMoveMindMapNodes update atomically and support 
   assert.equal(batchDetached.state.snapshot.mindMapNodes['nod-2'].parentId, null);
   assert.equal(batchDetached.state.snapshot.mindMapNodes['nod-3'].parentId, null);
 });
+
+test('CardHoldDragStateMachine: short tap within 1000ms and touchSlop selects card silently', () => {
+  const sm = new CardHoldDragStateMachine();
+  assert.equal(CARD_DRAG_HOLD_TIMEOUT_MS, 1000);
+  assert.equal(CARD_DRAG_FEEDBACK_DELAY_MS, 200);
+
+  sm.onPrimaryDown('nod-1', 1, 100, 100, 320, 180, 0);
+  const moveEff = sm.onPointerMove(1, 104, 103, 180, 1, 11);
+  assert.equal(moveEff.kind, 'holdingProgress');
+  if (moveEff.kind === 'holdingProgress') {
+    assert.equal(moveEff.progress, 0);
+  }
+
+  const upEff = sm.onPointerUp(1);
+  assert.deepEqual(upEff, { kind: 'tapSelect', nodeId: 'nod-1' });
+  assert.equal(sm.phase.kind, 'idle');
+});
+
+test('CardHoldDragStateMachine: swipe beyond touchSlop before 1000ms hands off to canvas pan', () => {
+  const sm = new CardHoldDragStateMachine();
+  sm.onPrimaryDown('nod-1', 1, 100, 100, 320, 180, 0);
+
+  const eff = sm.onPointerMove(1, 118, 102, 320, 1, 11);
+  assert.deepEqual(eff, { kind: 'handOffToCanvasPan', nodeId: 'nod-1' });
+  assert.equal(sm.phase.kind, 'cancelledToCanvas');
+
+  // Timer passing 1000ms must not activate drag after canvas handoff
+  assert.deepEqual(sm.onTimerTick(1250), { kind: 'none' });
+  assert.deepEqual(sm.onPointerUp(1), { kind: 'none' });
+  assert.equal(sm.phase.kind, 'idle');
+});
+
+test('CardHoldDragStateMachine: second finger before 1000ms hands off to canvas pinch', () => {
+  const sm = new CardHoldDragStateMachine();
+  sm.onPrimaryDown('nod-2', 1, 200, 200, 400, 120, 0);
+  sm.onTimerTick(450);
+
+  const pinchEff = sm.onAdditionalPointerDown();
+  assert.deepEqual(pinchEff, { kind: 'handOffToCanvasPinch', nodeId: 'nod-2' });
+  assert.equal(sm.phase.kind, 'cancelledToCanvas');
+  assert.deepEqual(sm.onTimerTick(1600), { kind: 'none' });
+  assert.deepEqual(sm.onPointerUp(1), { kind: 'none' });
+});
+
+test('CardHoldDragStateMachine: 1000ms hold with micro-jitter activates drag and commits on PointerUp', () => {
+  const sm = new CardHoldDragStateMachine();
+  sm.onPrimaryDown('nod-3', 1, 150, 220, 500, 300, 1000);
+
+  assert.equal(computeCardHoldChargeProgress(150), 0);
+  assert.equal(computeCardHoldChargeProgress(200), 0);
+  assert.ok(Math.abs(computeCardHoldChargeProgress(600) - 0.5) < 1e-4);
+  assert.equal(computeCardHoldChargeProgress(1000), 1);
+
+  // Micro-jitter inside 11px slop must NOT cancel hold
+  const jitter = sm.onPointerMove(1, 156, 225, 1900, 2, 11);
+  assert.equal(jitter.kind, 'holdingProgress');
+  assert.equal(sm.phase.kind, 'holding');
+
+  // Reach 1000ms -> drag activated
+  const act = sm.onTimerTick(2000);
+  assert.deepEqual(act, { kind: 'dragActivated', nodeId: 'nod-3', origWorldX: 500, origWorldY: 300 });
+  assert.equal((sm.phase as { kind: string }).kind, 'dragging');
+
+  // Drag +80px screen X, +40px screen Y at zoom 2 -> +40, +20 world delta
+  const moved = sm.onPointerMove(1, 236, 265, 2050, 2, 11);
+  assert.deepEqual(moved, {
+    kind: 'dragMoved',
+    nodeId: 'nod-3',
+    dragWorldDx: 40,
+    dragWorldDy: 20,
+    currentWorldX: 540,
+    currentWorldY: 320,
+  });
+
+  const commit = sm.onPointerUp(1);
+  assert.deepEqual(commit, {
+    kind: 'commitMove',
+    nodeId: 'nod-3',
+    finalWorldX: 540,
+    finalWorldY: 320,
+  });
+  assert.equal(sm.phase.kind, 'idle');
+});
+
+test('CardHoldDragStateMachine: PointerCancel during active drag rolls back losslessly', () => {
+  const sm = new CardHoldDragStateMachine();
+  sm.onPrimaryDown('nod-4', 9, 50, 50, 120, 240, 0);
+  assert.equal(sm.onTimerTick(1000).kind, 'dragActivated');
+  sm.onPointerMove(9, 190, 110, 1100, 1, 11);
+
+  const rollback = sm.onPointerCancel();
+  assert.deepEqual(rollback, {
+    kind: 'rollback',
+    nodeId: 'nod-4',
+    origWorldX: 120,
+    origWorldY: 240,
+  });
+  assert.equal(sm.phase.kind, 'idle');
+});
+
 
 

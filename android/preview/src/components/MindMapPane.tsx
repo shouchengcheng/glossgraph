@@ -59,6 +59,11 @@ import {
   collectSubtreeNodeIds,
   orderedSiblings,
 } from '../core/mindmapRelations';
+import {
+  CARD_DRAG_LIFT_SCALE,
+  CardHoldDragStateMachine,
+  DEFAULT_CARD_DRAG_TOUCH_SLOP_PX,
+} from '../core/cardHoldDrag';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { RegionCropPreview } from './RegionCropPreview';
 
@@ -143,6 +148,7 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
   const worldLayerRef = useRef<HTMLDivElement | null>(null);
   const zoomTextRef = useRef<HTMLSpanElement | null>(null);
   const nodeDomRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const chargeBarRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   // Zero-rerender GPU camera state mutated strictly outside React render cycle
   const cameraRef = useRef<CameraTransform>({ panX: 32, panY: 36, zoom: 0.92 });
@@ -154,15 +160,10 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
   const velocitySamplesRef = useRef<Array<{ x: number; y: number; t: number }>>([]);
   const panMovedRef = useRef<boolean>(false);
 
-  const [draggingNode, setDraggingNode] = useState<{
-    nodeId: string;
-    startClientX: number;
-    startClientY: number;
-    origX: number;
-    origY: number;
-    moved: boolean;
-  } | null>(null);
-  const longPressTimerRef = useRef<number | null>(null);
+  // 1000ms hold-to-drag state machine & zero-rerender visual refs
+  const holdMachineRef = useRef<CardHoldDragStateMachine>(new CardHoldDragStateMachine());
+  const holdRafRef = useRef<number>(0);
+  const [activeDragNodeId, setActiveDragNodeId] = useState<string | null>(null);
   const [reparentState, setReparentState] = useState<ReparentPickState | null>(null);
   const [tagMenuOpen, setTagMenuOpen] = useState(false);
 
@@ -331,7 +332,47 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
     applyCameraToDom();
   }, [visibleNodes, nodeSizes, applyCameraToDom]);
 
-  useEffect(() => () => cancelFling(), [cancelFling]);
+  const stopHoldTicker = useCallback(() => {
+    if (holdRafRef.current) {
+      window.cancelAnimationFrame(holdRafRef.current);
+      holdRafRef.current = 0;
+    }
+  }, []);
+
+  const clearCardHoldVisual = useCallback((nodeId?: string | null) => {
+    if (nodeId) {
+      const bar = chargeBarRefs.current[nodeId];
+      if (bar) {
+        bar.style.opacity = '0';
+        bar.style.transform = 'scaleX(0)';
+      }
+      const dom = nodeDomRefs.current[nodeId];
+      if (dom) {
+        dom.style.transform = '';
+        dom.removeAttribute('data-hold-charge');
+      }
+    } else {
+      Object.values(chargeBarRefs.current).forEach((bar) => {
+        if (bar) {
+          bar.style.opacity = '0';
+          bar.style.transform = 'scaleX(0)';
+        }
+      });
+      Object.values(nodeDomRefs.current).forEach((dom) => {
+        if (dom) {
+          dom.style.transform = '';
+          dom.removeAttribute('data-hold-charge');
+        }
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cancelFling();
+      stopHoldTicker();
+    };
+  }, [cancelFling, stopHoldTicker]);
 
   // Center on located node when requested from Reader or Inspector
   useEffect(() => {
@@ -409,60 +450,203 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
     [snapshot.mindMapNodes]
   );
 
-  // Unified 1-finger pan + 2-finger centroid pinch + anti-jump handoff + fling
+  const activateCardDragVisual = useCallback(
+    (nodeId: string, pointerId: number) => {
+      stopHoldTicker();
+      const bar = chargeBarRefs.current[nodeId];
+      if (bar) {
+        bar.style.opacity = '0';
+        bar.style.transform = 'scaleX(0)';
+      }
+      const dom = nodeDomRefs.current[nodeId];
+      if (dom) {
+        dom.removeAttribute('data-hold-charge');
+        dom.style.transform = `translate3d(0px, 0px, 0) scale(${CARD_DRAG_LIFT_SCALE})`;
+      }
+      // Remove pointer from canvas pan tracking so canvas stays completely stationary during card drag
+      activePointersRef.current.delete(pointerId);
+      prevPointerCountRef.current = activePointersRef.current.size;
+      velocitySamplesRef.current = [];
+      setActiveDragNodeId(nodeId);
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        try {
+          navigator.vibrate(18);
+        } catch {
+          // Ignore unsupported vibrate calls in restricted sandboxes
+        }
+      }
+    },
+    [stopHoldTicker]
+  );
+
+  const handleCardTapSelect = useCallback(
+    (nodeId: string, shiftKey: boolean) => {
+      const node = snapshot.mindMapNodes[nodeId];
+      if (!node) return;
+      if (reparentState) {
+        if (!reparentState.forbiddenNodeIds.has(nodeId)) {
+          setReparentState((prev) => (prev ? { ...prev, candidateTargetNodeId: nodeId } : null));
+        }
+        return;
+      }
+      if (shiftKey || multiSelectedNodeIds.length > 0) {
+        onToggleMultiSelectNode(nodeId);
+        return;
+      }
+      onSelectNode(nodeId);
+    },
+    [
+      snapshot.mindMapNodes,
+      reparentState,
+      multiSelectedNodeIds.length,
+      onToggleMultiSelectNode,
+      onSelectNode,
+    ]
+  );
+
+  // Unified 1-finger pan + 2-finger centroid pinch + 1000ms hold-to-drag card handoff + fling
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     cancelFling();
     const target = e.target as HTMLElement;
-    if (target.closest('[data-mindmap-node="true"]') || target.closest('[data-mindmap-ui="true"]')) {
+    if (target.closest('[data-mindmap-ui="true"]') || target.closest('button')) {
       return;
     }
+
     e.currentTarget.setPointerCapture(e.pointerId);
     const rect = e.currentTarget.getBoundingClientRect();
     const localX = e.clientX - rect.left;
     const localY = e.clientY - rect.top;
     activePointersRef.current.set(e.pointerId, { x: localX, y: localY });
-    panMovedRef.current = false;
 
     const pts = Array.from(activePointersRef.current.values());
     prevPointerCountRef.current = pts.length;
-    if (pts.length === 1) {
-      prevCentroidRef.current = { x: pts[0].x, y: pts[0].y };
-      prevPinchDistRef.current = null;
-      velocitySamplesRef.current = [{ x: localX, y: localY, t: performance.now() }];
-    } else if (pts.length >= 2) {
+
+    // 2nd finger down during card hold -> immediately cancel hold and hand off to 2-finger pinch!
+    if (pts.length >= 2) {
+      const holdPhase = holdMachineRef.current.phase;
+      if (holdPhase.kind === 'holding') {
+        stopHoldTicker();
+        clearCardHoldVisual(holdPhase.nodeId);
+        holdMachineRef.current.onAdditionalPointerDown();
+      }
       const cx = (pts[0].x + pts[1].x) * 0.5;
       const cy = (pts[0].y + pts[1].y) * 0.5;
       prevCentroidRef.current = { x: cx, y: cy };
       prevPinchDistRef.current = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       velocitySamplesRef.current = [];
+      return;
+    }
+
+    // Single pointer down: arm canvas tracking AND (if on a card) arm 1000ms hold-to-drag
+    panMovedRef.current = false;
+    prevCentroidRef.current = { x: localX, y: localY };
+    prevPinchDistRef.current = null;
+    velocitySamplesRef.current = [{ x: localX, y: localY, t: performance.now() }];
+
+    const cardEl = target.closest('[data-mindmap-node="true"]') as HTMLElement | null;
+    const nodeId = cardEl?.getAttribute('data-node-id');
+    if (nodeId && snapshot.mindMapNodes[nodeId]) {
+      const node = snapshot.mindMapNodes[nodeId];
+      const isForbidden = Boolean(reparentState?.forbiddenNodeIds.has(nodeId));
+      if (isForbidden) return;
+
+      const dragAllowed = !reparentState && multiSelectedNodeIds.length === 0 && !e.shiftKey;
+      holdMachineRef.current.onPrimaryDown(
+        nodeId,
+        e.pointerId,
+        localX,
+        localY,
+        node.x,
+        node.y,
+        performance.now(),
+        dragAllowed
+      );
+      stopHoldTicker();
+      if (dragAllowed) {
+        const tickHold = () => {
+          const phase = holdMachineRef.current.phase;
+          if (phase.kind !== 'holding') {
+            holdRafRef.current = 0;
+            return;
+          }
+          const eff = holdMachineRef.current.onTimerTick(performance.now());
+          if (eff.kind === 'holdingProgress') {
+            const bar = chargeBarRefs.current[eff.nodeId];
+            const dom = nodeDomRefs.current[eff.nodeId];
+            if (bar) {
+              bar.style.opacity = eff.progress > 0 ? '0.85' : '0';
+              bar.style.transform = `scaleX(${eff.progress})`;
+            }
+            if (dom) {
+              if (eff.progress > 0) {
+                dom.setAttribute('data-hold-charge', eff.progress.toFixed(2));
+              } else {
+                dom.removeAttribute('data-hold-charge');
+              }
+            }
+            holdRafRef.current = window.requestAnimationFrame(tickHold);
+          } else if (eff.kind === 'dragActivated') {
+            activateCardDragVisual(eff.nodeId, phase.pointerId);
+          }
+        };
+        holdRafRef.current = window.requestAnimationFrame(tickHold);
+      }
+    } else {
+      stopHoldTicker();
+      holdMachineRef.current.reset();
     }
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (draggingNode) {
-      const cam = cameraRef.current;
-      const dx = (e.clientX - draggingNode.startClientX) / cam.zoom;
-      const dy = (e.clientY - draggingNode.startClientY) / cam.zoom;
-      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
-        if (longPressTimerRef.current) {
-          window.clearTimeout(longPressTimerRef.current);
-          longPressTimerRef.current = null;
-        }
-        setDraggingNode((prev) => (prev ? { ...prev, moved: true } : null));
-      }
-      onMoveNode(
-        draggingNode.nodeId,
-        Math.round(draggingNode.origX + dx),
-        Math.round(draggingNode.origY + dy),
-        false
-      );
-      return;
-    }
-
-    if (!activePointersRef.current.has(e.pointerId)) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const localX = e.clientX - rect.left;
     const localY = e.clientY - rect.top;
+
+    // 1. Check active card hold / drag state machine first
+    const currentHoldPhase = holdMachineRef.current.phase;
+    if (
+      (currentHoldPhase.kind === 'holding' || currentHoldPhase.kind === 'dragging') &&
+      currentHoldPhase.pointerId === e.pointerId
+    ) {
+      const eff = holdMachineRef.current.onPointerMove(
+        e.pointerId,
+        localX,
+        localY,
+        performance.now(),
+        cameraRef.current.zoom,
+        DEFAULT_CARD_DRAG_TOUCH_SLOP_PX
+      );
+
+      if (eff.kind === 'dragActivated') {
+        activateCardDragVisual(eff.nodeId, e.pointerId);
+        return;
+      }
+      if (eff.kind === 'dragMoved') {
+        // Zero React setState per frame: mutate card GPU transform directly
+        const dom = nodeDomRefs.current[eff.nodeId];
+        if (dom) {
+          dom.style.transform = `translate3d(${eff.dragWorldDx}px, ${eff.dragWorldDy}px, 0) scale(${CARD_DRAG_LIFT_SCALE})`;
+        }
+        return;
+      }
+      if (eff.kind === 'holdingProgress') {
+        // Still within touchSlop micro-jitter radius: keep canvas still and update subtle edge bar
+        const bar = chargeBarRefs.current[eff.nodeId];
+        if (bar) {
+          bar.style.opacity = eff.progress > 0 ? '0.85' : '0';
+          bar.style.transform = `scaleX(${eff.progress})`;
+        }
+        return;
+      }
+      if (eff.kind === 'handOffToCanvasPan') {
+        // Moved beyond touchSlop before 1000ms -> cancel card hold and fall through seamlessly to canvas pan!
+        stopHoldTicker();
+        clearCardHoldVisual(eff.nodeId);
+      }
+    }
+
+    // 2. Canvas 1-finger pan & 2-finger centroid pinch (zero React re-renders)
+    if (!activePointersRef.current.has(e.pointerId)) return;
     activePointersRef.current.set(e.pointerId, { x: localX, y: localY });
 
     const pts = Array.from(activePointersRef.current.values());
@@ -517,24 +701,38 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
   };
 
   const handleCanvasPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (longPressTimerRef.current) {
-      window.clearTimeout(longPressTimerRef.current);
-      longPressTimerRef.current = null;
-    }
-    if (draggingNode) {
-      const cam = cameraRef.current;
-      const dx = (e.clientX - draggingNode.startClientX) / cam.zoom;
-      const dy = (e.clientY - draggingNode.startClientY) / cam.zoom;
-      if (draggingNode.moved) {
+    const holdPhase = holdMachineRef.current.phase;
+    if (
+      (holdPhase.kind === 'holding' || holdPhase.kind === 'dragging') &&
+      holdPhase.pointerId === e.pointerId
+    ) {
+      stopHoldTicker();
+      const upEffect = holdMachineRef.current.onPointerUp(e.pointerId);
+      clearCardHoldVisual(holdPhase.nodeId);
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      activePointersRef.current.delete(e.pointerId);
+      prevPointerCountRef.current = activePointersRef.current.size;
+
+      if (upEffect.kind === 'commitMove') {
+        setActiveDragNodeId(null);
         onMoveNode(
-          draggingNode.nodeId,
-          Math.round(draggingNode.origX + dx),
-          Math.round(draggingNode.origY + dy),
+          upEffect.nodeId,
+          Math.round(upEffect.finalWorldX),
+          Math.round(upEffect.finalWorldY),
           true
         );
+        return;
       }
-      setDraggingNode(null);
-      return;
+      if (upEffect.kind === 'tapSelect') {
+        handleCardTapSelect(upEffect.nodeId, e.shiftKey);
+        return;
+      }
+    } else if (holdPhase.kind === 'cancelledToCanvas') {
+      stopHoldTicker();
+      clearCardHoldVisual(holdPhase.nodeId);
+      holdMachineRef.current.onPointerUp(e.pointerId);
     }
 
     if (activePointersRef.current.has(e.pointerId)) {
@@ -577,6 +775,27 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
         prevPinchDistRef.current = null;
         velocitySamplesRef.current = [];
       }
+    }
+  };
+
+  const handleCanvasPointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    stopHoldTicker();
+    const cancelEffect = holdMachineRef.current.onPointerCancel();
+    if (cancelEffect.kind === 'rollback') {
+      clearCardHoldVisual(cancelEffect.nodeId);
+      setActiveDragNodeId(null);
+    } else {
+      clearCardHoldVisual();
+    }
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    activePointersRef.current.delete(e.pointerId);
+    prevPointerCountRef.current = activePointersRef.current.size;
+    if (activePointersRef.current.size === 0) {
+      prevCentroidRef.current = null;
+      prevPinchDistRef.current = null;
+      velocitySamplesRef.current = [];
     }
   };
 
@@ -667,7 +886,7 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
         onPointerDown={handleCanvasPointerDown}
         onPointerMove={handleCanvasPointerMove}
         onPointerUp={handleCanvasPointerUp}
-        onPointerCancel={handleCanvasPointerUp}
+        onPointerCancel={handleCanvasPointerCancel}
         onWheel={handleWheel}
         className="relative flex-1 overflow-hidden touch-none cursor-grab active:cursor-grabbing"
         style={{
@@ -803,7 +1022,12 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
             const isMultiSelected = multiSelectedSet.has(node.id);
             const isCandidateTarget = reparentState?.candidateTargetNodeId === node.id;
             const isForbiddenReparent = Boolean(reparentState?.forbiddenNodeIds.has(node.id));
-            const isSelected = node.id === selectedNodeId || isMultiSelected || isCandidateTarget;
+            const isDraggingThisCard = activeDragNodeId === node.id;
+            const isSelected =
+              node.id === selectedNodeId ||
+              isMultiSelected ||
+              isCandidateTarget ||
+              isDraggingThisCard;
             const isPulsing = node.id === pulseNodeId;
             const childIds = forest.childrenByParent[node.id] ?? [];
             const outCount = (linkIndex.outgoing[card.id] ?? []).length;
@@ -826,60 +1050,50 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
                 data-order-index={node.orderIndex}
                 data-tag-dimmed={tagAlpha < 1 ? 'true' : 'false'}
                 data-reparent-forbidden={isForbiddenReparent ? 'true' : 'false'}
+                data-drag-active={isDraggingThisCard ? 'true' : 'false'}
                 data-testid={`mindmap-node-${card.seqNo}`}
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  if ((e.target as HTMLElement).closest('button')) return;
-                  if (reparentState) {
-                    if (!isForbiddenReparent) {
-                      setReparentState((prev) =>
-                        prev ? { ...prev, candidateTargetNodeId: node.id } : null
-                      );
-                    }
-                    return;
-                  }
-                  if (e.shiftKey || multiSelectedNodeIds.length > 0) {
-                    onToggleMultiSelectNode(node.id);
-                    return;
-                  }
-                  onSelectNode(node.id);
-                  if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
-                  longPressTimerRef.current = window.setTimeout(() => {
-                    onToggleMultiSelectNode(node.id);
-                    setDraggingNode(null);
-                  }, 420);
-                  setDraggingNode({
-                    nodeId: node.id,
-                    startClientX: e.clientX,
-                    startClientY: e.clientY,
-                    origX: node.x,
-                    origY: node.y,
-                    moved: false,
-                  });
-                }}
                 style={{
                   left: `${node.x}px`,
                   top: `${node.y}px`,
                   width: `${sz.width}px`,
                   opacity: effectiveOpacity,
-                  borderColor: isSelected
-                    ? '#0A84FF'
-                    : colorMeta
-                    ? colorMeta.borderRgba
-                    : 'rgba(255,255,255,0.14)',
+                  borderColor:
+                    isDraggingThisCard || isSelected
+                      ? '#0A84FF'
+                      : colorMeta
+                      ? colorMeta.borderRgba
+                      : 'rgba(255,255,255,0.14)',
                 }}
-                className={`absolute rounded-xl bg-[#25282E] border transition-[shadow,opacity] select-none ${
+                className={`absolute rounded-xl bg-[#25282E] border transition-[box-shadow,opacity] select-none will-change-transform ${
                   isForbiddenReparent
                     ? 'cursor-not-allowed'
+                    : isDraggingThisCard
+                    ? 'cursor-grabbing z-40 ring-2 ring-[#0A84FF] shadow-[0_18px_40px_rgba(0,0,0,0.65),0_0_0_2px_rgba(10,132,255,0.55)]'
                     : reparentState
                     ? 'cursor-pointer ring-1 ring-[#0A84FF]/40'
                     : ''
                 } ${
-                  isSelected
+                  isSelected && !isDraggingThisCard
                     ? 'shadow-[0_0_0_2px_rgba(10,132,255,0.45),0_10px_28px_rgba(0,0,0,0.45)] z-20'
-                    : 'shadow-[0_4px_14px_rgba(0,0,0,0.32)] hover:bg-[#292D34] z-10'
+                    : !isDraggingThisCard
+                    ? 'shadow-[0_4px_14px_rgba(0,0,0,0.32)] hover:bg-[#292D34] z-10'
+                    : ''
                 } ${isPulsing ? 'animate-anchor-pulse' : ''}`}
               >
+                {/* Minimalist low-saturation 200ms..1000ms hold charge bar (zero React rerenders) */}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-[2px] left-2 right-2 h-[2.5px] overflow-hidden rounded-full"
+                >
+                  <div
+                    ref={(el) => {
+                      chargeBarRefs.current[node.id] = el;
+                    }}
+                    data-hold-progress-bar={node.id}
+                    className="h-full w-full origin-left rounded-full bg-[#60A5FA]/70"
+                    style={{ opacity: 0, transform: 'scaleX(0)' }}
+                  />
+                </div>
                 <div className="p-3 space-y-2">
                   {customTitle && (
                     <div className="flex items-center justify-between gap-2">

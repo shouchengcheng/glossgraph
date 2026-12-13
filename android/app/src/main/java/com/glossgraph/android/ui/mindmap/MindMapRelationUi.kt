@@ -14,6 +14,7 @@ import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.CallSplit
+import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Workspaces
 import androidx.compose.material3.Button
@@ -55,6 +56,7 @@ fun MindMapSingleStepAdjustBar(
     onOutdent: () -> Unit,
     onDetach: () -> Unit,
     onStartReparent: () -> Unit,
+    onEnterMultiSelect: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -109,6 +111,12 @@ fun MindMapSingleStepAdjustBar(
                 enabled = true,
                 accent = true,
                 onClick = onStartReparent
+            )
+            AdjustActionButton(
+                label = "多选",
+                icon = Icons.Default.CheckBox,
+                enabled = true,
+                onClick = onEnterMultiSelect
             )
         }
     }

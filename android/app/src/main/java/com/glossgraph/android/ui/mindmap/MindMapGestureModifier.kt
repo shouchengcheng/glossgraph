@@ -54,13 +54,17 @@ fun Modifier.mindMapCameraGestures(
         var totalTravelPx = 0f
         var didPinch = false
         var startedPan = false
+        var consumedByChild = firstDown.isConsumed
 
         while (true) {
             val event = awaitPointerEvent()
+            if (event.changes.any { it.isConsumed }) {
+                consumedByChild = true
+            }
             val pressed = event.changes.filter { it.pressed }
             if (pressed.isEmpty()) break
 
-            // If a child node already consumed the pointer (e.g., node drag), yield cleanly
+            // If a child node already consumed the pointer (e.g., 1s-unlocked card drag), yield cleanly
             if (pressed.any { it.isConsumed }) {
                 velocityTracker.resetTracking()
                 prevPointerCount = pressed.size
@@ -135,7 +139,7 @@ fun Modifier.mindMapCameraGestures(
             }
         }
 
-        if (!startedPan && !didPinch) {
+        if (!startedPan && !didPinch && !consumedByChild) {
             onTapEmpty()
         } else if (startedPan && !didPinch) {
             val velocity = velocityTracker.calculateVelocity()
