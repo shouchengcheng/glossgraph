@@ -94,7 +94,14 @@ class RegionAssetStore(
 
     private fun executeAtomicUpdate(request: RegionPersistRequest) {
         vaultPaths.ensureDirectories()
-        val newBlobHash = versionedBlobHash(request.cardId, request.rev)
+        var newBlobHash = versionedBlobHash(request.cardId, request.rev)
+        if (newBlobHash == request.previousBlobHash) {
+            var bumpedRev = nextRevision()
+            while (versionedBlobHash(request.cardId, bumpedRev) == request.previousBlobHash) {
+                bumpedRev = nextRevision()
+            }
+            newBlobHash = versionedBlobHash(request.cardId, bumpedRev)
+        }
         val tmpFile = File(vaultPaths.assetsDir, "$newBlobHash.png.tmp")
         val targetFile = vaultPaths.assetFileForHash(newBlobHash)
         var renamed = false

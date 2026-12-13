@@ -167,7 +167,7 @@ class RegionResizeAndAssetStoreTest {
         val store = RegionAssetStore(vault)
 
         try {
-            val prevFile = vault.assetFileForHash("crd-2_v1")
+            val prevFile = vault.assetFileForHash("crd-2_v0")
             prevFile.writeBytes(byteArrayOf(9, 8, 7))
             val rolledBack = AtomicBoolean(false)
             val latch = CountDownLatch(1)
@@ -180,11 +180,11 @@ class RegionResizeAndAssetStoreTest {
                     normRect = NormRect(0.1f, 0.1f, 0.6f, 0.4f),
                     rev = rev,
                     previousNormRect = NormRect(0.1f, 0.1f, 0.3f, 0.2f),
-                    previousBlobHash = "crd-2_v1",
+                    previousBlobHash = "crd-2_v0",
                     encodePng = { out -> out.write(byteArrayOf(42, 43, 44)) },
                     persistDbTransaction = { throw IOException("SQLite disk full") },
                     onFailureRollback = { rect, hash, _ ->
-                        assertEquals("crd-2_v1", hash)
+                        assertEquals("crd-2_v0", hash)
                         assertEquals(0.3f, rect.width, 1e-4f)
                         rolledBack.set(true)
                         latch.countDown()
