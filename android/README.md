@@ -112,3 +112,22 @@ npx --yes tsx --test android/preview/src/core/engine.test.ts
 npm run lint
 npm run build
 ```
+
+### 4.3 GitHub Actions 自动编译与 Release 发布 APK
+仓库已配置独立的 Android 发布工作流 `.github/workflows/release-android.yml`（与 Windows 发布流完全隔离，默认发布至独立滚动标签 `android-latest`，不覆盖桌面端 `latest`）：
+
+- **触发方式**：
+  - 推送 `Android_dev` 或 `main` 分支中 `android/app/**`、`android/gradle/**`、Gradle 构建脚本变更 → 自动构建并更新滚动预发布 `android-latest`。
+  - 推送语义化标签 `android-v*`（例如 `git tag android-v0.2.0 && git push origin android-v0.2.0`）→ 自动生成正式 GitHub Release 并自动注入 APK `versionName` 与 `versionCode`。
+  - 在 GitHub Actions 页面手动点击 **Run workflow (`workflow_dispatch`)**，可指定自定义 `release_tag` 及是否附带 Debug APK。
+- **发布产物**：
+  - `glossgraph-android-<tag>-release.apk` 与 `glossgraph-android-release.apk`（R8 混淆压缩并签名的可安装 Release APK）
+  - `glossgraph-android-debug.apk`（可选 Debug APK）
+  - `SHA256SUMS-android.txt`（SHA-256 校验文件）
+- **正式签名密钥配置（可选，推荐用于跨版本覆盖安装）**：
+  在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中添加以下 4 个 Secrets（未配置时工作流会自动生成临时 CI 签名密钥以保证 Release APK 可直接安装）：
+  1. `ANDROID_KEYSTORE_BASE64`：`.jks` / `.p12` 密钥库文件的 Base64 编码（如 `base64 -w 0 release.jks`）
+  2. `ANDROID_KEYSTORE_PASSWORD`：Keystore 密码
+  3. `ANDROID_KEY_ALIAS`：Key Alias 名称
+  4. `ANDROID_KEY_PASSWORD`：Key 密码
+

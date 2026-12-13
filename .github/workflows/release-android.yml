@@ -1,0 +1,264 @@
+name: Release Android APK
+
+on:
+  push:
+    branches:
+      - Android_dev
+      - main
+    paths:
+      - 'android/app/**'
+      - 'android/gradle/**'
+      - 'android/build.gradle.kts'
+      - 'android/settings.gradle.kts'
+      - 'android/gradle.properties'
+      - '.github/workflows/release-android.yml'
+    tags:
+      - 'android-v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag (defaults to rolling "android-latest" release)'
+        required: false
+        default: ''
+      include_debug_apk:
+        description: 'Also build and attach debug APK'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-android-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release-android:
+    name: Build & Publish Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Resolve release metadata and version
+        id: meta
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          IS_SEMVER_TAG="false"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            IS_SEMVER_TAG="true"
+            TAG="${GITHUB_REF_NAME}"
+            VERSION_NAME="${TAG#android-v}"
+            TITLE="GlossGraph Android ${TAG}"
+            IS_PRERELEASE="false"
+          elif [[ -n "${INPUT_RELEASE_TAG// }" ]]; then
+            TAG="${INPUT_RELEASE_TAG}"
+            VERSION_NAME="${TAG#android-v}"
+            TITLE="GlossGraph Android ${TAG}"
+            IS_PRERELEASE="false"
+          else
+            TAG="android-latest"
+            VERSION_NAME="0.1.0-dev.${GITHUB_RUN_NUMBER}+${SHORT_SHA}"
+            TITLE="GlossGraph Android Latest Build (${SHORT_SHA})"
+            IS_PRERELEASE="true"
+          fi
+
+          VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER))
+          SAFE_TAG="$(echo "${TAG}" | tr -c 'A-Za-z0-9._-' '-')"
+
+          {
+            echo "short_sha=${SHORT_SHA}"
+            echo "is_semver_tag=${IS_SEMVER_TAG}"
+            echo "tag=${TAG}"
+            echo "safe_tag=${SAFE_TAG}"
+            echo "title=${TITLE}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "version_name=${VERSION_NAME}"
+            echo "version_code=${VERSION_CODE}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Prepare APK signing keystore
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="${RUNNER_TEMP}/glossgraph-release.jks"
+
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" ]]; then
+            if [[ -z "${ANDROID_KEYSTORE_PASSWORD}" || -z "${ANDROID_KEY_ALIAS}" || -z "${ANDROID_KEY_PASSWORD}" ]]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is set, but one or more of ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD is missing." >&2
+              exit 1
+            fi
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_PATH}"
+            echo "signing_mode=Release Keystore (Repository Secrets)" >> "${GITHUB_OUTPUT}"
+            echo "keystore_path=${KEYSTORE_PATH}" >> "${GITHUB_OUTPUT}"
+            echo "using_secrets=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::ANDROID_KEYSTORE_BASE64 secret not set; generating ephemeral CI signing key so the Release APK remains installable."
+            EPHEMERAL_PASS="glossgraph-ci-ephemeral"
+            EPHEMERAL_ALIAS="glossgraph-ci"
+            keytool -genkeypair -v \
+              -keystore "${KEYSTORE_PATH}" \
+              -storetype PKCS12 \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 3650 \
+              -alias "${EPHEMERAL_ALIAS}" \
+              -storepass "${EPHEMERAL_PASS}" \
+              -keypass "${EPHEMERAL_PASS}" \
+              -dname "CN=GlossGraph CI, OU=Android, O=GlossGraph, L=Local, ST=Local, C=US"
+            echo "signing_mode=CI Ephemeral Key (configure ANDROID_KEYSTORE_* secrets for persistent upgrades)" >> "${GITHUB_OUTPUT}"
+            echo "keystore_path=${KEYSTORE_PATH}" >> "${GITHUB_OUTPUT}"
+            echo "using_secrets=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Run Android JVM unit tests
+        run: gradle -p android testDebugUnitTest --stacktrace
+
+      - name: Build signed Release APK
+        env:
+          ANDROID_VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          ANDROID_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          ANDROID_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ steps.signing.outputs.using_secrets == 'true' && secrets.ANDROID_KEYSTORE_PASSWORD || 'glossgraph-ci-ephemeral' }}
+          ANDROID_KEY_ALIAS: ${{ steps.signing.outputs.using_secrets == 'true' && secrets.ANDROID_KEY_ALIAS || 'glossgraph-ci' }}
+          ANDROID_KEY_PASSWORD: ${{ steps.signing.outputs.using_secrets == 'true' && secrets.ANDROID_KEY_PASSWORD || 'glossgraph-ci-ephemeral' }}
+        run: gradle -p android assembleRelease --stacktrace
+
+      - name: Build Debug APK
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.include_debug_apk == true }}
+        env:
+          ANDROID_VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          ANDROID_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: gradle -p android assembleDebug --stacktrace
+
+      - name: Package Android APK artifacts and SHA256SUMS
+        id: package
+        env:
+          SAFE_TAG: ${{ steps.meta.outputs.safe_tag }}
+          INCLUDE_DEBUG: ${{ github.event_name != 'workflow_dispatch' || inputs.include_debug_apk == true }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="dist-android"
+          mkdir -p "${STAGE_DIR}"
+
+          RELEASE_APK="android/app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "${RELEASE_APK}" ]]; then
+            echo "Compiled Release APK not found at ${RELEASE_APK}" >&2
+            ls -la android/app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+
+          RELEASE_OUT="${STAGE_DIR}/glossgraph-android-${SAFE_TAG}-release.apk"
+          cp "${RELEASE_APK}" "${RELEASE_OUT}"
+          cp "${RELEASE_APK}" "${STAGE_DIR}/glossgraph-android-release.apk"
+
+          FILES=("glossgraph-android-${SAFE_TAG}-release.apk" "glossgraph-android-release.apk")
+
+          DEBUG_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [[ "${INCLUDE_DEBUG}" == "true" && -f "${DEBUG_APK}" ]]; then
+            cp "${DEBUG_APK}" "${STAGE_DIR}/glossgraph-android-debug.apk"
+            FILES+=("glossgraph-android-debug.apk")
+          fi
+
+          (
+            cd "${STAGE_DIR}"
+            sha256sum "${FILES[@]}" > SHA256SUMS-android.txt
+          )
+          cat "${STAGE_DIR}/SHA256SUMS-android.txt"
+
+      - name: Upload workflow APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: glossgraph-android-apk-${{ steps.meta.outputs.safe_tag }}
+          path: dist-android/*
+          retention-days: 14
+
+      - name: Publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SAFE_TAG: ${{ steps.meta.outputs.safe_tag }}
+          TITLE: ${{ steps.meta.outputs.title }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          IS_SEMVER_TAG: ${{ steps.meta.outputs.is_semver_tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
+        run: |
+          set -euo pipefail
+          COMMIT_SUBJECT="$(git log -1 --pretty=%s)"
+          BUILD_DATE="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+
+          if [[ "${IS_SEMVER_TAG}" != "true" ]]; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git tag -f "${TAG}" "${GITHUB_SHA}"
+            git push -f origin "refs/tags/${TAG}"
+          fi
+
+          cat > dist-android/release-notes.md <<EOF
+          ## GlossGraph Android APK Release
+
+          - **Application ID**: \`com.glossgraph.android\`
+          - **Version**: \`${VERSION_NAME}\` (versionCode \`${VERSION_CODE}\`)
+          - **Min SDK / Target SDK**: Android 8.0 (API 26) / Android 15 (API 35)
+          - **Signing**: ${SIGNING_MODE}
+          - **Branch / Ref**: \`${GITHUB_REF_NAME}\`
+          - **Commit**: \`${SHORT_SHA}\` — ${COMMIT_SUBJECT}
+          - **Built**: ${BUILD_DATE}
+          - **Workflow Run**: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          ### Assets
+          - \`glossgraph-android-${SAFE_TAG}-release.apk\`: Versioned signed Release APK (R8 minified & resource-shrunk).
+          - \`glossgraph-android-release.apk\`: Latest signed Release APK alias.
+          - \`glossgraph-android-debug.apk\`: Debug APK (when enabled) for local testing/logcat.
+          - \`SHA256SUMS-android.txt\`: SHA-256 checksums for verification.
+          EOF
+
+          ASSETS=(
+            "dist-android/glossgraph-android-${SAFE_TAG}-release.apk"
+            "dist-android/glossgraph-android-release.apk"
+            "dist-android/SHA256SUMS-android.txt"
+          )
+          if [[ -f "dist-android/glossgraph-android-debug.apk" ]]; then
+            ASSETS+=("dist-android/glossgraph-android-debug.apk")
+          fi
+
+          PRERELEASE_FLAG=()
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            PRERELEASE_FLAG+=(--prerelease)
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+            gh release edit "${TAG}" --title "${TITLE}" --notes-file dist-android/release-notes.md "${PRERELEASE_FLAG[@]}"
+          else
+            gh release create "${TAG}" "${ASSETS[@]}" --title "${TITLE}" --notes-file dist-android/release-notes.md "${PRERELEASE_FLAG[@]}"
+          fi
