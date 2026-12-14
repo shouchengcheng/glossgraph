@@ -1,4 +1,5 @@
 import { DocumentFormat, DocumentPage, GlossDocument } from './types';
+import { registerPdfSession } from './pdfRenderer';
 
 function formatByteSize(bytes: number): string {
   if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
@@ -65,21 +66,6 @@ export function buildDocumentFromText(params: {
   };
 }
 
-function estimatePdfPageCount(buffer: ArrayBuffer): number {
-  try {
-    const bytes = new Uint8Array(buffer);
-    const sample = bytes.length > 512_000 ? bytes.subarray(0, 512_000) : bytes;
-    const text = new TextDecoder('latin1').decode(sample);
-    const matches = text.match(/\/Type\s*\/Page\b(?!s)/g);
-    if (matches && matches.length > 0) {
-      return Math.min(20, matches.length);
-    }
-  } catch {
-    // Fallback to single page
-  }
-  return 1;
-}
-
 function readFileAsDataUrl(file: File): Promise<string | undefined> {
   return new Promise((resolve) => {
     const reader = new FileReader();
@@ -90,12 +76,19 @@ function readFileAsDataUrl(file: File): Promise<string | undefined> {
 }
 
 export async function importFileToDocument(file: File): Promise<GlossDocument> {
+  if (file.size <= 0) {
+    throw new Error(`文件《${file.name}》内容为空（0 字节），无法导入`);
+  }
+
   const format = detectDocumentFormat(file.name);
   const now = Date.now();
   const docId = `doc-import-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 
   if (format === 'Image') {
     const dataUrl = await readFileAsDataUrl(file);
+    if (!dataUrl) {
+      throw new Error(`无法读取图像文件《${file.name}》`);
+    }
     return {
       id: docId,
       title: file.name.replace(/\.[^.]+$/, '') || file.name,
@@ -108,15 +101,9 @@ export async function importFileToDocument(file: File): Promise<GlossDocument> {
       pages: [
         {
           pageIdx: 0,
-          headerNote: `${file.name} · 图像资产`,
+          headerNote: `${file.name} · ${formatByteSize(file.size)}`,
           imageDataUrl: dataUrl,
-          passages: [
-            {
-              id: `${docId}-p0`,
-              text: `已导入图像「${file.name}」（${formatByteSize(file.size)}），可直接开启「框选截图」截取任意局部区域入脑图。`,
-              normRect: { x: 0.08, y: 0.84, width: 0.84, height: 0.1 },
-            },
-          ],
+          passages: [],
         },
       ],
     };
@@ -136,25 +123,15 @@ export async function importFileToDocument(file: File): Promise<GlossDocument> {
 
   if (format === 'Pdf') {
     const buffer = await file.arrayBuffer();
-    const pageCount = estimatePdfPageCount(buffer);
+    const bytes = new Uint8Array(buffer);
+    const opened = await registerPdfSession(docId, bytes, file.name);
     const pages: DocumentPage[] = [];
-    for (let i = 0; i < pageCount; i++) {
+    for (let i = 0; i < opened.pageCount; i++) {
       pages.push({
         pageIdx: i,
-        headerNote: `${file.name} · PDF 第 ${i + 1} / ${pageCount} 页`,
-        passages: [
-          {
-            id: `${docId}-pdf-h-${i}`,
-            heading: true,
-            text: `${file.name.replace(/\.[^.]+$/, '')} · 第 ${i + 1} 页`,
-            normRect: { x: 0.08, y: 0.1, width: 0.84, height: 0.07 },
-          },
-          {
-            id: `${docId}-pdf-b-${i}`,
-            text: `已导入 PDF 文档《${file.name}》（${formatByteSize(file.size)}，共检测到 ${pageCount} 页）。点击此段可高亮摘录入脑图，或开启顶部「框选截图」自由裁剪页面区域；Android 原生端将通过系统 PdfRenderer 与 128MB LRU 瓦片缓存进行高清光栅化。`,
-            normRect: { x: 0.08, y: 0.22, width: 0.84, height: 0.22 },
-          },
-        ],
+        headerNote: `${file.name} · PDF 第 ${i + 1} / ${opened.pageCount} 页`,
+        aspectRatio: opened.firstPageAspectRatio,
+        passages: [],
       });
     }
     return {
@@ -162,21 +139,14 @@ export async function importFileToDocument(file: File): Promise<GlossDocument> {
       title: file.name.replace(/\.[^.]+$/, '') || file.name,
       relativePath: `imports/${file.name}`,
       format,
-      pageCount,
-      fileSizeBytes: file.size,
-      fingerprint: `b3:${file.size.toString(16)}-${now.toString(36).slice(-4)}`,
+      pageCount: opened.pageCount,
+      fileSizeBytes: opened.byteLength,
+      fingerprint: `b3:${opened.byteLength.toString(16)}-${now.toString(36).slice(-4)}`,
+      isLivePdf: true,
       createdAtMs: now,
       pages,
     };
   }
 
-  // EPUB fallback
-  return buildDocumentFromText({
-    id: docId,
-    fileName: file.name,
-    format,
-    fileSizeBytes: file.size,
-    rawText: `# ${file.name.replace(/\.[^.]+$/, '')}\n\n已导入 EPUB 文档《${file.name}》（${formatByteSize(file.size)}）。支持文本高亮摘录、框选截图、脑图联动与双向链接。`,
-    nowMs: now,
-  });
+  throw new Error(`暂不支持直接渲染 ${format} 格式文件《${file.name}》，请导入 PDF、图片或 Markdown/TXT 文档`);
 }

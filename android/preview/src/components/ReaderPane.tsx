@@ -5,6 +5,9 @@ import {
   X,
   FileText,
   Upload,
+  AlertTriangle,
+  RotateCw,
+  Loader2,
 } from 'lucide-react';
 import {
   ANNOTATION_COLORS,
@@ -26,6 +29,11 @@ import {
   resizeRegionRect,
 } from '../core/regionGeometry';
 import { importFileToDocument } from '../core/documentImport';
+import {
+  CachedPdfPageBitmap,
+  peekCachedPdfPage,
+  renderPdfPageToBitmap,
+} from '../core/pdfRenderer';
 
 interface ReaderPaneProps {
   snapshot: WorkspaceSnapshot;
@@ -37,6 +45,7 @@ interface ReaderPaneProps {
   onSelectDoc: (docId: string) => void;
   onCloseDocTab: (docId: string) => void;
   onImportDocument: (doc: GlossDocument) => void;
+  onImportError?: (message: string) => void;
   onCreateRegionExcerpt: (params: {
     docId: string;
     pageIdx: number;
@@ -59,6 +68,168 @@ interface ReaderPaneProps {
   hideDocTabs?: boolean;
   suspendPdfRerender?: boolean;
 }
+
+interface PdfPageRasterViewProps {
+  docId: string;
+  docTitle: string;
+  pageIdx: number;
+  totalPages: number;
+  aspectRatio: number;
+  targetWidthPx: number;
+  suspendRerender: boolean;
+  onRequestReimport: () => void;
+}
+
+const PdfPageRasterView: React.FC<PdfPageRasterViewProps> = ({
+  docId,
+  docTitle,
+  pageIdx,
+  totalPages,
+  aspectRatio,
+  targetWidthPx,
+  suspendRerender,
+  onRequestReimport,
+}) => {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [isVisible, setIsVisible] = useState<boolean>(pageIdx === 0);
+  const [measuredWidthPx, setMeasuredWidthPx] = useState<number>(targetWidthPx);
+  const [retryNonce, setRetryNonce] = useState<number>(0);
+  const [bitmap, setBitmap] = useState<CachedPdfPageBitmap | null>(() =>
+    peekCachedPdfPage(docId, pageIdx, targetWidthPx) ?? null
+  );
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setBitmap(peekCachedPdfPage(docId, pageIdx, targetWidthPx) ?? null);
+    setErrorMsg(null);
+    setIsVisible(pageIdx === 0);
+  }, [docId, pageIdx]);
+
+  useEffect(() => {
+    const el = hostRef.current;
+    if (!el) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      setIsVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setIsVisible(true);
+        }
+      },
+      { rootMargin: '420px 0px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [docId, pageIdx]);
+
+  useEffect(() => {
+    const el = hostRef.current;
+    if (!el || suspendRerender) return;
+    const syncWidth = () => {
+      const w = Math.round(el.getBoundingClientRect().width);
+      if (w > 0) {
+        setMeasuredWidthPx(w);
+      }
+    };
+    syncWidth();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(syncWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [suspendRerender, targetWidthPx]);
+
+  useEffect(() => {
+    if (!isVisible || suspendRerender) return;
+    const effectiveWidth = measuredWidthPx > 0 ? measuredWidthPx : targetWidthPx;
+    if (effectiveWidth <= 0) return;
+
+    let cancelled = false;
+    setErrorMsg(null);
+
+    renderPdfPageToBitmap(docId, pageIdx, effectiveWidth)
+      .then((rendered) => {
+        if (!cancelled) {
+          setBitmap(rendered);
+          setErrorMsg(null);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          const reason = err instanceof Error ? err.message : String(err);
+          setErrorMsg(reason || `第 ${pageIdx + 1} 页渲染失败`);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [docId, pageIdx, isVisible, measuredWidthPx, targetWidthPx, suspendRerender, retryNonce]);
+
+  return (
+    <div
+      ref={hostRef}
+      data-testid={`pdf-page-canvas-${pageIdx}`}
+      className="relative w-full bg-white rounded-b-xl overflow-hidden"
+    >
+      {bitmap ? (
+        <img
+          src={bitmap.dataUrl}
+          alt={`${docTitle} 第 ${pageIdx + 1} 页`}
+          data-testid={`pdf-rendered-img-${pageIdx}`}
+          data-render-width={bitmap.widthPx}
+          data-render-height={bitmap.heightPx}
+          draggable={false}
+          className="block w-full h-auto select-none bg-white"
+        />
+      ) : errorMsg ? (
+        <div
+          role="alert"
+          data-testid={`pdf-render-error-${pageIdx}`}
+          className="flex flex-col items-start gap-3 bg-white px-6 py-8 text-left"
+          style={{ minHeight: '260px' }}
+        >
+          <div className="flex items-center gap-2 text-[#B91C1C]">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span className="text-sm font-semibold">第 {pageIdx + 1} / {totalPages} 页渲染失败</span>
+          </div>
+          <p className="text-xs leading-relaxed text-[#991B1B] break-words">
+            {errorMsg}
+          </p>
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setRetryNonce((n) => n + 1)}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#D0D5DD] bg-white px-3 text-xs font-medium text-[#1D2939] hover:bg-[#F9FAFB]"
+            >
+              <RotateCw className="h-3.5 w-3.5" />
+              <span>重试渲染</span>
+            </button>
+            <button
+              type="button"
+              onClick={onRequestReimport}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#0A84FF] px-3 text-xs font-medium text-white hover:bg-[#0070E0]"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>重新导入 PDF</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div
+          className="flex w-full flex-col items-center justify-center gap-2 bg-white text-[#667085]"
+          style={{ aspectRatio: `${1 / Math.max(0.35, aspectRatio)}`, minHeight: '320px' }}
+        >
+          <Loader2 className="h-6 w-6 animate-spin text-[#0A84FF]" />
+          <span className="text-xs">
+            正在光栅化第 {pageIdx + 1} / {totalPages} 页…
+          </span>
+        </div>
+      )}
+    </div>
+  );
+};
 
 interface DragCropState {
   pageIdx: number;
@@ -89,6 +260,7 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
   onSelectDoc,
   onCloseDocTab,
   onImportDocument,
+  onImportError,
   onCreateRegionExcerpt,
   onLiveAdjustRegion,
   onCommitAdjustRegion,
@@ -116,8 +288,13 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
   const handleImportFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files ? Array.from(e.target.files) : [];
     for (const file of files) {
-      const doc = await importFileToDocument(file);
-      onImportDocument(doc);
+      try {
+        const doc = await importFileToDocument(file);
+        onImportDocument(doc);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        onImportError?.(msg || `导入《${file.name}》失败`);
+      }
     }
     e.target.value = '';
   };
@@ -566,17 +743,31 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
                 </div>
 
                 {/* Page Body */}
-                <div className="relative px-5 py-6 sm:px-8 sm:py-7 space-y-4 font-serif-reader">
-                  {page.imageDataUrl && (
-                    <div className="overflow-hidden rounded-lg border border-[#E4E7EC] bg-[#F9FAFB]">
-                      <img
-                        src={page.imageDataUrl}
-                        alt={activeDoc.title}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-auto object-contain max-h-[420px]"
-                      />
-                    </div>
-                  )}
+                {activeDoc.format === 'Pdf' && activeDoc.isLivePdf ? (
+                  <PdfPageRasterView
+                    docId={activeDoc.id}
+                    docTitle={activeDoc.title}
+                    pageIdx={page.pageIdx}
+                    totalPages={activeDoc.pageCount}
+                    aspectRatio={page.aspectRatio ?? 1.414}
+                    targetWidthPx={Math.round(640 * (zoomPercent / 100))}
+                    suspendRerender={suspendPdfRerender}
+                    onRequestReimport={() => fileInputRef.current?.click()}
+                  />
+                ) : (
+                  <div className="relative px-5 py-6 sm:px-8 sm:py-7 space-y-4 font-serif-reader">
+                    {page.imageDataUrl && (
+                      <div className="overflow-hidden rounded-lg border border-[#E4E7EC] bg-[#F9FAFB]">
+                        <img
+                          src={page.imageDataUrl}
+                          alt={activeDoc.title}
+                          referrerPolicy="no-referrer"
+                          className={`w-full h-auto block ${
+                            page.passages.length === 0 ? 'object-contain' : 'object-contain max-h-[420px]'
+                          }`}
+                        />
+                      </div>
+                    )}
 
                   {page.passages.map((passage) => (
                     <p
@@ -650,7 +841,8 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({
                       <p className="mt-2 text-xs text-[#475467]">{diag.subtitle}</p>
                     </div>
                   ))}
-                </div>
+                  </div>
+                )}
 
                 {/* Normalized Region Excerpt Overlays (Tap to select -> 4-corner >=48px resize / body drag move) */}
                 {regionAnchors.map((anc) => {

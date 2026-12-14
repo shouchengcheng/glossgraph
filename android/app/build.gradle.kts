@@ -37,6 +37,9 @@ android {
 
     buildTypes {
         release {
+            // R8 minification & resource shrinking; serialization models, Room entities/DAOs,
+            // Android PdfRenderer pipeline, and optional JNI/UniFFI/JNA bridges are kept in proguard-rules.pro.
+            // Note: PDF rendering uses Android system PdfRenderer (no android/rust-bridge .so required).
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

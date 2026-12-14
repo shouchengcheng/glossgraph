@@ -1,5 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  BoundedImageLruCache,
+  PDF_LRU_CACHE_MAX_BYTES,
+  SerializedRenderQueue,
+  computeSafePdfRenderDimensions,
+  validatePdfBytes,
+} from './pdfRenderer';
 import {
   applyAutoTidyLayout,
   batchMoveMindMapNodes,
@@ -727,6 +736,96 @@ test('CardHoldDragStateMachine: PointerCancel during active drag rolls back loss
   });
   assert.equal(sm.phase.kind, 'idle');
 });
+
+test('validatePdfBytes rejects empty and non-PDF payloads and accepts %PDF- headers', () => {
+  const emptyRes = validatePdfBytes(new Uint8Array(0), 'empty.pdf');
+  assert.equal(emptyRes.valid, false);
+  assert.match(emptyRes.reason ?? '', /0 字节/);
+
+  const htmlBytes = new TextEncoder().encode('<html><body>Not a PDF</body></html>');
+  const htmlRes = validatePdfBytes(htmlBytes, 'fake.pdf');
+  assert.equal(htmlRes.valid, false);
+  assert.match(htmlRes.reason ?? '', /%PDF-/);
+
+  const validPdf = new TextEncoder().encode('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n');
+  assert.equal(validatePdfBytes(validPdf, 'real.pdf').valid, true);
+
+  // Leading junk bytes within first 1024 bytes are allowed per PDF spec
+  const padded = new Uint8Array(32);
+  padded.set(new TextEncoder().encode('%PDF-1.4'), 12);
+  assert.equal(validatePdfBytes(padded, 'padded.pdf').valid, true);
+});
+
+test('BoundedImageLruCache enforces byte budget and evicts least-recently-used pages', () => {
+  assert.equal(PDF_LRU_CACHE_MAX_BYTES, 128 * 1024 * 1024);
+  const cache = new BoundedImageLruCache<string>(1000);
+
+  const mk = (id: string, bytes: number) => ({
+    dataUrl: `data:image/png;base64,${id}`,
+    widthPx: 10,
+    heightPx: 10,
+    estimatedBytes: bytes,
+    durationMs: 4,
+  });
+
+  cache.set('doc:0', mk('p0', 400));
+  cache.set('doc:1', mk('p1', 400));
+  assert.equal(cache.currentBytes, 800);
+  // Touch doc:0 so doc:1 becomes LRU
+  assert.ok(cache.get('doc:0'));
+
+  cache.set('doc:2', mk('p2', 400));
+  assert.equal(cache.get('doc:1'), undefined);
+  assert.ok(cache.get('doc:0'));
+  assert.ok(cache.get('doc:2'));
+  assert.equal(cache.currentBytes, 800);
+
+  const removed = cache.deleteByPredicate((k) => k.startsWith('doc:'));
+  assert.equal(removed, 2);
+  assert.equal(cache.currentBytes, 0);
+});
+
+test('SerializedRenderQueue enforces strict mutual exclusion for concurrent page renders', async () => {
+  const queue = new SerializedRenderQueue();
+  let active = 0;
+  let maxConcurrent = 0;
+  const order: number[] = [];
+
+  await Promise.all(
+    [0, 1, 2, 3].map((pageIdx) =>
+      queue.run(async () => {
+        active += 1;
+        maxConcurrent = Math.max(maxConcurrent, active);
+        await new Promise((r) => setTimeout(r, 5));
+        order.push(pageIdx);
+        active -= 1;
+      })
+    )
+  );
+
+  assert.equal(maxConcurrent, 1);
+  assert.deepEqual(order, [0, 1, 2, 3]);
+});
+
+test('computeSafePdfRenderDimensions preserves aspect ratio within 2048x3072 cap', () => {
+  const normal = computeSafePdfRenderDimensions(612, 792, 640, 2);
+  assert.equal(normal.widthPx, 1280);
+  assert.ok(Math.abs(normal.heightPx / normal.widthPx - 792 / 612) < 0.01);
+
+  const tall = computeSafePdfRenderDimensions(500, 2000, 1000, 2);
+  assert.ok(tall.widthPx <= 2048);
+  assert.ok(tall.heightPx <= 3072);
+  assert.ok(Math.abs(tall.heightPx / tall.widthPx - 4) < 0.02);
+});
+
+test('documentImport.ts contains zero hardcoded PDF placeholder mock strings', () => {
+  const srcPath = path.resolve(process.cwd(), 'android/preview/src/core/documentImport.ts');
+  const source = fs.readFileSync(srcPath, 'utf8');
+  assert.equal(source.includes('已导入 PDF 文档'), false);
+  assert.equal(source.includes('共检测到'), false);
+  assert.equal(source.includes('Android 原生端将通过系统 PdfRenderer'), false);
+});
+
 
 
 

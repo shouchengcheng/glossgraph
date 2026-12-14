@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Log
+import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
@@ -122,6 +123,8 @@ data class GlossUiState(
     val liveRegionPreviews: Map<String, LiveRegionPreview> = emptyMap(),
     val textureVersionByHash: Map<String, Long> = emptyMap(),
     val errorMessage: String? = null,
+    val errorSeq: Long = 0L,
+    val documentDiagnostic: String? = null,
     val canUndo: Boolean = false,
     val canRedo: Boolean = false
 ) {
@@ -141,7 +144,15 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
     private var engine = WorkspaceEngine()
     private var persistJob: Job? = null
     private val lastLiveEmitMsByCard = ConcurrentHashMap<String, Long>()
-    private val cachedPageImageByKey = ConcurrentHashMap<String, ImageBitmap>()
+    private val pageImageCacheLock = Any()
+    private var cachedPageImagesDocId: String? = null
+    private val pageImageLruCache: LruCache<Int, ImageBitmap> =
+        object : LruCache<Int, ImageBitmap>(PAGE_IMAGE_LRU_MAX_BYTES) {
+            override fun sizeOf(key: Int, value: ImageBitmap): Int {
+                val estimatedBytes = value.width.toLong() * value.height.toLong() * 4L
+                return estimatedBytes.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+            }
+        }
 
     private val _uiState = MutableStateFlow(GlossUiState())
     val uiState: StateFlow<GlossUiState> = _uiState.asStateFlow()
@@ -174,7 +185,7 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
         assetStore.shutdown()
         rendererPool.close()
         textureCache.evictAll()
-        cachedPageImageByKey.clear()
+        clearUiPageCache()
     }
 
     private fun seedInitialWorkspace() {
@@ -287,7 +298,9 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
         activeRegionColor: AnnotationColor = _uiState.value.activeRegionColor,
         liveRegionPreviews: Map<String, LiveRegionPreview> = _uiState.value.liveRegionPreviews,
         textureVersionByHash: Map<String, Long> = _uiState.value.textureVersionByHash,
-        errorMessage: String? = _uiState.value.errorMessage
+        errorMessage: String? = _uiState.value.errorMessage,
+        errorSeq: Long = _uiState.value.errorSeq,
+        documentDiagnostic: String? = _uiState.value.documentDiagnostic
     ) {
         val validOpenDocs = openDocIds.filter { engine.snapshot.documents.containsKey(it) }
         val validMulti = multiSelectedNodeIds.filter { engine.snapshot.mindMapNodes.containsKey(it) }.toSet()
@@ -320,6 +333,8 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
             liveRegionPreviews = liveRegionPreviews,
             textureVersionByHash = textureVersionByHash,
             errorMessage = errorMessage,
+            errorSeq = errorSeq,
+            documentDiagnostic = documentDiagnostic,
             canUndo = engine.canUndo,
             canRedo = engine.canRedo
         )
@@ -336,7 +351,16 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun reportDocumentError(message: String) {
+        publish(
+            errorMessage = message,
+            errorSeq = _uiState.value.errorSeq + 1L,
+            documentDiagnostic = message
+        )
+    }
+
     fun clearErrorMessage() = publish(errorMessage = null)
+    fun dismissDocumentDiagnostic() = publish(documentDiagnostic = null)
     fun selectTab(tab: GlossTab) = publish(activeTab = tab)
     fun setLayoutMode(mode: WorkspaceLayoutMode) = publish(layoutMode = mode)
     fun updateSplitRatio(ratio: Float) = publish(splitRatio = WorkspaceLayoutRules.clampSplitRatio(ratio))
@@ -374,10 +398,34 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    private fun getCachedPageImage(docId: String, pageIdx: Int): ImageBitmap? =
+        synchronized(pageImageCacheLock) {
+            if (cachedPageImagesDocId == docId) pageImageLruCache.get(pageIdx) else null
+        }
+
+    private fun putCachedPageImage(docId: String, pageIdx: Int, image: ImageBitmap) {
+        synchronized(pageImageCacheLock) {
+            if (cachedPageImagesDocId != docId) {
+                pageImageLruCache.evictAll()
+                cachedPageImagesDocId = docId
+            }
+            pageImageLruCache.put(pageIdx, image)
+        }
+    }
+
     private fun evictUiPageCacheForDocument(docId: String) {
-        val prefix = "$docId:"
-        cachedPageImageByKey.keys.filter { it.startsWith(prefix) }.forEach {
-            cachedPageImageByKey.remove(it)
+        synchronized(pageImageCacheLock) {
+            if (cachedPageImagesDocId == docId) {
+                pageImageLruCache.evictAll()
+                cachedPageImagesDocId = null
+            }
+        }
+    }
+
+    private fun clearUiPageCache() {
+        synchronized(pageImageCacheLock) {
+            pageImageLruCache.evictAll()
+            cachedPageImagesDocId = null
         }
     }
 
@@ -452,7 +500,10 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
         return when (result) {
             is PdfRenderResult.Success -> {
                 val imageBitmap = result.bitmap.asImageBitmap()
-                cachedPageImageByKey["${doc.id}:$pageIdx"] = imageBitmap
+                putCachedPageImage(doc.id, pageIdx, imageBitmap)
+                if (!doc.id.startsWith("doc-demo-") && _uiState.value.documentDiagnostic != null) {
+                    publish(documentDiagnostic = null)
+                }
                 DocumentPageRenderState.Ready(
                     bitmap = imageBitmap,
                     widthPx = result.widthPx,
@@ -460,7 +511,12 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
                     durationMs = result.durationMs
                 )
             }
-            is PdfRenderResult.Failure -> DocumentPageRenderState.Error(result.reason)
+            is PdfRenderResult.Failure -> {
+                if (!doc.id.startsWith("doc-demo-")) {
+                    publish(documentDiagnostic = "《${doc.title}》第 ${pageIdx + 1} 页渲染失败：${result.reason}")
+                }
+                DocumentPageRenderState.Error(result.reason)
+            }
         }
     }
 
@@ -494,7 +550,7 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
 
                 val mimeType = runCatching { resolver.getType(uri) }.getOrNull().orEmpty().lowercase()
                 val extFromName = displayName.substringAfterLast('.', "").takeIf { displayName.contains('.') }.orEmpty()
-                val format = DocumentFormat.fromExtension(extFromName) ?: when {
+                val initialFormat = DocumentFormat.fromExtension(extFromName) ?: when {
                     mimeType.contains("pdf") -> DocumentFormat.Pdf
                     mimeType.startsWith("image/") -> DocumentFormat.Image
                     mimeType.contains("markdown") -> DocumentFormat.Markdown
@@ -502,15 +558,11 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
                     mimeType.contains("epub") -> DocumentFormat.Epub
                     else -> DocumentFormat.Pdf
                 }
-                val resolvedExt = extFromName.ifBlank {
-                    when (format) {
-                        DocumentFormat.Pdf -> "pdf"
-                        DocumentFormat.Image -> mimeType.substringAfter('/', "png").substringBefore(';')
-                        DocumentFormat.Markdown -> "md"
-                        DocumentFormat.PlainText -> "txt"
-                        DocumentFormat.Epub -> "epub"
-                    }
-                }
+                val resolvedExt = DocumentImportHelper.resolveCanonicalExtension(
+                    format = initialFormat,
+                    extFromName = extFromName,
+                    mimeType = mimeType
+                )
                 val title = displayName.substringBeforeLast('.').ifBlank { displayName }
                 val now = System.currentTimeMillis()
                 val docId = "doc-${UUID.randomUUID()}"
@@ -518,26 +570,42 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
                 vaultPaths.ensureDirectories()
                 val localFile = vaultPaths.documentFile(docId, resolvedExt)
                 val copyResult = DocumentImportHelper.copyStreamToLocalFile(
-                    openStream = { resolver.openInputStream(uri) },
+                    openStream = {
+                        resolver.openInputStream(uri)
+                            ?: runCatching { resolver.openAssetFileDescriptor(uri, "r")?.createInputStream() }.getOrNull()
+                    },
                     targetFile = localFile
                 )
                 if (copyResult is LocalFileCopyResult.Failure) {
-                    Log.e(LOG_TAG, "importDocument copy failed: uri=$uri reason=${copyResult.reason}", copyResult.cause)
-                    return@withContext PreparedImportOutcome.Failure(copyResult.reason)
+                    val diag = "导入《$displayName》失败：${copyResult.reason}"
+                    Log.e(LOG_TAG, "importDocument copy failed: uri=$uri reason=$diag", copyResult.cause)
+                    return@withContext PreparedImportOutcome.Failure(diag)
                 }
                 val copied = copyResult as LocalFileCopyResult.Success
+                var finalFile = copied.file
+                var finalFormat = initialFormat
+
+                // Auto-upgrade OEM application/octet-stream files that carry a real %PDF- signature
+                if (finalFormat != DocumentFormat.Pdf && DocumentImportHelper.hasPdfMagicHeader(finalFile)) {
+                    finalFormat = DocumentFormat.Pdf
+                    val pdfTarget = vaultPaths.documentFile(docId, "pdf")
+                    if (finalFile.absolutePath != pdfTarget.absolutePath && finalFile.renameTo(pdfTarget)) {
+                        finalFile = pdfTarget
+                    }
+                }
+
                 Log.i(
                     LOG_TAG,
-                    "importDocument copied local file: docId=$docId title=$title format=$format " +
-                        "bytes=${copied.byteCount} path=${copied.file.absolutePath}"
+                    "importDocument copied to private storage: docId=$docId title=$title format=$finalFormat " +
+                        "mime=$mimeType bytes=${copied.byteCount} path=${finalFile.absolutePath}"
                 )
 
                 var pageCount = 1
-                if (format == DocumentFormat.Pdf) {
-                    val inspect = rendererPool.inspectPdf(copied.file.absolutePath)
+                if (finalFormat == DocumentFormat.Pdf) {
+                    val inspect = rendererPool.inspectPdf(finalFile.absolutePath)
                     if (inspect.errorMessage != null || inspect.pageCount <= 0) {
-                        runCatching { copied.file.delete() }
-                        val reason = inspect.errorMessage ?: "PDF 文档页数为 0，无法渲染"
+                        val reason = "导入《$displayName》失败：${inspect.errorMessage ?: "PDF 文档页数为 0，无法渲染"}"
+                        runCatching { finalFile.delete() }
                         Log.e(LOG_TAG, "importDocument PDF inspect failed: docId=$docId reason=$reason")
                         return@withContext PreparedImportOutcome.Failure(reason)
                     }
@@ -552,20 +620,20 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
                     document = Document(
                         id = docId,
                         title = title,
-                        filePath = copied.file.absolutePath,
+                        filePath = finalFile.absolutePath,
                         relativePath = displayName,
-                        format = format,
+                        format = finalFormat,
                         pageCount = pageCount,
                         fingerprint = DocumentFingerprint(copied.byteCount, "import-$now"),
                         createdAtMs = now
                     ),
-                    localFile = copied.file,
+                    localFile = finalFile,
                     copiedBytes = copied.byteCount
                 )
             }
 
             if (outcome is PreparedImportOutcome.Failure) {
-                publish(errorMessage = outcome.errorMessage)
+                reportDocumentError(outcome.errorMessage)
                 return@launch
             }
             val success = outcome as PreparedImportOutcome.Success
@@ -580,14 +648,14 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
             if (persistError != null) {
                 engine.deleteDocument(doc.id, keepCards = true)
                 withContext(Dispatchers.IO) { runCatching { success.localFile.delete() } }
-                val reason = "文档元数据写入数据库失败：${persistError.message ?: persistError.javaClass.simpleName}"
+                val reason = "导入《${doc.title}》写入数据库失败（${persistError.javaClass.simpleName}: ${persistError.message ?: "持久化异常"}）"
                 Log.e(LOG_TAG, "importDocument DB persist failed: docId=${doc.id}", persistError)
-                publish(errorMessage = reason)
+                reportDocumentError(reason)
                 return@launch
             }
 
             // Evict previous document page caches and native PdfRenderer handle before activating new doc
-            cachedPageImageByKey.clear()
+            clearUiPageCache()
             rendererPool.clearAllAndRelease()
 
             val nextOpen = (_uiState.value.openDocIds + doc.id).distinct()
@@ -604,7 +672,8 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
                 currentPageIdx = 0,
                 focusedAnchorId = null,
                 selectedRegionAnchorId = null,
-                errorMessage = null
+                errorMessage = null,
+                documentDiagnostic = null
             )
             Log.i(
                 LOG_TAG,
@@ -876,11 +945,10 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
         lastLiveEmitMsByCard[cardId] = nowMs
 
         val anchor = engine.snapshot.anchors[anchorId] ?: return
-        val pageKey = "${anchor.docId}:${anchor.pageIdx}"
-        val cachedPageImage = cachedPageImageByKey[pageKey] ?: rendererPool
+        val cachedPageImage = getCachedPageImage(anchor.docId, anchor.pageIdx) ?: rendererPool
             .peekCachedPage(anchor.docId, anchor.pageIdx)
             ?.asImageBitmap()
-            ?.also { cachedPageImageByKey[pageKey] = it }
+            ?.also { putCachedPageImage(anchor.docId, anchor.pageIdx, it) }
 
         val nextPreviews = _uiState.value.liveRegionPreviews.toMutableMap().apply {
             put(
@@ -964,7 +1032,13 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                             }.getOrNull()
                         }
-                        ?: synthesizeFallbackPageBitmap(doc.title, anchor.pageIdx)
+                        ?: if (doc.id.startsWith("doc-demo-")) {
+                            synthesizeFallbackPageBitmap(doc.title, anchor.pageIdx)
+                        } else {
+                            throw java.io.IOException(
+                                "无法光栅化《${doc.title}》第 ${anchor.pageIdx + 1} 页以更新区域截图"
+                            )
+                        }
 
                     val cropped = rendererPool.cropBitmapZeroEncode(pageBitmap, finalRect)
                     if (cachedPageBitmap == null) {
@@ -1071,6 +1145,7 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
         )
 
         viewModelScope.launch {
+            var cropRenderError: String? = null
             withContext(Dispatchers.IO) {
                 vaultPaths.ensureDirectories()
                 val pageBitmap = cachedPageBitmap?.takeIf { !it.isRecycled }
@@ -1079,21 +1154,32 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
                         DocumentFormat.Image -> rendererPool.loadImageFromPath(doc.id, doc.filePath, 1280)
                         else -> null
                     }
-                    ?: synthesizeFallbackPageBitmap(doc.title, clampedPageIdx)
+                    ?: if (doc.id.startsWith("doc-demo-")) {
+                        synthesizeFallbackPageBitmap(doc.title, clampedPageIdx)
+                    } else {
+                        cropRenderError = "无法光栅化《${doc.title}》第 ${clampedPageIdx + 1} 页以生成区域截图"
+                        null
+                    }
 
-                val cropped = rendererPool.cropBitmapZeroEncode(pageBitmap, normRect)
-                textureCache.putBitmap(tempBlobHash, cropped)
-                val outFile = vaultPaths.assetFileForHash(tempBlobHash)
-                runCatching {
-                    FileOutputStream(outFile).use { stream ->
-                        cropped.compress(Bitmap.CompressFormat.PNG, 92, stream)
-                        stream.flush()
+                if (pageBitmap != null) {
+                    val cropped = rendererPool.cropBitmapZeroEncode(pageBitmap, normRect)
+                    textureCache.putBitmap(tempBlobHash, cropped)
+                    val outFile = vaultPaths.assetFileForHash(tempBlobHash)
+                    runCatching {
+                        FileOutputStream(outFile).use { stream ->
+                            cropped.compress(Bitmap.CompressFormat.PNG, 92, stream)
+                            stream.flush()
+                        }
                     }
                 }
             }
-            publish(
-                textureVersionByHash = _uiState.value.textureVersionByHash + (tempBlobHash to (rev + 1L))
-            )
+            if (cropRenderError != null) {
+                reportDocumentError(cropRenderError!!)
+            } else {
+                publish(
+                    textureVersionByHash = _uiState.value.textureVersionByHash + (tempBlobHash to (rev + 1L))
+                )
+            }
             scheduleDebouncedSave()
         }
     }
@@ -1192,5 +1278,6 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
 
     private companion object {
         private const val LOG_TAG = "GlossPdf"
+        private const val PAGE_IMAGE_LRU_MAX_BYTES = 128 * 1024 * 1024
     }
 }

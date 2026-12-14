@@ -55,6 +55,7 @@ import com.glossgraph.android.core.Card
 import com.glossgraph.android.core.Document
 import com.glossgraph.android.core.DocumentFormat
 import com.glossgraph.android.core.NormRect
+import com.glossgraph.android.doc.DocumentImportHelper
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import com.glossgraph.android.ui.document.EditableRegionBox
@@ -65,6 +66,15 @@ import com.glossgraph.android.ui.workspace.DesktopSplitWorkspace
 import com.glossgraph.android.ui.workspace.WorkspaceInspectorPanel
 import com.glossgraph.android.ui.workspace.WorkspaceLayoutRules
 import com.glossgraph.android.ui.workspace.WorkspaceTopBar
+
+private val IMPORT_DOCUMENT_MIME_TYPES = arrayOf(
+    "application/pdf",
+    "application/octet-stream",
+    "text/markdown",
+    "text/plain",
+    "image/*",
+    "application/epub+zip"
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -82,21 +92,17 @@ fun GlossGraphApp(viewModel: GlossViewModel) {
     }
     val launchImportDocument = remember(openDocLauncher) {
         {
-            openDocLauncher.launch(
-                arrayOf(
-                    "application/pdf",
-                    "text/markdown",
-                    "text/plain",
-                    "image/*",
-                    "application/epub+zip"
-                )
-            )
+            openDocLauncher.launch(IMPORT_DOCUMENT_MIME_TYPES)
         }
     }
 
-    LaunchedEffect(state.errorMessage) {
+    LaunchedEffect(state.errorSeq, state.errorMessage) {
         val msg = state.errorMessage ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(message = msg, duration = SnackbarDuration.Short)
+        snackbarHostState.showSnackbar(
+            message = msg,
+            actionLabel = "知道了",
+            duration = SnackbarDuration.Long
+        )
         viewModel.clearErrorMessage()
     }
 
@@ -192,6 +198,7 @@ fun GlossGraphApp(viewModel: GlossViewModel) {
                             ReaderTabView(
                                 state = state,
                                 viewModel = viewModel,
+                                onImportDocument = launchImportDocument,
                                 suspendPdfRerender = suspendPdfRerender
                             )
                         },
@@ -297,7 +304,12 @@ fun GlossGraphApp(viewModel: GlossViewModel) {
             ) { padding ->
                 Box(modifier = Modifier.fillMaxSize().padding(padding)) {
                     when (state.activeTab) {
-                        GlossTab.Reader -> ReaderTabView(state, viewModel, suspendPdfRerender = false)
+                        GlossTab.Reader -> ReaderTabView(
+                            state = state,
+                            viewModel = viewModel,
+                            onImportDocument = launchImportDocument,
+                            suspendPdfRerender = false
+                        )
                         GlossTab.MindMap -> renderMindMap(true)
                         GlossTab.Cards -> CardsTabView(state, viewModel)
                         GlossTab.Library -> LibraryTabView(state, viewModel)
@@ -455,6 +467,7 @@ fun GlossGraphApp(viewModel: GlossViewModel) {
 private fun ReaderTabView(
     state: GlossUiState,
     viewModel: GlossViewModel,
+    onImportDocument: () -> Unit,
     suspendPdfRerender: Boolean = false
 ) {
     val doc = state.activeDocument
@@ -504,12 +517,54 @@ private fun ReaderTabView(
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        if (!state.documentDiagnostic.isNullOrBlank()) {
+            Surface(
+                color = Color(0xFF3A1B1E),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, GlossColors.Danger),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = state.documentDiagnostic,
+                        color = Color(0xFFFEE2E2),
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = viewModel::dismissDocumentDiagnostic,
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text("关闭", color = Color(0xFFFCA5A5), fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
         if (doc == null) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    "请从文档库选择或导入 PDF / Markdown / TXT / 图片 / EPUB 文档。",
-                    color = GlossColors.TextSecondary
-                )
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        "请从文档库选择或导入 PDF / Markdown / TXT / 图片 / EPUB 文档。",
+                        color = GlossColors.TextSecondary
+                    )
+                    Button(
+                        onClick = onImportDocument,
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text("导入 PDF 文档")
+                    }
+                }
             }
         } else {
             val totalPages = maxOf(1, doc.pageCount)
@@ -620,6 +675,7 @@ private fun ReaderTabView(
                                     cropMode = cropMode,
                                     state = state,
                                     viewModel = viewModel,
+                                    onImportDocument = onImportDocument,
                                     onFinishCrop = { normRect ->
                                         viewModel.createRegionExcerptFromReader(
                                             normRect = normRect,
@@ -642,6 +698,7 @@ private fun ReaderTabView(
                             cropMode = cropMode,
                             state = state,
                             viewModel = viewModel,
+                            onImportDocument = onImportDocument,
                             onFinishCrop = { normRect ->
                                 viewModel.createRegionExcerptFromReader(
                                     normRect = normRect,
@@ -687,6 +744,7 @@ private fun ReaderPdfPageCard(
     cropMode: Boolean,
     state: GlossUiState,
     viewModel: GlossViewModel,
+    onImportDocument: () -> Unit,
     onFinishCrop: (NormRect) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -853,17 +911,34 @@ private fun ReaderPdfPageCard(
                             lineHeight = 19.sp
                         )
                     } else {
+                        val fileDiag = remember(doc.filePath) {
+                            DocumentImportHelper.formatFileDiagnostic(doc.filePath)
+                        }
                         Text(
                             text = errorState?.reason ?: "无法渲染该 PDF 页面，请重新导入该文档。",
                             color = Color(0xFFB91C1C),
                             fontSize = 13.sp,
                             lineHeight = 19.sp
                         )
-                        OutlinedButton(
-                            onClick = { retryNonce++ },
-                            modifier = Modifier.heightIn(min = 48.dp)
-                        ) {
-                            Text("重试渲染第 ${pageIdx + 1} 页")
+                        Text(
+                            text = "诊断信息：$fileDiag · 页数=${doc.pageCount}",
+                            color = Color(0xFF6B7280),
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedButton(
+                                onClick = { retryNonce++ },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
+                                Text("重试渲染第 ${pageIdx + 1} 页")
+                            }
+                            Button(
+                                onClick = onImportDocument,
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
+                                Text("重新导入 PDF")
+                            }
                         }
                     }
                     pageAnchors.forEach { anchor ->
@@ -1191,15 +1266,7 @@ private fun LibraryTabView(state: GlossUiState, viewModel: GlossViewModel) {
             )
             Button(
                 onClick = {
-                    openDocLauncher.launch(
-                        arrayOf(
-                            "application/pdf",
-                            "text/markdown",
-                            "text/plain",
-                            "image/*",
-                            "application/epub+zip"
-                        )
-                    )
+                    openDocLauncher.launch(IMPORT_DOCUMENT_MIME_TYPES)
                 },
                 shape = RoundedCornerShape(10.dp)
             ) {

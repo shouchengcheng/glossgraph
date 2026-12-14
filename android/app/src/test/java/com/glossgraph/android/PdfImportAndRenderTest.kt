@@ -1,5 +1,6 @@
 package com.glossgraph.android
 
+import com.glossgraph.android.core.DocumentFormat
 import com.glossgraph.android.doc.DocumentImportHelper
 import com.glossgraph.android.doc.LocalFileCopyResult
 import com.glossgraph.android.doc.LocalPdfPathValidation
@@ -152,6 +153,69 @@ class PdfImportAndRenderTest {
     }
 
     @Test
+    fun resolveCanonicalExtensionPreventsDottedFilenameCorruption() {
+        assertEquals("pdf", DocumentImportHelper.resolveCanonicalExtension(DocumentFormat.Pdf, "12 论文", "application/pdf"))
+        assertEquals("pdf", DocumentImportHelper.resolveCanonicalExtension(DocumentFormat.Pdf, "", "application/octet-stream"))
+        assertEquals("md", DocumentImportHelper.resolveCanonicalExtension(DocumentFormat.Markdown, "v2", "text/markdown"))
+        assertEquals("jpg", DocumentImportHelper.resolveCanonicalExtension(DocumentFormat.Image, "", "image/jpeg"))
+        assertEquals("webp", DocumentImportHelper.resolveCanonicalExtension(DocumentFormat.Image, "webp", "image/webp"))
+    }
+
+    @Test
+    fun hasPdfMagicHeaderAcceptsStandardAndOffsetHeadersAndRejectsHtml() {
+        val validPdf = File(tempDir, "valid.pdf").apply {
+            writeBytes("%PDF-1.7\n1 0 obj\nendobj".toByteArray())
+        }
+        assertTrue(DocumentImportHelper.hasPdfMagicHeader(validPdf))
+
+        val offsetPdf = File(tempDir, "bom.pdf").apply {
+            writeBytes(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + "%PDF-1.4\n".toByteArray())
+        }
+        assertTrue(DocumentImportHelper.hasPdfMagicHeader(offsetPdf))
+
+        val htmlErrorPage = File(tempDir, "fake.pdf").apply {
+            writeText("<!DOCTYPE html><html><body>403 Forbidden</body></html>")
+        }
+        assertFalse(DocumentImportHelper.hasPdfMagicHeader(htmlErrorPage))
+
+        val emptyFile = File(tempDir, "zero.pdf").apply { createNewFile() }
+        assertFalse(DocumentImportHelper.hasPdfMagicHeader(emptyFile))
+    }
+
+    @Test
+    fun computeSafePageBitmapSizePreservesAspectRatioUnderTextureCaps() {
+        // Standard A4 portrait page at 1080px viewport
+        val (a4W, a4H) = DocumentImportHelper.computeSafePageBitmapSize(
+            pageWidth = 595,
+            pageHeight = 842,
+            targetWidthPx = 1080
+        )
+        assertEquals(1088, a4W)
+        assertTrue("A4 height should stay within safe cap", a4H in 1530..1550)
+
+        // Ultra-tall 1:6 receipt PDF must scale width down proportionally instead of stretching
+        val (tallW, tallH) = DocumentImportHelper.computeSafePageBitmapSize(
+            pageWidth = 400,
+            pageHeight = 2400,
+            targetWidthPx = 1080
+        )
+        assertEquals(DocumentImportHelper.MAX_RENDER_HEIGHT_PX, tallH)
+        assertEquals(512, tallW)
+    }
+
+    @Test
+    fun formatFileDiagnosticReportsExistenceAndByteSize() {
+        val existing = File(tempDir, "sample.pdf").apply { writeBytes("%PDF-1.4\n1234".toByteArray()) }
+        val diag = DocumentImportHelper.formatFileDiagnostic(existing.absolutePath)
+        assertTrue(diag.contains("sample.pdf"))
+        assertTrue(diag.contains("exists=true"))
+        assertTrue(diag.contains("size=${existing.length()}B"))
+
+        val contentDiag = DocumentImportHelper.formatFileDiagnostic("content://provider/doc/99")
+        assertTrue(contentDiag.contains("content://"))
+    }
+
+    @Test
     fun sanitizeRenderWidthPxQuantizesAndClampsToSafeBounds() {
         assertEquals(384, DocumentImportHelper.sanitizeRenderWidthPx(100))
         assertEquals(1088, DocumentImportHelper.sanitizeRenderWidthPx(1080))
@@ -200,5 +264,22 @@ class PdfImportAndRenderTest {
 
         assertEquals(1, maxObservedConcurrency.get())
         assertEquals((0 until 12).toList(), completedPages)
+    }
+
+    @Test
+    fun proguardRulesKeepCoreSerializationRoomAndPdfPipelineClasses() {
+        val proguardFile = listOf(
+            File("proguard-rules.pro"),
+            File("app/proguard-rules.pro"),
+            File("android/app/proguard-rules.pro")
+        ).firstOrNull { it.exists() }
+        assertTrue("proguard-rules.pro must exist", proguardFile != null)
+        val content = proguardFile!!.readText()
+        assertTrue(content.contains("Signature"))
+        assertTrue(content.contains("com.glossgraph.android.core.**"))
+        assertTrue(content.contains("com.glossgraph.android.data.**"))
+        assertTrue(content.contains("com.glossgraph.android.doc.**"))
+        assertTrue(content.contains("com.glossgraph.android.GlossViewModel"))
+        assertTrue(content.contains("native <methods>;"))
     }
 }

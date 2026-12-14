@@ -32,6 +32,7 @@ interface LibraryPaneProps {
   activeDocId: string | null;
   onOpenDocument: (docId: string) => void;
   onImportDocument: (doc: GlossDocument) => void;
+  onImportError?: (message: string) => void;
   onDeleteDocument: (docId: string, keepCards: boolean) => void;
   onInspectCard: (cardId: string) => void;
   onLocateCardInMindMap: (cardId: string) => void;
@@ -51,6 +52,7 @@ export const LibraryPane: React.FC<LibraryPaneProps> = ({
   activeDocId,
   onOpenDocument,
   onImportDocument,
+  onImportError,
   onDeleteDocument,
   onInspectCard,
   onLocateCardInMindMap,
@@ -99,8 +101,13 @@ export const LibraryPane: React.FC<LibraryPaneProps> = ({
     const files = e.target.files ? Array.from(e.target.files) : [];
     if (files.length === 0) return;
     for (const file of files) {
-      const doc = await importFileToDocument(file);
-      onImportDocument(doc);
+      try {
+        const doc = await importFileToDocument(file);
+        onImportDocument(doc);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        onImportError?.(msg || `导入《${file.name}》失败`);
+      }
     }
     e.target.value = '';
   };
