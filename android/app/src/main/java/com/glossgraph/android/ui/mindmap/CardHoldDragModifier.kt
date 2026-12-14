@@ -22,7 +22,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Draw-phase-only visual state for a single MindMap card's 1000ms hold-to-drag lifecycle.
+ * Draw-phase-only visual state for a single MindMap card's 500ms hold-to-drag lifecycle.
  * Read exclusively inside `Modifier.graphicsLayer` and `drawWithContent` so holding progress
  * and 60/120FPS drag translation incur ZERO node recompositions.
  */
@@ -52,10 +52,10 @@ class CardHoldVisualState {
  * Compose gesture modifier wired to [CardHoldDragStateMachine]:
  * - MUST be placed BEFORE `.graphicsLayer { translationX = visualState.dragOffsetWorldX; ... }`
  *   so pointer coordinates stay in the card's stationary local world frame (zero oscillation).
- * - During the `0..1000ms` holding phase, pointer events are NOT consumed so the parent
+ * - During the `0..500ms` holding phase, pointer events are NOT consumed so the parent
  *   `MindMapGestureModifier` seamlessly takes over single-finger canvas pan (move > touchSlop)
  *   or two-finger pinch zoom (2nd pointer down) without stutter or jump.
- * - At `1000ms`, triggers [HapticFeedbackType.LongPress], elevates the card (`scale = 1.04f`),
+ * - At `500ms`, triggers [HapticFeedbackType.LongPress], elevates the card (`scale = 1.04f`),
  *   and consumes pointer events exclusively for zero-recomposition GPU card dragging.
  * - On `PointerUp`: commits final world coordinates once.
  * - On `PointerCancel`: losslessly rolls back `visualState` to original position with zero DB writes.

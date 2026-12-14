@@ -1,6 +1,5 @@
 package com.glossgraph.android.ui
 
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -21,6 +20,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.PointMode
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -55,6 +56,8 @@ import com.glossgraph.android.ui.workspace.WorkspaceLayoutRules
 import java.io.File
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.withContext
 
 /**
@@ -134,7 +137,65 @@ fun MindMapCanvas(
         }
     }
 
+    // O(1) Uniform Grid spatial index rebuilt only when node topology/sizes change (never during pan/zoom)
+    val spatialIndex = remember(nodeList, nodeEstimatedSizes) {
+        val entries = nodeList.map { n ->
+            val sz = nodeEstimatedSizes[n.id]
+            val w = sz?.width ?: 240f
+            val h = sz?.height ?: 120f
+            SpatialNodeEntry(
+                id = n.id,
+                left = n.x,
+                top = n.y,
+                right = n.x + w,
+                bottom = n.y + h
+            )
+        }
+        UniformGridSpatialIndex.fromEntries(entries)
+    }
+
+    val childrenByParentId = remember(nodeList) {
+        nodeList.filter { it.parentId != null }.groupBy { it.parentId!! }
+    }
+
+    // Viewport-driven texture residency set (updated ONLY 180ms after camera settles -> 0 recomps during pan/zoom/fling)
+    var residentNodeIds by remember { mutableStateOf<Set<String>?>(null) }
+    LaunchedEffect(spatialIndex, viewportSize, snapshot.anchors, snapshot.cards, textureCache) {
+        if (viewportSize.width <= 1 || viewportSize.height <= 1) return@LaunchedEffect
+        snapshotFlow { Triple(camera.panX, camera.panY, camera.zoom) }
+            .collectLatest { (px, py, z) ->
+                if (residentNodeIds != null) {
+                    delay(180L)
+                }
+                val cam = CameraTransform(panX = px, panY = py, zoom = z)
+                val residencyRect = RegionTextureDecodePolicy.computeResidencyWorldRect(
+                    camera = cam,
+                    viewportWidthPx = viewportSize.width.toFloat(),
+                    viewportHeightPx = viewportSize.height.toFloat(),
+                    screenMarginFactor = RegionTextureDecodePolicy.RESIDENCY_SCREEN_MARGIN_FACTOR
+                )
+                val nextResident = spatialIndex.queryRect(residencyRect)
+                if (nextResident != residentNodeIds) {
+                    residentNodeIds = nextResident
+                }
+                if (textureCache != null) {
+                    val activeHashes = HashSet<String>(nextResident.size)
+                    for (nodeId in nextResident) {
+                        val node = snapshot.mindMapNodes[nodeId] ?: continue
+                        val card = snapshot.cards[node.cardId] ?: continue
+                        val anchor = snapshot.resolvableSourceAnchor(card) ?: continue
+                        val region = anchor.payload as? AnchorPayload.Region ?: continue
+                        if (region.imageBlobHash.isNotBlank()) {
+                            activeHashes.add(region.imageBlobHash)
+                        }
+                    }
+                    textureCache.retainOnly(activeHashes)
+                }
+            }
+    }
+
     val reusablePath = remember { Path() }
+    val reusableDots = remember { ArrayList<Offset>(512) }
     val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f) }
 
     val fitToView = remember(nodeList, nodeEstimatedSizes, viewportSize, camera) {
@@ -229,53 +290,88 @@ fun MindMapCanvas(
             }.coerceAtLeast(14f)
             val startX = ((panX % step) + step) % step
             val startY = ((panY % step) + step) % step
+            reusableDots.clear()
             var gx = startX
             while (gx < size.width) {
                 var gy = startY
                 while (gy < size.height) {
-                    drawCircle(
-                        color = GlossColors.BorderSubtle,
-                        radius = 1.25f,
-                        center = Offset(gx, gy)
-                    )
+                    reusableDots.add(Offset(gx, gy))
                     gy += step
                 }
                 gx += step
             }
-
-            val strokeWidth = (2f * zoom).coerceIn(1f, 3.5f)
-            for (node in nodeList) {
-                val parentId = node.parentId ?: continue
-                val parent = snapshot.mindMapNodes[parentId] ?: continue
-                if (parent.collapsed) continue
-
-                val parentW = nodeEstimatedSizes[parent.id]?.width ?: 240f
-                val parentH = nodeEstimatedSizes[parent.id]?.height ?: 96f
-                val childH = nodeEstimatedSizes[node.id]?.height ?: 96f
-
-                val wx1 = parent.x + parentW
-                val wy1 = parent.y + parentH * 0.5f
-                val wx2 = node.x
-                val wy2 = node.y + childH * 0.5f
-
-                if (!MindMapCameraMath.edgeIntersectsViewport(wx1, wy1, wx2, wy2, visibleWorld)) {
-                    continue
-                }
-
-                val sx1 = wx1 * zoom + panX
-                val sy1 = wy1 * zoom + panY
-                val sx2 = wx2 * zoom + panX
-                val sy2 = wy2 * zoom + panY
-                val midX = (sx1 + sx2) * 0.5f
-
-                reusablePath.reset()
-                reusablePath.moveTo(sx1, sy1)
-                reusablePath.cubicTo(midX, sy1, midX, sy2, sx2, sy2)
-                drawPath(
-                    path = reusablePath,
-                    color = GlossColors.EdgeStroke,
-                    style = Stroke(width = strokeWidth)
+            if (reusableDots.isNotEmpty()) {
+                drawPoints(
+                    points = reusableDots,
+                    pointMode = PointMode.Points,
+                    color = GlossColors.BorderSubtle,
+                    strokeWidth = 2.5f,
+                    cap = StrokeCap.Round
                 )
+            }
+
+            // O(1) UniformGrid frustum query for visible tree edges (avoids O(N) full-node loop)
+            val strokeWidth = (2f * zoom).coerceIn(1f, 3.5f)
+            val visibleNodeIds = spatialIndex.queryRect(visibleWorld)
+            val drawnEdgeChildren = HashSet<String>(visibleNodeIds.size * 2)
+            for (visibleId in visibleNodeIds) {
+                val visibleNode = snapshot.mindMapNodes[visibleId] ?: continue
+                // Edge from visibleNode's parent -> visibleNode
+                val parentId = visibleNode.parentId
+                if (parentId != null && drawnEdgeChildren.add(visibleNode.id)) {
+                    val parent = snapshot.mindMapNodes[parentId]
+                    if (parent != null && !parent.collapsed) {
+                        val parentW = nodeEstimatedSizes[parent.id]?.width ?: 240f
+                        val parentH = nodeEstimatedSizes[parent.id]?.height ?: 96f
+                        val childH = nodeEstimatedSizes[visibleNode.id]?.height ?: 96f
+                        val wx1 = parent.x + parentW
+                        val wy1 = parent.y + parentH * 0.5f
+                        val wx2 = visibleNode.x
+                        val wy2 = visibleNode.y + childH * 0.5f
+                        val sx1 = wx1 * zoom + panX
+                        val sy1 = wy1 * zoom + panY
+                        val sx2 = wx2 * zoom + panX
+                        val sy2 = wy2 * zoom + panY
+                        val midX = (sx1 + sx2) * 0.5f
+                        reusablePath.reset()
+                        reusablePath.moveTo(sx1, sy1)
+                        reusablePath.cubicTo(midX, sy1, midX, sy2, sx2, sy2)
+                        drawPath(
+                            path = reusablePath,
+                            color = GlossColors.EdgeStroke,
+                            style = Stroke(width = strokeWidth)
+                        )
+                    }
+                }
+                // Edges from visibleNode -> its direct children
+                if (!visibleNode.collapsed) {
+                    val children = childrenByParentId[visibleNode.id]
+                    if (children != null) {
+                        val parentW = nodeEstimatedSizes[visibleNode.id]?.width ?: 240f
+                        val parentH = nodeEstimatedSizes[visibleNode.id]?.height ?: 96f
+                        for (child in children) {
+                            if (!drawnEdgeChildren.add(child.id)) continue
+                            val childH = nodeEstimatedSizes[child.id]?.height ?: 96f
+                            val wx1 = visibleNode.x + parentW
+                            val wy1 = visibleNode.y + parentH * 0.5f
+                            val wx2 = child.x
+                            val wy2 = child.y + childH * 0.5f
+                            val sx1 = wx1 * zoom + panX
+                            val sy1 = wy1 * zoom + panY
+                            val sx2 = wx2 * zoom + panX
+                            val sy2 = wy2 * zoom + panY
+                            val midX = (sx1 + sx2) * 0.5f
+                            reusablePath.reset()
+                            reusablePath.moveTo(sx1, sy1)
+                            reusablePath.cubicTo(midX, sy1, midX, sy2, sx2, sy2)
+                            drawPath(
+                                path = reusablePath,
+                                color = GlossColors.EdgeStroke,
+                                style = Stroke(width = strokeWidth)
+                            )
+                        }
+                    }
+                }
             }
 
             if (showBacklinks) {
@@ -350,6 +446,7 @@ fun MindMapCanvas(
                         effectiveAlpha = effectiveAlpha,
                         estimatedWidthWorld = estSize?.width ?: 240f,
                         estimatedHeightWorld = estSize?.height ?: 120f,
+                        isTextureResident = residentNodeIds == null || node.id in residentNodeIds!!,
                         viewportSizeProvider = { viewportSize },
                         camera = camera,
                         livePreview = liveRegionPreviews[card.id],
@@ -385,16 +482,18 @@ fun MindMapCanvas(
         }
 
         // Viewport-Clamped 3-Way Placement Popover for Candidate Target Node B
+        // Snapshot camera only when candidateId changes so panning/zooming never triggers recomposition
         val candidateId = reparentState?.candidateTargetNodeId
         val candidateNode = candidateId?.let { snapshot.mindMapNodes[it] }
         if (reparentState != null && candidateNode != null && viewportSize.width > 1) {
+            val anchoredCamera = remember(candidateId, viewportSize) { camera.snapshot() }
             val cSize = nodeEstimatedSizes[candidateNode.id]
             val worldCenterX = candidateNode.x + (cSize?.width ?: 240f) * 0.5f
             val worldTopY = candidateNode.y
             val (screenCenterX, screenCenterY) = MindMapCameraMath.worldToScreen(
                 worldX = worldCenterX,
                 worldY = worldTopY,
-                camera = camera.snapshot()
+                camera = anchoredCamera
             )
             val targetCard = snapshot.cards[candidateNode.cardId]
             MindMapReparentPlacementPopover(
@@ -475,6 +574,7 @@ private fun MindMapCardNodeItem(
     effectiveAlpha: Float,
     estimatedWidthWorld: Float,
     estimatedHeightWorld: Float,
+    isTextureResident: Boolean,
     viewportSizeProvider: () -> IntSize,
     camera: MindMapCameraState,
     livePreview: LiveRegionPreview?,
@@ -560,7 +660,7 @@ private fun MindMapCardNodeItem(
                 drawContent()
                 val charge = holdVisualState.chargeProgress
                 if (charge > 0f && !holdVisualState.isDragging) {
-                    // Minimalist low-saturation top-edge charge progress (200ms..1000ms)
+                    // Minimalist low-saturation top-edge charge progress (200ms..500ms)
                     val barHeight = 2.5.dp.toPx()
                     val insetX = 8.dp.toPx()
                     val trackWidth = (size.width - insetX * 2f).coerceAtLeast(0f)
@@ -659,14 +759,19 @@ private fun MindMapCardNodeItem(
                 val context = LocalContext.current
                 val blobHash = regionPayload.imageBlobHash
                 val versionTag = textureVersionByHash[blobHash] ?: 0L
-                val cachedBitmap = remember(blobHash, versionTag) {
-                    textureCache?.get(blobHash)
+                val cachedBitmap = remember(blobHash, versionTag, isTextureResident) {
+                    if (isTextureResident) textureCache?.get(blobHash) else null
                 }
                 val cropBitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(
                     initialValue = cachedBitmap,
                     key1 = blobHash,
-                    key2 = versionTag
+                    key2 = versionTag,
+                    key3 = isTextureResident
                 ) {
+                    if (!isTextureResident) {
+                        value = null
+                        return@produceState
+                    }
                     if (cachedBitmap != null) {
                         value = cachedBitmap
                         return@produceState
@@ -675,9 +780,8 @@ private fun MindMapCardNodeItem(
                         val resolved = resolveAssetFile(blobHash)
                             ?: File(File(context.filesDir, "blobs"), "$blobHash.png")
                         if (resolved.exists()) {
-                            BitmapFactory.decodeFile(resolved.absolutePath)
-                                ?.asImageBitmap()
-                                ?.also { textureCache?.putImageBitmap(blobHash, it) }
+                            textureCache?.decodeAndCacheFromFile(blobHash, resolved)
+                                ?: RegionBitmapTextureCache.decodeDownsampledBitmap(resolved)?.asImageBitmap()
                         } else {
                             null
                         }

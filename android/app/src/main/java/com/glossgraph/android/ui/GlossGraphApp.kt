@@ -56,6 +56,9 @@ import com.glossgraph.android.core.Document
 import com.glossgraph.android.core.DocumentFormat
 import com.glossgraph.android.core.NormRect
 import com.glossgraph.android.doc.DocumentImportHelper
+import com.glossgraph.android.doc.PdfRenderStage
+import com.glossgraph.android.doc.PdfSlidingWindowPolicy
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import com.glossgraph.android.ui.document.EditableRegionBox
@@ -507,7 +510,7 @@ private fun ReaderTabView(
         snapshotFlow { pageListState.firstVisibleItemIndex }
             .distinctUntilChanged()
             .collect { visibleIdx ->
-                viewModel.setCurrentPage(visibleIdx)
+                viewModel.onVisiblePdfPageChanged(doc.id, visibleIdx)
             }
     }
 
@@ -766,15 +769,47 @@ private fun ReaderPdfPageCard(
             return@produceState
         }
         value = null
-        value = viewModel.renderDocumentPage(
-            doc = doc,
-            pageIdx = pageIdx,
-            targetWidthPx = renderWidthPx
-        )
+        if (doc.format == DocumentFormat.Pdf) {
+            // Stage 1: Instant 0.4x preview (or direct FullHd hit if already cached)
+            val preview = viewModel.renderDocumentPage(
+                doc = doc,
+                pageIdx = pageIdx,
+                targetWidthPx = renderWidthPx,
+                stage = PdfRenderStage.Preview04x
+            )
+            value = preview
+            // Stage 2: Settle 80ms so fast-flung off-screen pages cancel before HD work begins
+            if (preview is DocumentPageRenderState.Ready && preview.stage == PdfRenderStage.Preview04x) {
+                delay(PdfSlidingWindowPolicy.HD_SETTLE_DELAY_MS)
+                val hd = viewModel.renderDocumentPage(
+                    doc = doc,
+                    pageIdx = pageIdx,
+                    targetWidthPx = renderWidthPx,
+                    stage = PdfRenderStage.FullHd
+                )
+                if (hd is DocumentPageRenderState.Ready) {
+                    value = hd
+                }
+            }
+        } else {
+            value = viewModel.renderDocumentPage(
+                doc = doc,
+                pageIdx = pageIdx,
+                targetWidthPx = renderWidthPx,
+                stage = PdfRenderStage.FullHd
+            )
+        }
     }
     val readyState = pageRenderState as? DocumentPageRenderState.Ready
     val errorState = pageRenderState as? DocumentPageRenderState.Error
     val isLoading = pageRenderState == null
+    val latestRawBitmap by rememberUpdatedState(readyState?.rawBitmap)
+
+    DisposableEffect(doc.id, pageIdx) {
+        onDispose {
+            viewModel.recycleDetachedPageBitmap(latestRawBitmap)
+        }
+    }
 
     val editableBoxes = remember(state.snapshot.anchors, state.snapshot.cards, doc.id, pageIdx) {
         state.snapshot.anchors.values

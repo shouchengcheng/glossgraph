@@ -3,17 +3,17 @@ import { MINDMAP_MIN_ZOOM } from './mindmapCamera';
 /**
  * Pure TypeScript state machine isomorphic to Kotlin `CardHoldDragStateMachine.kt`.
  *
- * Enforces the 1000ms hold-to-drag contract for MindMap cards:
+ * Enforces the 500ms hold-to-drag contract for MindMap cards:
  * - `0..200ms`: silent (chargeProgress === 0), preserving crisp single-tap feel.
- * - `200..1000ms`: monotonic 0..1 charge progress for minimalist edge indicator.
- * - `<1000ms` release within `touchSlopPx`: TapSelect.
- * - `<1000ms` move > `touchSlopPx` (10–12px): cancel hold, hand off seamlessly to canvas pan.
- * - `<1000ms` 2nd pointer down: cancel hold, hand off seamlessly to 2-finger pinch zoom.
- * - `>=1000ms` within `touchSlopPx`: activate drag with lift/haptic feedback.
+ * - `200..500ms`: monotonic 0..1 charge progress for minimalist edge indicator.
+ * - `<500ms` release within `touchSlopPx`: TapSelect.
+ * - `<500ms` move > `touchSlopPx` (10–12px): cancel hold, hand off seamlessly to canvas pan.
+ * - `<500ms` 2nd pointer down: cancel hold, hand off seamlessly to 2-finger pinch zoom.
+ * - `>=500ms` within `touchSlopPx`: activate drag with lift/haptic feedback.
  * - `PointerUp` while dragging: single atomic CommitMove.
  * - `PointerCancel` while dragging: lossless Rollback to original world coordinates.
  */
-export const CARD_DRAG_HOLD_TIMEOUT_MS = 1000;
+export const CARD_DRAG_HOLD_TIMEOUT_MS = 500;
 export const CARD_DRAG_FEEDBACK_DELAY_MS = 200;
 export const CARD_DRAG_LIFT_SCALE = 1.04;
 export const DEFAULT_CARD_DRAG_TOUCH_SLOP_PX = 11;

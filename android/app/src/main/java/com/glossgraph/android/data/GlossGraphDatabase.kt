@@ -14,6 +14,8 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.glossgraph.android.core.*
 import java.io.File
 import kotlinx.serialization.encodeToString
@@ -143,7 +145,11 @@ data class CardAnchorEntity(
     foreignKeys = [
         ForeignKey(entity = CardEntity::class, parentColumns = ["id"], childColumns = ["card_id"], onDelete = ForeignKey.CASCADE)
     ],
-    indices = [Index(value = ["card_id"]), Index(value = ["parent_id"])]
+    indices = [
+        Index(value = ["card_id"]),
+        Index(value = ["parent_id"]),
+        Index(value = ["parent_id", "order_index"])
+    ]
 )
 data class MindMapNodeEntity(
     @PrimaryKey val id: String,
@@ -194,8 +200,14 @@ interface GlossGraphDao {
     @Query("SELECT * FROM card_anchors ORDER BY sort_order ASC")
     suspend fun getAllCardAnchors(): List<CardAnchorEntity>
 
-    @Query("SELECT * FROM mindmap_nodes")
+    @Query("SELECT * FROM anchors WHERE doc_id = :docId AND page_idx = :pageIdx")
+    suspend fun getAnchorsForPage(docId: String, pageIdx: Int): List<AnchorEntity>
+
+    @Query("SELECT * FROM mindmap_nodes ORDER BY parent_id, order_index ASC")
     suspend fun getAllNodes(): List<MindMapNodeEntity>
+
+    @Query("SELECT * FROM mindmap_nodes WHERE parent_id = :parentId ORDER BY order_index ASC")
+    suspend fun getChildrenOrdered(parentId: String): List<MindMapNodeEntity>
 
     @Query("SELECT * FROM card_links")
     suspend fun getAllLinks(): List<CardLinkEntity>
@@ -296,6 +308,38 @@ interface GlossGraphDao {
     }
 }
 
+/**
+ * Pure JVM testable SQLite performance PRAGMA & index migration configuration.
+ * - `journal_mode = WAL`: concurrent reads during background writes
+ * - `synchronous = NORMAL`: safe under WAL with ~3-5x faster commit latency than FULL
+ * - `temp_store = MEMORY`: keeps temp B-trees/sorts in RAM instead of flash storage
+ * - `busy_timeout = 5000`: avoids transient SQLITE_BUSY under concurrent IO workers
+ */
+object DatabasePragmaConfig {
+    const val SCHEMA_VERSION = 5
+    const val JOURNAL_MODE_WAL_SQL = "PRAGMA journal_mode = WAL"
+    const val SYNCHRONOUS_NORMAL_SQL = "PRAGMA synchronous = NORMAL"
+    const val TEMP_STORE_MEMORY_SQL = "PRAGMA temp_store = MEMORY"
+    const val BUSY_TIMEOUT_MS = 5000
+    const val BUSY_TIMEOUT_SQL = "PRAGMA busy_timeout = $BUSY_TIMEOUT_MS"
+    const val FOREIGN_KEYS_ON_SQL = "PRAGMA foreign_keys = ON"
+
+    const val INDEX_ANCHORS_DOC_PAGE_NAME = "index_anchors_doc_id_page_idx"
+    const val INDEX_MINDMAP_PARENT_ORDER_NAME = "index_mindmap_nodes_parent_id_order_index"
+    const val MIGRATION_4_5_SQL =
+        "CREATE INDEX IF NOT EXISTS $INDEX_MINDMAP_PARENT_ORDER_NAME ON mindmap_nodes(parent_id, order_index)"
+
+    val ON_OPEN_EXEC_PRAGMAS: List<String> = listOf(
+        SYNCHRONOUS_NORMAL_SQL,
+        TEMP_STORE_MEMORY_SQL,
+        FOREIGN_KEYS_ON_SQL
+    )
+
+    val ON_OPEN_QUERY_PRAGMAS: List<String> = listOf(
+        BUSY_TIMEOUT_SQL
+    )
+}
+
 @Database(
     entities = [
         DocumentEntity::class,
@@ -306,27 +350,57 @@ interface GlossGraphDao {
         CardLinkEntity::class,
         WorkspaceMetaEntity::class
     ],
-    version = 4,
+    version = DatabasePragmaConfig.SCHEMA_VERSION,
     exportSchema = false
 )
 abstract class GlossGraphDatabase : RoomDatabase() {
     abstract fun dao(): GlossGraphDao
 
     companion object {
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(DatabasePragmaConfig.MIGRATION_4_5_SQL)
+            }
+        }
+
+        private val PRAGMA_CALLBACK = object : RoomDatabase.Callback() {
+            override fun onOpen(db: SupportSQLiteDatabase) {
+                super.onOpen(db)
+                for (pragma in DatabasePragmaConfig.ON_OPEN_EXEC_PRAGMAS) {
+                    db.execSQL(pragma)
+                }
+                for (pragma in DatabasePragmaConfig.ON_OPEN_QUERY_PRAGMAS) {
+                    db.query(pragma).use { cursor ->
+                        cursor.moveToFirst()
+                    }
+                }
+            }
+        }
+
         fun defaultVaultPaths(context: Context): VaultPaths =
             VaultPaths(File(context.applicationContext.filesDir, "vault"))
 
+        /**
+         * Opens the Vault SQLite database with WAL + NORMAL + MEMORY PRAGMAs and schema migrations.
+         * Callers MUST invoke this on a background IO dispatcher (`Dispatchers.IO`) to keep
+         * cold-start disk I/O strictly off the Android main thread.
+         */
         fun open(
             context: Context,
-            vaultPaths: VaultPaths = defaultVaultPaths(context)
+            vaultPaths: VaultPaths = defaultVaultPaths(context),
+            ensureDirectories: Boolean = true
         ): GlossGraphDatabase {
-            vaultPaths.ensureDirectories()
+            if (ensureDirectories) {
+                vaultPaths.ensureDirectories()
+            }
             return Room.databaseBuilder(
                 context.applicationContext,
                 GlossGraphDatabase::class.java,
                 vaultPaths.dbFile.absolutePath
             )
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
+                .addMigrations(MIGRATION_4_5)
+                .addCallback(PRAGMA_CALLBACK)
                 .build()
         }
     }

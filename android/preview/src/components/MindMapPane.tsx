@@ -160,7 +160,7 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
   const velocitySamplesRef = useRef<Array<{ x: number; y: number; t: number }>>([]);
   const panMovedRef = useRef<boolean>(false);
 
-  // 1000ms hold-to-drag state machine & zero-rerender visual refs
+  // 500ms hold-to-drag state machine & zero-rerender visual refs
   const holdMachineRef = useRef<CardHoldDragStateMachine>(new CardHoldDragStateMachine());
   const holdRafRef = useRef<number>(0);
   const [activeDragNodeId, setActiveDragNodeId] = useState<string | null>(null);
@@ -504,7 +504,7 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
     ]
   );
 
-  // Unified 1-finger pan + 2-finger centroid pinch + 1000ms hold-to-drag card handoff + fling
+  // Unified 1-finger pan + 2-finger centroid pinch + 500ms hold-to-drag card handoff + fling
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     cancelFling();
     const target = e.target as HTMLElement;
@@ -537,7 +537,7 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
       return;
     }
 
-    // Single pointer down: arm canvas tracking AND (if on a card) arm 1000ms hold-to-drag
+    // Single pointer down: arm canvas tracking AND (if on a card) arm 500ms hold-to-drag
     panMovedRef.current = false;
     prevCentroidRef.current = { x: localX, y: localY };
     prevPinchDistRef.current = null;
@@ -639,7 +639,7 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
         return;
       }
       if (eff.kind === 'handOffToCanvasPan') {
-        // Moved beyond touchSlop before 1000ms -> cancel card hold and fall through seamlessly to canvas pan!
+        // Moved beyond touchSlop before 500ms -> cancel card hold and fall through seamlessly to canvas pan!
         stopHoldTicker();
         clearCardHoldVisual(eff.nodeId);
       }
@@ -1080,7 +1080,7 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
                     : ''
                 } ${isPulsing ? 'animate-anchor-pulse' : ''}`}
               >
-                {/* Minimalist low-saturation 200ms..1000ms hold charge bar (zero React rerenders) */}
+                {/* Minimalist low-saturation 200ms..500ms hold charge bar (zero React rerenders) */}
                 <div
                   aria-hidden="true"
                   className="pointer-events-none absolute top-[2px] left-2 right-2 h-[2.5px] overflow-hidden rounded-full"

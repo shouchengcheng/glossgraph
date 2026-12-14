@@ -10,7 +10,6 @@ import android.net.Uri
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Log
-import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
@@ -25,15 +24,18 @@ import com.glossgraph.android.doc.AndroidPdfRendererPool
 import com.glossgraph.android.doc.DocumentImportHelper
 import com.glossgraph.android.doc.LocalFileCopyResult
 import com.glossgraph.android.doc.PdfRenderResult
+import com.glossgraph.android.doc.PdfRenderStage
+import com.glossgraph.android.doc.PdfSlidingWindowPolicy
 import com.glossgraph.android.graph.*
 import com.glossgraph.android.ui.mindmap.RegionBitmapTextureCache
+import com.glossgraph.android.ui.mindmap.RegionTextureDecodePolicy
 import com.glossgraph.android.ui.workspace.InspectorTab
 import com.glossgraph.android.ui.workspace.WorkspaceLayoutMode
 import com.glossgraph.android.ui.workspace.WorkspaceLayoutRules
 import java.io.File
-import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -88,7 +90,9 @@ sealed interface DocumentPageRenderState {
         val bitmap: ImageBitmap,
         val widthPx: Int,
         val heightPx: Int,
-        val durationMs: Long
+        val durationMs: Long,
+        val stage: PdfRenderStage = PdfRenderStage.FullHd,
+        val rawBitmap: Bitmap? = null
     ) : DocumentPageRenderState
 
     data class Error(val reason: String) : DocumentPageRenderState
@@ -135,8 +139,9 @@ data class GlossUiState(
 
 class GlossViewModel(application: Application) : AndroidViewModel(application) {
     val vaultPaths: VaultPaths = GlossGraphDatabase.defaultVaultPaths(application)
-    private val db = GlossGraphDatabase.open(application, vaultPaths)
-    private val repository = WorkspaceRepository(db.dao())
+    @Volatile
+    private var openedDb: GlossGraphDatabase? = null
+    private val repositoryDeferred = CompletableDeferred<WorkspaceRepository>()
     private val rendererPool = AndroidPdfRendererPool(application)
     private val assetStore = RegionAssetStore(vaultPaths)
     val textureCache = RegionBitmapTextureCache()
@@ -146,20 +151,32 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
     private val lastLiveEmitMsByCard = ConcurrentHashMap<String, Long>()
     private val pageImageCacheLock = Any()
     private var cachedPageImagesDocId: String? = null
-    private val pageImageLruCache: LruCache<Int, ImageBitmap> =
-        object : LruCache<Int, ImageBitmap>(PAGE_IMAGE_LRU_MAX_BYTES) {
-            override fun sizeOf(key: Int, value: ImageBitmap): Int {
-                val estimatedBytes = value.width.toLong() * value.height.toLong() * 4L
-                return estimatedBytes.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
-            }
-        }
+    /**
+     * Lightweight 3-page `ImageBitmap` wrapper window referencing the exact same `RGB_565`
+     * `Bitmap` instances owned by `rendererPool`'s 20 MB LRU (zero duplicate pixel allocation).
+     */
+    private val uiPageImageWindow = LinkedHashMap<Int, ImageBitmap>(4, 0.75f, true)
 
     private val _uiState = MutableStateFlow(GlossUiState())
     val uiState: StateFlow<GlossUiState> = _uiState.asStateFlow()
 
+    private suspend fun awaitRepository(): WorkspaceRepository = repositoryDeferred.await()
+
     init {
         viewModelScope.launch {
-            val loaded = withContext(Dispatchers.IO) { repository.loadSnapshot() }
+            val startNs = System.nanoTime()
+            val loaded = withContext(Dispatchers.IO) {
+                val database = GlossGraphDatabase.open(application, vaultPaths, ensureDirectories = true)
+                openedDb = database
+                val repo = WorkspaceRepository(database.dao())
+                repositoryDeferred.complete(repo)
+                repo.loadSnapshot()
+            }
+            val coldLoadMs = (System.nanoTime() - startNs) / 1_000_000L
+            Log.i(
+                PERF_TAG,
+                "db_cold_load_ms=$coldLoadMs docs=${loaded.documents.size} cards=${loaded.cards.size} nodes=${loaded.mindMapNodes.size}"
+            )
             engine = WorkspaceEngine(loaded)
             if (loaded.documents.isEmpty()) {
                 seedInitialWorkspace()
@@ -186,6 +203,24 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
         rendererPool.close()
         textureCache.evictAll()
         clearUiPageCache()
+        runCatching { openedDb?.close() }
+        openedDb = null
+    }
+
+    /**
+     * Responds to Android `ComponentCallbacks2.onTrimMemory` / `onLowMemory` by dropping
+     * page wrapper references, MindMap card textures, PDF page LRU, reuse pool, and native handles.
+     */
+    fun onTrimMemory(level: Int) {
+        clearUiPageCache()
+        textureCache.evictAll()
+        viewModelScope.launch {
+            rendererPool.trimMemory(level)
+        }
+        Log.i(
+            PERF_TAG,
+            "vm_trim_memory level=$level pdf_cache_bytes=${rendererPool.currentCacheBytes()} tex_cache_bytes=${textureCache.currentBytes()}"
+        )
     }
 
     private fun seedInitialWorkspace() {
@@ -345,8 +380,9 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
         val snap = engine.snapshot
         persistJob = viewModelScope.launch {
             delay(300L)
+            val repo = awaitRepository()
             withContext(Dispatchers.IO) {
-                repository.saveSnapshot(snap)
+                repo.saveSnapshot(snap)
             }
         }
     }
@@ -400,23 +436,45 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun getCachedPageImage(docId: String, pageIdx: Int): ImageBitmap? =
         synchronized(pageImageCacheLock) {
-            if (cachedPageImagesDocId == docId) pageImageLruCache.get(pageIdx) else null
+            if (cachedPageImagesDocId == docId) uiPageImageWindow[pageIdx] else null
         }
 
     private fun putCachedPageImage(docId: String, pageIdx: Int, image: ImageBitmap) {
         synchronized(pageImageCacheLock) {
             if (cachedPageImagesDocId != docId) {
-                pageImageLruCache.evictAll()
+                uiPageImageWindow.clear()
                 cachedPageImagesDocId = docId
             }
-            pageImageLruCache.put(pageIdx, image)
+            uiPageImageWindow[pageIdx] = image
+            while (uiPageImageWindow.size > MAX_UI_PAGE_WINDOW_ENTRIES) {
+                val oldestKey = uiPageImageWindow.keys.firstOrNull() ?: break
+                if (oldestKey == pageIdx) break
+                uiPageImageWindow.remove(oldestKey)
+            }
+        }
+    }
+
+    private fun trimUiPageCacheToWindow(docId: String, keepRange: IntRange) {
+        synchronized(pageImageCacheLock) {
+            if (cachedPageImagesDocId != docId) {
+                uiPageImageWindow.clear()
+                cachedPageImagesDocId = docId
+                return
+            }
+            val iter = uiPageImageWindow.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                if (entry.key !in keepRange) {
+                    iter.remove()
+                }
+            }
         }
     }
 
     private fun evictUiPageCacheForDocument(docId: String) {
         synchronized(pageImageCacheLock) {
             if (cachedPageImagesDocId == docId) {
-                pageImageLruCache.evictAll()
+                uiPageImageWindow.clear()
                 cachedPageImagesDocId = null
             }
         }
@@ -424,7 +482,7 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun clearUiPageCache() {
         synchronized(pageImageCacheLock) {
-            pageImageLruCache.evictAll()
+            uiPageImageWindow.clear()
             cachedPageImagesDocId = null
         }
     }
@@ -472,23 +530,47 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setCurrentPage(pageIdx: Int) {
         val doc = _uiState.value.activeDocument ?: return
-        val clamped = pageIdx.coerceIn(0, maxOf(0, doc.pageCount - 1))
-        if (clamped != _uiState.value.currentPageIdx) {
+        onVisiblePdfPageChanged(doc.id, pageIdx)
+    }
+
+    /**
+     * Updates the active PDF page index and immediately enforces the 3-page sliding window
+     * (`centerPage - 1 .. centerPage + 1`) across both the 20 MB native LRU and UI wrapper map.
+     */
+    fun onVisiblePdfPageChanged(docId: String, centerPageIdx: Int) {
+        val doc = engine.snapshot.documents[docId] ?: return
+        val totalPages = maxOf(1, doc.pageCount)
+        val clamped = centerPageIdx.coerceIn(0, totalPages - 1)
+        if (_uiState.value.activeDocId == docId && clamped != _uiState.value.currentPageIdx) {
             publish(currentPageIdx = clamped)
         }
+        if (doc.format == DocumentFormat.Pdf) {
+            val keepRange = PdfSlidingWindowPolicy.computeWindowRange(clamped, totalPages)
+            trimUiPageCacheToWindow(docId, keepRange)
+            rendererPool.trimToSlidingWindow(docId, clamped, totalPages)
+        }
+    }
+
+    /**
+     * Offers a detached `RGB_565` page bitmap back to the reuse pool after its Compose slot disposes.
+     */
+    fun recycleDetachedPageBitmap(bitmap: Bitmap?) {
+        rendererPool.recycleDetachedPageBitmap(bitmap)
     }
 
     suspend fun renderDocumentPage(
         doc: Document,
         pageIdx: Int,
-        targetWidthPx: Int
+        targetWidthPx: Int,
+        stage: PdfRenderStage = PdfRenderStage.FullHd
     ): DocumentPageRenderState {
         val result = when (doc.format) {
             DocumentFormat.Pdf -> rendererPool.renderPageResult(
                 docId = doc.id,
                 filePath = doc.filePath,
                 pageIndex = pageIdx,
-                targetWidthPx = targetWidthPx
+                targetWidthPx = targetWidthPx,
+                stage = stage
             )
             DocumentFormat.Image -> rendererPool.loadImageResult(
                 docId = doc.id,
@@ -508,7 +590,9 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
                     bitmap = imageBitmap,
                     widthPx = result.widthPx,
                     heightPx = result.heightPx,
-                    durationMs = result.durationMs
+                    durationMs = result.durationMs,
+                    stage = result.stage,
+                    rawBitmap = result.bitmap
                 )
             }
             is PdfRenderResult.Failure -> {
@@ -642,8 +726,9 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
             // Register and immediately persist to `.glossgraph/glossgraph.db` before activating
             persistJob?.cancel()
             engine.registerDocument(doc)
+            val repo = awaitRepository()
             val persistError = withContext(Dispatchers.IO) {
-                runCatching { repository.saveSnapshot(engine.snapshot) }.exceptionOrNull()
+                runCatching { repo.saveSnapshot(engine.snapshot) }.exceptionOrNull()
             }
             if (persistError != null) {
                 engine.deleteDocument(doc.id, keepCards = true)
@@ -726,7 +811,7 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
                 .mapNotNull { (it.payload as? AnchorPayload.Region)?.imageBlobHash }
                 .filter { it !in remainingHashes }
             viewModelScope.launch(Dispatchers.IO) {
-                repository.saveSnapshot(snap)
+                awaitRepository().saveSnapshot(snap)
                 assetStore.enqueueCardAssetDeletion(
                     cardId = docId,
                     blobHashesToDelete = orphanHashes,
@@ -787,7 +872,7 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
         )
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                repository.commitMindMapRelationChange(
+                awaitRepository().commitMindMapRelationChange(
                     snapshot = snap,
                     affectedNodeIds = result.affectedNodeIds,
                     createdGroupCard = result.createdGroupCard
@@ -987,8 +1072,18 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
 
         val cachedPageBitmap = rendererPool.peekCachedPage(anchor.docId, anchor.pageIdx)
         if (cachedPageBitmap != null && !cachedPageBitmap.isRecycled) {
-            val fastSlice = rendererPool.cropBitmapZeroEncode(cachedPageBitmap, finalRect)
+            val cropStartNs = System.nanoTime()
+            val fastSlice = rendererPool.cropBitmapZeroEncode(
+                source = cachedPageBitmap,
+                rect = finalRect,
+                maxOutputWidthPx = RegionTextureDecodePolicy.MAX_CARD_TEXTURE_WIDTH_PX
+            )
             textureCache.putBitmap(newBlobHash, fastSlice)
+            val cropUiMs = (System.nanoTime() - cropStartNs) / 1_000_000.0
+            Log.i(
+                PERF_TAG,
+                "crop_ui_ms=${"%.2f".format(cropUiMs)} mode=resize slice=${fastSlice.width}x${fastSlice.height} tex_cache_bytes=${textureCache.currentBytes()}"
+            )
         }
 
         val resizedNode = engine.snapshot.mindMapNodes.values.firstOrNull { it.cardId == cardId }
@@ -1040,12 +1135,23 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
 
-                    val cropped = rendererPool.cropBitmapZeroEncode(pageBitmap, finalRect)
+                    val fullCropped = rendererPool.cropBitmapZeroEncode(pageBitmap, finalRect)
                     if (cachedPageBitmap == null) {
-                        textureCache.putBitmap(newBlobHash, cropped)
+                        val cardPreview = rendererPool.cropBitmapZeroEncode(
+                            source = pageBitmap,
+                            rect = finalRect,
+                            maxOutputWidthPx = RegionTextureDecodePolicy.MAX_CARD_TEXTURE_WIDTH_PX
+                        )
+                        textureCache.putBitmap(newBlobHash, cardPreview)
                     }
-                    if (!cropped.compress(Bitmap.CompressFormat.PNG, 92, outStream)) {
-                        throw java.io.IOException("Failed to encode region PNG for $newBlobHash")
+                    try {
+                        if (!fullCropped.compress(Bitmap.CompressFormat.PNG, 92, outStream)) {
+                            throw java.io.IOException("Failed to encode region PNG for $newBlobHash")
+                        }
+                    } finally {
+                        if (fullCropped !== pageBitmap && !fullCropped.isRecycled) {
+                            fullCropped.recycle()
+                        }
                     }
                 },
                 persistDbTransaction = { committedHash ->
@@ -1056,7 +1162,7 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
                                 imageBlobHash = committedHash
                             )
                         )
-                        repository.updateRegionAnchorPayloadAtomic(anchorToCommit)
+                        awaitRepository().updateRegionAnchorPayloadAtomic(anchorToCommit)
                     }
                 },
                 onCommitted = { committedHash, committedRev ->
@@ -1117,71 +1223,118 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
         val sizes = estimateAllNodeSizes(engine.snapshot, _uiState.value.showNotes)
         val (nx, ny) = suggestChildPositionWithSizes(engine.snapshot, parentId, nodeSizes = sizes)
         val rev = assetStore.nextRevision()
-        val tempBlobHash = "region-${UUID.randomUUID().toString().take(8)}_v$rev"
+        val provisionalHash = "region-${UUID.randomUUID().toString().take(8)}_v$rev"
 
         val (card, node) = engine.createRegionExcerpt(
             docId = docId,
             pageIdx = clampedPageIdx,
             normRect = normRect,
-            imageBlobHash = tempBlobHash,
+            imageBlobHash = provisionalHash,
             caption = caption,
             color = color,
             mindMap = MindMapInsertSpec(parentId = parentId, x = nx, y = ny)
         )
+        val anchorId = card.anchorId ?: return
+        val canonicalHash = assetStore.versionedBlobHash(card.id, rev)
+        engine.updateRegionAnchor(
+            anchorId = anchorId,
+            normRect = normRect,
+            imageBlobHash = canonicalHash,
+            recordUndo = false
+        )
 
+        // Sub-2ms UI-thread crop directly from cached page RGB_565 bitmap (zero PNG encode on UI thread)
         val cachedPageBitmap = rendererPool.peekCachedPage(docId, clampedPageIdx)
         if (cachedPageBitmap != null && !cachedPageBitmap.isRecycled) {
-            val fastSlice = rendererPool.cropBitmapZeroEncode(cachedPageBitmap, normRect)
-            textureCache.putBitmap(tempBlobHash, fastSlice)
+            val cropStartNs = System.nanoTime()
+            val fastSlice = rendererPool.cropBitmapZeroEncode(
+                source = cachedPageBitmap,
+                rect = normRect,
+                maxOutputWidthPx = RegionTextureDecodePolicy.MAX_CARD_TEXTURE_WIDTH_PX
+            )
+            textureCache.putBitmap(canonicalHash, fastSlice)
+            val cropUiMs = (System.nanoTime() - cropStartNs) / 1_000_000.0
+            Log.i(
+                PERF_TAG,
+                "crop_ui_ms=${"%.2f".format(cropUiMs)} mode=create slice=${fastSlice.width}x${fastSlice.height} tex_cache_bytes=${textureCache.currentBytes()}"
+            )
         }
 
+        val snapshotToPersist = engine.snapshot
         publish(
             currentPageIdx = clampedPageIdx,
             selectedNodeId = node?.id,
             selectedCardId = card.id,
-            selectedRegionAnchorId = card.anchorId,
+            selectedRegionAnchorId = anchorId,
             inspectorTab = InspectorTab.Detail,
-            textureVersionByHash = _uiState.value.textureVersionByHash + (tempBlobHash to rev)
+            textureVersionByHash = _uiState.value.textureVersionByHash + (canonicalHash to rev)
         )
 
-        viewModelScope.launch {
-            var cropRenderError: String? = null
-            withContext(Dispatchers.IO) {
-                vaultPaths.ensureDirectories()
-                val pageBitmap = cachedPageBitmap?.takeIf { !it.isRecycled }
-                    ?: when (doc.format) {
-                        DocumentFormat.Pdf -> rendererPool.getOrRenderPageForCrop(doc.id, doc.filePath, clampedPageIdx)
-                        DocumentFormat.Image -> rendererPool.loadImageFromPath(doc.id, doc.filePath, 1280)
-                        else -> null
-                    }
-                    ?: if (doc.id.startsWith("doc-demo-")) {
-                        synthesizeFallbackPageBitmap(doc.title, clampedPageIdx)
-                    } else {
-                        cropRenderError = "无法光栅化《${doc.title}》第 ${clampedPageIdx + 1} 页以生成区域截图"
-                        null
-                    }
+        // Background single-threaded serial queue: atomic PNG write -> SQLite WAL commit
+        assetStore.enqueueRegionUpdate(
+            RegionPersistRequest(
+                cardId = card.id,
+                anchorId = anchorId,
+                normRect = normRect,
+                rev = rev,
+                previousNormRect = normRect,
+                previousBlobHash = "",
+                encodePng = { outStream ->
+                    val pageBitmap = cachedPageBitmap?.takeIf { !it.isRecycled }
+                        ?: runBlocking {
+                            when (doc.format) {
+                                DocumentFormat.Pdf -> rendererPool.getOrRenderPageForCrop(doc.id, doc.filePath, clampedPageIdx)
+                                DocumentFormat.Image -> rendererPool.loadImageFromPath(doc.id, doc.filePath, 1280)
+                                else -> null
+                            }
+                        }
+                        ?: if (doc.id.startsWith("doc-demo-")) {
+                            synthesizeFallbackPageBitmap(doc.title, clampedPageIdx)
+                        } else {
+                            throw java.io.IOException(
+                                "无法光栅化《${doc.title}》第 ${clampedPageIdx + 1} 页以生成区域截图"
+                            )
+                        }
 
-                if (pageBitmap != null) {
-                    val cropped = rendererPool.cropBitmapZeroEncode(pageBitmap, normRect)
-                    textureCache.putBitmap(tempBlobHash, cropped)
-                    val outFile = vaultPaths.assetFileForHash(tempBlobHash)
-                    runCatching {
-                        FileOutputStream(outFile).use { stream ->
-                            cropped.compress(Bitmap.CompressFormat.PNG, 92, stream)
-                            stream.flush()
+                    val fullCropped = rendererPool.cropBitmapZeroEncode(pageBitmap, normRect)
+                    if (cachedPageBitmap == null) {
+                        val cardPreview = rendererPool.cropBitmapZeroEncode(
+                            source = pageBitmap,
+                            rect = normRect,
+                            maxOutputWidthPx = RegionTextureDecodePolicy.MAX_CARD_TEXTURE_WIDTH_PX
+                        )
+                        textureCache.putBitmap(canonicalHash, cardPreview)
+                    }
+                    try {
+                        if (!fullCropped.compress(Bitmap.CompressFormat.PNG, 92, outStream)) {
+                            throw java.io.IOException("Failed to encode region PNG for $canonicalHash")
+                        }
+                    } finally {
+                        if (fullCropped !== pageBitmap && !fullCropped.isRecycled) {
+                            fullCropped.recycle()
                         }
                     }
+                },
+                persistDbTransaction = { _ ->
+                    runBlocking {
+                        awaitRepository().saveSnapshot(snapshotToPersist)
+                    }
+                },
+                onCommitted = { committedHash, committedRev ->
+                    viewModelScope.launch {
+                        publish(
+                            textureVersionByHash = _uiState.value.textureVersionByHash + (committedHash to (committedRev + 1L))
+                        )
+                    }
+                },
+                onFailureRollback = { _, _, err ->
+                    viewModelScope.launch {
+                        reportDocumentError(err.message ?: "生成区域截图落盘失败")
+                        scheduleDebouncedSave()
+                    }
                 }
-            }
-            if (cropRenderError != null) {
-                reportDocumentError(cropRenderError!!)
-            } else {
-                publish(
-                    textureVersionByHash = _uiState.value.textureVersionByHash + (tempBlobHash to (rev + 1L))
-                )
-            }
-            scheduleDebouncedSave()
-        }
+            )
+        )
     }
 
     fun updateCard(
@@ -1248,7 +1401,7 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
         )
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                repository.deleteCardAtomic(cardId, orphanAnchorIds)
+                awaitRepository().deleteCardAtomic(cardId, orphanAnchorIds)
                 assetStore.enqueueCardAssetDeletion(
                     cardId = cardId,
                     blobHashesToDelete = deletableHashes,
@@ -1278,6 +1431,7 @@ class GlossViewModel(application: Application) : AndroidViewModel(application) {
 
     private companion object {
         private const val LOG_TAG = "GlossPdf"
-        private const val PAGE_IMAGE_LRU_MAX_BYTES = 128 * 1024 * 1024
+        private const val PERF_TAG = "GlossPerf"
+        private const val MAX_UI_PAGE_WINDOW_ENTRIES = 3
     }
 }
