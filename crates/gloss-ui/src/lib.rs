@@ -755,9 +755,7 @@ pub fn render_workspace_ui(
         && intents.iter().any(|i| {
             matches!(
                 i,
-                UiIntent::ExtractTextExcerpt { .. }
-                    | UiIntent::CropRegionExcerpt { .. }
-                    | UiIntent::LocateAnchorInMindMap { .. }
+                UiIntent::CropRegionExcerpt { .. } | UiIntent::LocateAnchorInMindMap { .. }
             )
         })
     {
@@ -1168,14 +1166,14 @@ mod tests {
             "releasing selection should await popover choice before emitting excerpt intent"
         );
 
-        // 4. Press 'H' in-place shortcut -> emits ExtractTextExcerpt and closes popover
-        let mut highlight_intents = Vec::new();
-        let out_h = ctx.run_ui(
+        // 4. Press 'R' in-place shortcut -> emits CropRegionExcerpt and closes popover
+        let mut crop_intents = Vec::new();
+        let out_r = ctx.run_ui(
             egui::RawInput {
                 screen_rect,
                 time: Some(0.4),
                 events: vec![egui::Event::Key {
-                    key: egui::Key::H,
+                    key: egui::Key::R,
                     physical_key: None,
                     pressed: true,
                     repeat: false,
@@ -1184,24 +1182,23 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                highlight_intents = render_workspace_ui(ui, &populated_vm, &mut local, &mut shaper);
+                crop_intents = render_workspace_ui(ui, &populated_vm, &mut local, &mut shaper);
             },
         );
-        out_h.drop_without_applying_deltas();
+        out_r.drop_without_applying_deltas();
 
         assert!(local.pending_reader_selection.is_none());
         assert!(
-            highlight_intents.iter().any(|intent| matches!(
+            crop_intents.iter().any(|intent| matches!(
                 intent,
-                UiIntent::ExtractTextExcerpt {
+                UiIntent::CropRegionExcerpt {
                     doc_id: d,
                     page_idx: 0,
-                    style: AnnotationStyle::Highlight { .. },
                     add_to_mindmap: true,
                     ..
                 } if *d == doc_id
             )),
-            "expected ExtractTextExcerpt after pressing H on popover, got {highlight_intents:?}"
+            "expected CropRegionExcerpt after pressing R on popover, got {crop_intents:?}"
         );
 
         // 5. Press Cmd/Ctrl+I -> toggles inspector drawer open and renders Chinese inspector
@@ -2495,7 +2492,7 @@ mod tests {
         let mut local = UiLocalState::new();
         let mut shaper = TextShaper::new();
 
-        // Case 1: DocumentOnly + pending_reader_selection + press H -> ExtractTextExcerpt auto-bounces to Split
+        // Case 1: DocumentOnly + pending_reader_selection + press R -> CropRegionExcerpt auto-bounces to Split
         local.layout_mode = WorkspaceLayoutMode::DocumentOnly;
         local.last_split_ratio = 0.42;
         local.pending_reader_selection = Some(PendingReaderSelection {
@@ -2512,7 +2509,7 @@ mod tests {
                     egui::vec2(1200.0, 800.0),
                 )),
                 events: vec![egui::Event::Key {
-                    key: egui::Key::H,
+                    key: egui::Key::R,
                     physical_key: None,
                     pressed: true,
                     repeat: false,
@@ -2525,7 +2522,7 @@ mod tests {
         out1.drop_without_applying_deltas();
         assert!(excerpt_intents
             .iter()
-            .any(|i| matches!(i, UiIntent::ExtractTextExcerpt { .. })));
+            .any(|i| matches!(i, UiIntent::CropRegionExcerpt { .. })));
         assert_eq!(local.layout_mode, WorkspaceLayoutMode::Split);
         assert_eq!(local.active_focus_pane, WorkspaceFocusPane::MindMap);
         assert!(local.split_anim.is_some());

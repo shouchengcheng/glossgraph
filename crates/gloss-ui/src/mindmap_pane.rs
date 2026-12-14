@@ -493,7 +493,7 @@ fn render_canvas_bottom_pill(
     let bound = safe_canvas_bound(canvas_rect, ctx.content_rect());
     let est_size = ctx
         .memory(|m| m.area_rect(area_id))
-        .map_or(egui::vec2(260.0, 40.0), |r| r.size());
+        .map_or(egui::vec2(320.0, 40.0), |r| r.size());
     let desired = egui::Rect::from_min_size(
         egui::pos2(
             bound.max.x - VIEWPORT_CLAMP_MARGIN - est_size.x,
@@ -574,6 +574,35 @@ fn render_canvas_bottom_pill(
                         local.show_node_notes = !local.show_node_notes;
                     }
 
+                    let filter_count = local.active_tag_filter.len();
+                    let tag_label = if filter_count > 0 {
+                        format!("标签 ({filter_count})")
+                    } else {
+                        "标签".to_owned()
+                    };
+                    let tag_active = filter_count > 0 || local.tag_filter_popover_open;
+                    let mut tags_btn = egui::Button::new(
+                        egui::RichText::new(tag_label).size(theme::FONT_BODY).color(
+                            if tag_active {
+                                theme::TEXT_PRIMARY
+                            } else {
+                                theme::TEXT_SECONDARY
+                            },
+                        ),
+                    );
+                    if tag_active {
+                        tags_btn = tags_btn
+                            .fill(theme::ACCENT_SOFT)
+                            .stroke(egui::Stroke::new(1.0, theme::ACCENT));
+                    }
+                    if ui
+                        .add(tags_btn)
+                        .on_hover_text("按标签筛选脑图卡片（100% vs 20% 强对比）")
+                        .clicked()
+                    {
+                        local.tag_filter_popover_open = !local.tag_filter_popover_open;
+                    }
+
                     if ui
                         .button("排版")
                         .on_hover_text("自动排版脑图森林")
@@ -600,6 +629,118 @@ fn render_canvas_bottom_pill(
                         local.camera_focus_target = None;
                     }
                 });
+            });
+        });
+}
+
+fn render_tag_filter_popover(
+    ctx: &egui::Context,
+    canvas_rect: egui::Rect,
+    vm: &UiViewModel<'_>,
+    local: &mut UiLocalState,
+) {
+    if !local.tag_filter_popover_open {
+        return;
+    }
+
+    let area_id = egui::Id::unique("mindmap_tag_filter_popover");
+    let bottom_pill_id = egui::Id::unique("mindmap_bottom_pill");
+    let bound = safe_canvas_bound(canvas_rect, ctx.content_rect());
+    let est_size = ctx
+        .memory(|m| m.area_rect(area_id))
+        .map_or(egui::vec2(260.0, 96.0), |r| r.size());
+    let anchor_bottom_y = ctx
+        .memory(|m| m.area_rect(bottom_pill_id))
+        .map_or(bound.max.y - VIEWPORT_CLAMP_MARGIN - 44.0, |r| {
+            r.min.y - theme::SPACE_SM
+        });
+    let desired = egui::Rect::from_min_size(
+        egui::pos2(
+            bound.max.x - VIEWPORT_CLAMP_MARGIN - est_size.x,
+            anchor_bottom_y - est_size.y,
+        ),
+        est_size,
+    );
+    let clamped = clamp_to_viewport(desired, bound, VIEWPORT_CLAMP_MARGIN);
+    let safe_bound = clamp_to_viewport(bound, ctx.content_rect(), VIEWPORT_CLAMP_MARGIN);
+    let workspace_tags = gloss_graph::collect_workspace_tags(vm.snapshot);
+
+    egui::Area::new(area_id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(clamped.min)
+        .constrain_to(safe_bound)
+        .show(ctx, |ui| {
+            theme::floating_pill_frame().show(ui, |ui| {
+                ui.set_max_width(280.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("按标签筛选")
+                            .size(theme::FONT_CAPTION)
+                            .color(theme::TEXT_SECONDARY)
+                            .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("关闭标签筛选 (C-g / Esc)")
+                            .clicked()
+                        {
+                            local.tag_filter_popover_open = false;
+                        }
+                        if ui
+                            .add_enabled(
+                                !local.active_tag_filter.is_empty(),
+                                egui::Button::new("全部显示").small(),
+                            )
+                            .clicked()
+                        {
+                            local.active_tag_filter.clear();
+                        }
+                    });
+                });
+                ui.add_space(theme::SPACE_XS);
+                if workspace_tags.is_empty() {
+                    ui.label(
+                        egui::RichText::new("工作区暂无标签")
+                            .size(theme::FONT_CAPTION)
+                            .color(theme::TEXT_TERTIARY),
+                    );
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing =
+                            egui::vec2(theme::SPACE_XS, theme::SPACE_XS);
+                        for tag in workspace_tags {
+                            let is_active = local.active_tag_filter.contains(&tag);
+                            let mut chip = egui::Button::new(
+                                egui::RichText::new(&tag).size(theme::FONT_CAPTION).color(
+                                    if is_active {
+                                        theme::TEXT_PRIMARY
+                                    } else {
+                                        theme::TEXT_SECONDARY
+                                    },
+                                ),
+                            )
+                            .small()
+                            .corner_radius(theme::corner_sm());
+                            if is_active {
+                                chip = chip
+                                    .fill(theme::ACCENT_SOFT)
+                                    .stroke(egui::Stroke::new(1.0, theme::ACCENT));
+                            } else {
+                                chip = chip
+                                    .fill(theme::SURFACE_SECONDARY)
+                                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE));
+                            }
+                            if ui.add(chip).clicked() {
+                                if is_active {
+                                    local.active_tag_filter.remove(&tag);
+                                } else {
+                                    local.active_tag_filter.insert(tag);
+                                }
+                            }
+                        }
+                    });
+                }
             });
         });
 }
@@ -915,9 +1056,28 @@ pub fn render_mindmap_pane(
         local.marquee_current = None;
     }
 
+    let active_tag_filter_snapshot = local.active_tag_filter.clone();
+    let tag_filter_active = !active_tag_filter_snapshot.is_empty();
+    let node_matches_tag_filter = |node_id: MindMapNodeId| -> bool {
+        if !tag_filter_active {
+            return true;
+        }
+        vm.snapshot
+            .mindmap_nodes
+            .get(&node_id)
+            .and_then(|n| vm.snapshot.cards.get(&n.card_id))
+            .is_some_and(|card| {
+                gloss_graph::card_matches_tag_filter(card, &active_tag_filter_snapshot)
+            })
+    };
+
     // Paint solid cubic Bezier edges for visible parent-child trees
-    let edge_stroke =
-        egui::epaint::PathStroke::new((2.0 * zoom).clamp(1.0, 4.0), theme::EDGE_STROKE);
+    let edge_width = (2.0 * zoom).clamp(1.0, 4.0);
+    let edge_stroke = egui::epaint::PathStroke::new(edge_width, theme::EDGE_STROKE);
+    let dimmed_edge_stroke = egui::epaint::PathStroke::new(
+        edge_width,
+        theme::with_alpha(theme::EDGE_STROKE, theme::FILTER_DIM_ALPHA),
+    );
     for (parent_id, child_id) in visible_edges {
         let (Some(parent), Some(child)) = (
             vm.snapshot.mindmap_nodes.get(&parent_id),
@@ -958,13 +1118,20 @@ pub fn render_mindmap_pane(
         let c1 = world_to_screen(origin, local.pan_offset, zoom, w_c1.0, w_c1.1);
         let c2 = world_to_screen(origin, local.pan_offset, zoom, w_c2.0, w_c2.1);
 
+        let edge_matches = !tag_filter_active
+            || (node_matches_tag_filter(parent.id) && node_matches_tag_filter(child.id));
+        let stroke_to_use = if edge_matches {
+            edge_stroke.clone()
+        } else {
+            dimmed_edge_stroke.clone()
+        };
         canvas_ui
             .painter()
             .add(egui::epaint::CubicBezierShape::from_points_stroke(
                 [p_start, c1, c2, p_end],
                 false,
                 theme::TRANSPARENT,
-                edge_stroke.clone(),
+                stroke_to_use,
             ));
     }
 
@@ -1050,9 +1217,19 @@ pub fn render_mindmap_pane(
                 continue;
             }
             let sampled = sample_cubic_bezier(pts, LINK_BEZIER_SAMPLES);
+            let link_matches = !tag_filter_active
+                || (node_matches_tag_filter(src_nid) && node_matches_tag_filter(dst_nid));
+            let active_link_stroke = if link_matches {
+                link_stroke
+            } else {
+                egui::Stroke::new(
+                    link_stroke.width,
+                    theme::with_alpha(link_stroke.color, theme::FILTER_DIM_ALPHA),
+                )
+            };
             canvas_ui.painter().extend(egui::Shape::dashed_line(
                 &sampled,
-                link_stroke,
+                active_link_stroke,
                 dash_len,
                 gap_len,
             ));
@@ -1143,7 +1320,26 @@ pub fn render_mindmap_pane(
     let mut frame_hovered_node: Option<MindMapNodeId> = None;
     let mut visible_node_rects: Vec<NodePillTarget> = Vec::new();
 
-    for &node_id in &visible_ids {
+    // Two-pass ordering when tag filter is active: non-matching nodes FIRST (background),
+    // matching nodes SECOND (foreground). Node world coordinates stay strictly unchanged.
+    let ordered_visible_ids: Vec<MindMapNodeId> = if tag_filter_active {
+        let mut ordered = Vec::with_capacity(visible_ids.len());
+        for &nid in &visible_ids {
+            if !node_matches_tag_filter(nid) {
+                ordered.push(nid);
+            }
+        }
+        for &nid in &visible_ids {
+            if node_matches_tag_filter(nid) {
+                ordered.push(nid);
+            }
+        }
+        ordered
+    } else {
+        visible_ids.clone()
+    };
+
+    for &node_id in &ordered_visible_ids {
         let Some(node) = vm.snapshot.mindmap_nodes.get(&node_id) else {
             continue;
         };
@@ -1217,24 +1413,39 @@ pub fn render_mindmap_pane(
             );
         }
 
-        let bg_color = if is_merge_target || is_link_target {
+        let matches_tag_filter = node_matches_tag_filter(node.id);
+        let is_dimmed = tag_filter_active && !matches_tag_filter;
+        let is_filter_match = tag_filter_active && matches_tag_filter;
+        let dim_color = |color: egui::Color32| -> egui::Color32 {
+            if is_dimmed {
+                theme::with_alpha(color, theme::FILTER_DIM_ALPHA)
+            } else {
+                color
+            }
+        };
+
+        let bg_color = dim_color(if is_merge_target || is_link_target {
             theme::ACCENT_SOFT
         } else if is_selected || node_resp.hovered() {
             theme::SURFACE_HOVER
         } else {
             theme::SURFACE_ELEVATED
-        };
-        let border_stroke = if is_merge_target || is_link_target {
+        });
+        let raw_border_stroke = if is_merge_target || is_link_target {
             egui::Stroke::new(2.5, theme::ACCENT)
         } else if is_reparent_src {
             egui::Stroke::new(2.0, theme::STATUS_WARNING)
         } else if is_valid_reparent_target {
             egui::Stroke::new(2.0, theme::STATUS_SUCCESS)
+        } else if is_filter_match {
+            egui::Stroke::new(theme::FILTER_MATCH_STROKE_WIDTH, theme::ACCENT)
         } else if is_selected {
             egui::Stroke::new(2.0, theme::ACCENT)
         } else {
             egui::Stroke::new(1.0, theme::BORDER_SUBTLE)
         };
+        let border_stroke =
+            egui::Stroke::new(raw_border_stroke.width, dim_color(raw_border_stroke.color));
 
         canvas_ui.painter().rect(
             node_rect,
@@ -1255,7 +1466,7 @@ pub fn render_mindmap_pane(
             canvas_ui.painter().rect_filled(
                 strip_rect,
                 strip_w * 0.5,
-                theme::annotation_stroke_color(color),
+                dim_color(theme::annotation_stroke_color(color)),
             );
         }
 
@@ -1481,22 +1692,40 @@ pub fn render_mindmap_pane(
                 node_ui.add(
                     egui::Label::new(
                         egui::RichText::new(truncate_preview(title, 22))
-                            .color(theme::TEXT_PRIMARY)
+                            .color(dim_color(theme::TEXT_PRIMARY))
                             .size(body_font_size)
                             .strong(),
                     )
                     .truncate()
                     .selectable(false),
                 );
+            } else if let Some(page_num) = source_page {
+                // Pure screenshot card without custom title: compact page badge above screenshot
+                egui::Frame::NONE
+                    .fill(dim_color(theme::SURFACE_SECONDARY))
+                    .stroke(egui::Stroke::new(1.0, dim_color(theme::BORDER_SUBTLE)))
+                    .corner_radius(theme::corner_sm())
+                    .inner_margin(egui::Margin::symmetric(theme::SPACE_XS as i8, 1))
+                    .show(&mut node_ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("P.{page_num}"))
+                                    .size(caption_font_size)
+                                    .color(dim_color(theme::TEXT_SECONDARY))
+                                    .strong(),
+                            )
+                            .selectable(false),
+                        );
+                    });
             }
 
-            // Direct body: region screenshot thumbnail OR text excerpt preview (zero "未命名卡片")
+            // Direct body: region screenshot thumbnail OR legacy text/seq fallback
             if let Some(region_tex) = region_tex_opt {
                 let base_img = compute_mindmap_image_size(region_tex.size_px);
                 let scaled_w = (base_img.x * zoom).min(inner_rect.width()).max(1.0);
                 let aspect = base_img.y / base_img.x.max(1.0);
                 let scaled_h = (scaled_w * aspect).max(1.0);
-                if custom_title.is_some() || is_inline_editing_this {
+                if custom_title.is_some() || is_inline_editing_this || source_page.is_some() {
                     node_ui.add_space(theme::SPACE_XS * zoom);
                 }
                 let tex = egui::load::SizedTexture::new(
@@ -1506,16 +1735,17 @@ pub fn render_mindmap_pane(
                 node_ui.add(
                     egui::Image::from_texture(tex)
                         .fit_to_exact_size(egui::vec2(scaled_w, scaled_h))
-                        .corner_radius(theme::corner_sm()),
+                        .corner_radius(theme::corner_sm())
+                        .tint(dim_color(theme::TINT_WHITE)),
                 );
             } else if let Some(card_ref) = card {
                 let excerpt = card_ref.excerpt_text.trim();
                 if !excerpt.is_empty() {
-                    let excerpt_color = if custom_title.is_some() {
+                    let excerpt_color = dim_color(if custom_title.is_some() {
                         theme::TEXT_SECONDARY
                     } else {
                         theme::TEXT_PRIMARY
-                    };
+                    });
                     node_ui.add(
                         egui::Label::new(
                             egui::RichText::new(truncate_preview(excerpt, 80))
@@ -1529,7 +1759,7 @@ pub fn render_mindmap_pane(
                     node_ui.add(
                         egui::Label::new(
                             egui::RichText::new(card_ref.seq_label())
-                                .color(theme::TEXT_SECONDARY)
+                                .color(dim_color(theme::TEXT_SECONDARY))
                                 .size(body_font_size),
                         )
                         .truncate()
@@ -1540,18 +1770,20 @@ pub fn render_mindmap_pane(
 
             if zoom >= 0.65 {
                 node_ui.horizontal(|ui| {
-                    if let Some(page_num) = source_page {
-                        ui.label(
-                            egui::RichText::new(format!("第{page_num}页"))
-                                .size(caption_font_size)
-                                .color(theme::TEXT_TERTIARY),
-                        );
+                    if custom_title.is_some() {
+                        if let Some(page_num) = source_page {
+                            ui.label(
+                                egui::RichText::new(format!("P.{page_num}"))
+                                    .size(caption_font_size)
+                                    .color(dim_color(theme::TEXT_TERTIARY)),
+                            );
+                        }
                     }
                     if has_note && !local.show_node_notes {
                         let expand_btn = egui::Button::new(
                             egui::RichText::new("▸ 批注")
                                 .size(caption_font_size)
-                                .color(theme::ACCENT),
+                                .color(dim_color(theme::ACCENT)),
                         )
                         .frame(false);
                         if ui
@@ -1567,7 +1799,7 @@ pub fn render_mindmap_pane(
                         ui.label(
                             egui::RichText::new(format!("⇄{link_count}"))
                                 .size(caption_font_size)
-                                .color(theme::TEXT_SECONDARY),
+                                .color(dim_color(theme::TEXT_SECONDARY)),
                         );
                     }
                 });
@@ -1599,12 +1831,12 @@ pub fn render_mindmap_pane(
                         canvas_ui.painter().rect(
                             note_rect,
                             theme::radius_sm_f32() * zoom,
-                            if badge_resp.hovered() {
+                            dim_color(if badge_resp.hovered() {
                                 theme::SURFACE_HOVER
                             } else {
                                 theme::SURFACE_PRIMARY
-                            },
-                            egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+                            }),
+                            egui::Stroke::new(1.0, dim_color(theme::BORDER_SUBTLE)),
                             egui::StrokeKind::Inside,
                         );
                         canvas_ui.painter().text(
@@ -1612,7 +1844,7 @@ pub fn render_mindmap_pane(
                             egui::Align2::LEFT_CENTER,
                             "▸ 批注",
                             egui::FontId::proportional(note_font_size),
-                            theme::ACCENT,
+                            dim_color(theme::ACCENT),
                         );
                         if badge_resp.on_hover_text("点击展开此卡片批注框").clicked() {
                             local.hidden_note_card_ids.remove(&node.card_id);
@@ -1621,8 +1853,8 @@ pub fn render_mindmap_pane(
                         canvas_ui.painter().rect(
                             note_rect,
                             theme::radius_sm_f32() * zoom,
-                            theme::SURFACE_PRIMARY,
-                            egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+                            dim_color(theme::SURFACE_PRIMARY),
+                            egui::Stroke::new(1.0, dim_color(theme::BORDER_SUBTLE)),
                             egui::StrokeKind::Inside,
                         );
 
@@ -1656,11 +1888,11 @@ pub fn render_mindmap_pane(
                                 egui::Align2::CENTER_CENTER,
                                 "▾",
                                 egui::FontId::proportional(note_font_size),
-                                if collapse_resp.hovered() {
+                                dim_color(if collapse_resp.hovered() {
                                     theme::TEXT_PRIMARY
                                 } else {
                                     theme::TEXT_TERTIARY
-                                },
+                                }),
                             );
                             if collapse_resp.on_hover_text("收起此卡片批注框").clicked() {
                                 local.hidden_note_card_ids.insert(node.card_id);
@@ -1681,6 +1913,10 @@ pub fn render_mindmap_pane(
                                     .layout(egui::Layout::top_down(egui::Align::Min)),
                             );
                             text_ui.shrink_clip_rect(text_rect.intersect(canvas_rect));
+                            if is_dimmed {
+                                text_ui.visuals_mut().override_text_color =
+                                    Some(dim_color(theme::TEXT_SECONDARY));
+                            }
                             let avail_world_w = (nw - theme::SPACE_SM * 2.0 - 16.0).max(24.0);
                             let cached_md =
                                 local.markdown_cache.get_or_parse(note_text, avail_world_w);
@@ -1714,8 +1950,8 @@ pub fn render_mindmap_pane(
                 canvas_ui.painter().rect(
                     badge_rect,
                     badge_h * 0.5,
-                    theme::ACCENT_SOFT,
-                    egui::Stroke::new(1.0, theme::ACCENT),
+                    dim_color(theme::ACCENT_SOFT),
+                    egui::Stroke::new(1.0, dim_color(theme::ACCENT)),
                     egui::StrokeKind::Inside,
                 );
                 canvas_ui.painter().text(
@@ -1725,7 +1961,7 @@ pub fn render_mindmap_pane(
                     egui::FontId::proportional(
                         (theme::FONT_CAPTION * zoom).clamp(9.0, theme::FONT_BODY),
                     ),
-                    theme::TEXT_PRIMARY,
+                    dim_color(theme::TEXT_PRIMARY),
                 );
                 if badge_resp.on_hover_text("展开子树 (Space)").clicked() {
                     intents.push(UiIntent::ToggleMindMapNodeCollapse { node_id: node.id });
@@ -1741,16 +1977,16 @@ pub fn render_mindmap_pane(
                     canvas_ui.make_persistent_id(("mm_node_collapse_dot", node.id)),
                     egui::Sense::click(),
                 );
-                let dot_fill = if dot_resp.hovered() {
+                let dot_fill = dim_color(if dot_resp.hovered() {
                     theme::ACCENT
                 } else {
                     theme::SURFACE_ELEVATED
-                };
+                });
                 canvas_ui.painter().circle(
                     dot_center,
                     dot_radius,
                     dot_fill,
-                    egui::Stroke::new(1.5, theme::EDGE_STROKE),
+                    egui::Stroke::new(1.5, dim_color(theme::EDGE_STROKE)),
                 );
                 if dot_resp.on_hover_text("折叠子树 (Space)").clicked() {
                     intents.push(UiIntent::ToggleMindMapNodeCollapse { node_id: node.id });
@@ -1918,6 +2154,7 @@ pub fn render_mindmap_pane(
     }
 
     render_canvas_bottom_pill(&ctx, canvas_rect, vm, local, intents);
+    render_tag_filter_popover(&ctx, canvas_rect, vm, local);
 }
 
 #[cfg(test)]
@@ -2085,6 +2322,242 @@ mod tests {
             "target node must be centered in canvas ({}, {}), got {projected_center:?}",
             canvas_w * 0.5,
             canvas_h * 0.5
+        );
+    }
+
+    #[test]
+    fn mindmap_tag_filter_popover_toggles_tags_and_resets_to_all() {
+        fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Pos2)> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        let rect = t.visual_bounding_rect();
+                        out.push((t.galley.text().to_owned(), rect.center()));
+                    }
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in shapes {
+                walk(&clipped.shape, &mut out);
+            }
+            out
+        }
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let mut state = WorkspaceState::new();
+        let ev_a = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "卡片A".to_owned(),
+                note_markdown: String::new(),
+                tags: vec!["rust".to_owned()],
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: None,
+                    x: 80.0,
+                    y: 80.0,
+                }),
+                now_ms: 1,
+            })
+            .unwrap();
+        let node_a = match &ev_a[1] {
+            DomainEvent::MindMapNodeCreated(n) => n.id,
+            _ => unreachable!(),
+        };
+        let _ev_b = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "卡片B".to_owned(),
+                note_markdown: String::new(),
+                tags: vec!["ui".to_owned()],
+                mindmap: Some(MindMapInsertSpec {
+                    parent_id: Some(node_a),
+                    x: 360.0,
+                    y: 80.0,
+                }),
+                now_ms: 2,
+            })
+            .unwrap();
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = HashMap::new();
+        let empty_doc_exists = HashMap::new();
+        let empty_page_tex = HashMap::new();
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: None,
+            open_doc_tabs: &[],
+            active_page_idx: 0,
+            active_page_size_pt: None,
+            active_doc_page_sizes_pt: &[],
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let mut local = UiLocalState::new();
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(900.0, 640.0),
+        ));
+
+        let run_frame = |raw_input: egui::RawInput, local: &mut UiLocalState| {
+            let mut intents = Vec::new();
+            let out = ctx.run_ui(raw_input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_mindmap_pane(ui, &vm, local, &mut intents);
+                });
+            });
+            let texts = collect_texts(&out.shapes);
+            out.drop_without_applying_deltas();
+            texts
+        };
+
+        let click_at = |pos: egui::Pos2, t: f64, local: &mut UiLocalState| {
+            let _ = run_frame(
+                egui::RawInput {
+                    screen_rect,
+                    time: Some(t),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                local,
+            );
+            run_frame(
+                egui::RawInput {
+                    screen_rect,
+                    time: Some(t + 0.03),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                local,
+            )
+        };
+
+        // 1. Warm-up frames -> locate "标签" button in bottom pill and click it
+        let _ = run_frame(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.05),
+                ..Default::default()
+            },
+            &mut local,
+        );
+        let warm_texts = run_frame(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.10),
+                ..Default::default()
+            },
+            &mut local,
+        );
+        let tag_btn_pos = warm_texts
+            .iter()
+            .find(|(t, _)| t == "标签")
+            .map(|(_, pos)| *pos)
+            .unwrap_or_else(|| panic!("bottom pill must render 标签 button, got: {warm_texts:?}"));
+
+        let _ = click_at(tag_btn_pos, 0.2, &mut local);
+        assert!(
+            local.tag_filter_popover_open,
+            "clicking 标签 button must open tag filter popover"
+        );
+
+        // 2. Render frames with popover open -> locate "rust" chip and click it
+        let _ = run_frame(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.30),
+                ..Default::default()
+            },
+            &mut local,
+        );
+        let pop_texts = run_frame(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.35),
+                ..Default::default()
+            },
+            &mut local,
+        );
+        let rust_chip_pos = pop_texts
+            .iter()
+            .find(|(t, _)| t == "rust")
+            .map(|(_, pos)| *pos)
+            .unwrap_or_else(|| panic!("tag filter popover must list rust tag, got: {pop_texts:?}"));
+
+        let _ = click_at(rust_chip_pos, 0.45, &mut local);
+        assert!(local.active_tag_filter.contains("rust"));
+        assert_eq!(local.active_tag_filter.len(), 1);
+
+        // 3. Render with active tag filter -> click "全部显示" to reset
+        let active_texts = run_frame(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.60),
+                ..Default::default()
+            },
+            &mut local,
+        );
+        assert!(
+            active_texts.iter().any(|(t, _)| t == "标签 (1)"),
+            "bottom pill must show active filter count 标签 (1), got: {active_texts:?}"
+        );
+        let reset_pos = active_texts
+            .iter()
+            .find(|(t, _)| t == "全部显示")
+            .map(|(_, pos)| *pos)
+            .unwrap_or_else(|| {
+                panic!(
+                    "tag filter popover must render 全部显示 reset button, got: {active_texts:?}"
+                )
+            });
+
+        let _ = click_at(reset_pos, 0.70, &mut local);
+        assert!(
+            local.active_tag_filter.is_empty(),
+            "clicking 全部显示 must clear active_tag_filter"
         );
     }
 }

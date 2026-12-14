@@ -3,13 +3,13 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use gloss_core::{AnnotationColor, AnnotationStyle, CardId, MindMapNodeId};
+use gloss_core::{AnnotationColor, CardId, MindMapNodeId};
 use gloss_graph::NavDirection;
 
 use crate::mindmap_pane::{NODE_HEIGHT, NODE_WIDTH};
 use crate::view_model::{
-    world_to_screen, KeyPrefix, PendingKeyPrefix, UiIntent, UiLocalState, UiViewModel,
-    WorkspaceFocusPane, WorkspaceLayoutMode, KEY_PREFIX_TIMEOUT_MS,
+    world_to_screen, InspectorTab, KeyPrefix, PendingKeyPrefix, UiIntent, UiLocalState,
+    UiViewModel, WorkspaceFocusPane, WorkspaceLayoutMode, KEY_PREFIX_TIMEOUT_MS,
 };
 
 fn cycle_open_doc_tab(vm: &UiViewModel<'_>, prev: bool, intents: &mut Vec<UiIntent>) {
@@ -100,7 +100,9 @@ pub fn process_global_shortcuts(
         }
     }
 
-    let wants_text_input = ctx.egui_wants_keyboard_input() || local.inline_edit_node_id.is_some();
+    let wants_text_input = ctx.egui_wants_keyboard_input()
+        || local.inline_edit_node_id.is_some()
+        || local.inspector_title_editing;
 
     let (cancel_pressed, toggle_palette) = ctx.input(|i| {
         let mut cancel = false;
@@ -138,9 +140,15 @@ pub fn process_global_shortcuts(
             local.pending_delete_doc_id = None;
         } else if local.doc_library_open {
             local.doc_library_open = false;
+        } else if local.inspector_title_editing {
+            local.inspector_title_editing = false;
+            local.inspector_title_just_opened = false;
+            local.inspector_title_draft.clear();
         } else if local.inline_edit_node_id.is_some() {
             local.inline_edit_node_id = None;
             local.inline_edit_just_opened = false;
+        } else if local.tag_filter_popover_open {
+            local.tag_filter_popover_open = false;
         } else if local.command_palette_open {
             local.command_palette_open = false;
         } else if local.pending_reader_selection.is_some() {
@@ -453,8 +461,6 @@ pub fn process_global_shortcuts(
                 egui::Key::CloseBracket | egui::Key::PageDown if no_mods => snap.next_page = true,
                 egui::Key::Home if no_mods => snap.first_page = true,
                 egui::Key::End if no_mods => snap.last_page = true,
-                egui::Key::H if no_mods => snap.key_h = true,
-                egui::Key::U if no_mods => snap.key_u = true,
                 egui::Key::R if no_mods => snap.key_r = true,
                 egui::Key::Tab if no_mods => snap.key_tab = true,
                 egui::Key::Enter if no_mods => snap.key_enter = true,
@@ -543,33 +549,7 @@ pub fn process_global_shortcuts(
     }
 
     if let Some(sel) = local.pending_reader_selection {
-        if snapshot.key_h {
-            intents.push(UiIntent::ExtractTextExcerpt {
-                doc_id: sel.doc_id,
-                page_idx: sel.page_idx,
-                selection_rect: sel.norm_rect,
-                style: AnnotationStyle::Highlight {
-                    color: local.annotation_color,
-                },
-                add_to_mindmap: local.auto_add_to_mindmap,
-            });
-            local.pending_reader_selection = None;
-            return;
-        }
-        if snapshot.key_u {
-            intents.push(UiIntent::ExtractTextExcerpt {
-                doc_id: sel.doc_id,
-                page_idx: sel.page_idx,
-                selection_rect: sel.norm_rect,
-                style: AnnotationStyle::Underline {
-                    color: local.annotation_color,
-                },
-                add_to_mindmap: local.auto_add_to_mindmap,
-            });
-            local.pending_reader_selection = None;
-            return;
-        }
-        if snapshot.key_r {
+        if snapshot.key_r || snapshot.key_enter {
             intents.push(UiIntent::CropRegionExcerpt {
                 doc_id: sel.doc_id,
                 page_idx: sel.page_idx,
@@ -649,6 +629,17 @@ pub fn process_global_shortcuts(
     }
 
     if snapshot.key_f2 {
+        if local.inspector_open && local.inspector_tab == InspectorTab::Details {
+            if let Some(card) = vm
+                .selected_card_id
+                .and_then(|id| vm.snapshot.cards.get(&id))
+            {
+                local.inspector_title_editing = true;
+                local.inspector_title_draft = card.custom_title_trimmed().unwrap_or("").to_owned();
+                local.inspector_title_just_opened = true;
+                return;
+            }
+        }
         if let Some(node_id) = valid_selected_node {
             let draft = vm
                 .snapshot
@@ -765,8 +756,6 @@ struct ShortcutSnapshot {
     next_page: bool,
     first_page: bool,
     last_page: bool,
-    key_h: bool,
-    key_u: bool,
     key_r: bool,
     key_tab: bool,
     key_enter: bool,
@@ -778,8 +767,8 @@ struct ShortcutSnapshot {
 #[cfg(test)]
 mod tests {
     use gloss_core::{
-        AnnotationColor, Command, DocumentFingerprint, DomainEvent, MindMapInsertSpec, NormQuad,
-        NormRect, WorkspaceState,
+        AnnotationColor, AnnotationStyle, Command, DocumentFingerprint, DomainEvent,
+        MindMapInsertSpec, NormQuad, NormRect, WorkspaceState,
     };
     use gloss_graph::{ForestIndex, LinkIndex};
 
@@ -1046,28 +1035,37 @@ mod tests {
         );
         assert!(redo_intents.contains(&UiIntent::Redo));
 
-        // U and R shortcuts on pending_reader_selection
+        // Enter and R shortcuts on pending_reader_selection (H / U no longer emit highlight/underline)
         local.pending_reader_selection = Some(PendingReaderSelection {
             doc_id,
             page_idx: 1,
             norm_rect: NormRect::new(0.2, 0.2, 0.3, 0.1).unwrap(),
             anchor_screen_pos: egui::pos2(120.0, 200.0),
         });
-        let u_intents = run_shortcut_frame(
+        let hu_intents = run_shortcut_frame(
             &ctx,
             &vm,
             &mut local,
-            vec![key_event(egui::Key::U, egui::Modifiers::NONE)],
+            vec![
+                key_event(egui::Key::H, egui::Modifiers::NONE),
+                key_event(egui::Key::U, egui::Modifiers::NONE),
+            ],
+            false,
+        );
+        assert!(hu_intents.is_empty());
+        assert!(local.pending_reader_selection.is_some());
+
+        let enter_intents = run_shortcut_frame(
+            &ctx,
+            &vm,
+            &mut local,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
             false,
         );
         assert!(local.pending_reader_selection.is_none());
-        assert!(u_intents.iter().any(|i| matches!(
-            i,
-            UiIntent::ExtractTextExcerpt {
-                style: AnnotationStyle::Underline { .. },
-                ..
-            }
-        )));
+        assert!(enter_intents
+            .iter()
+            .any(|i| matches!(i, UiIntent::CropRegionExcerpt { page_idx: 1, .. })));
 
         local.pending_reader_selection = Some(PendingReaderSelection {
             doc_id,

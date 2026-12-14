@@ -623,100 +623,132 @@ pub fn render_inspector_pane(
         .id_salt("inspector_card_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // Explicit title (if set) + read-only source excerpt snapshot
-            let excerpt_frame = theme::card_group_frame();
-            let excerpt_inner_w = card_frame_inner_width(ui, &excerpt_frame);
-            excerpt_frame.show(ui, |ui| {
-                ui.set_max_width(excerpt_inner_w);
-                ui.set_width(excerpt_inner_w);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(card.seq_label())
-                            .size(theme::FONT_CAPTION)
-                            .color(theme::ACCENT)
-                            .strong(),
+            // Top card: full-width double-click title row + adaptive screenshot preview & source jump
+            let header_frame = theme::card_group_frame();
+            let header_inner_w = card_frame_inner_width(ui, &header_frame);
+            header_frame.show(ui, |ui| {
+                ui.set_max_width(header_inner_w);
+                ui.set_width(header_inner_w);
+
+                if local.inspector_title_editing {
+                    let just_opened = local.inspector_title_just_opened;
+                    let edit_resp = ui.add(
+                        egui::TextEdit::singleline(&mut local.inspector_title_draft)
+                            .id_salt(("inspector_title_edit", card.id))
+                            .desired_width(header_inner_w)
+                            .hint_text("输入自定义标题（清空恢复默认编号）"),
                     );
-                    if let Some(title) = card.custom_title_trimmed() {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(title)
-                                    .size(theme::FONT_SUBHEAD)
-                                    .color(theme::TEXT_PRIMARY)
-                                    .strong(),
-                            )
-                            .truncate(),
-                        );
+                    if just_opened {
+                        edit_resp.request_focus();
+                        local.inspector_title_just_opened = false;
                     }
-                });
+                    let (cancel_pressed, enter_pressed) = ui.input(|i| {
+                        let cancel = i.key_pressed(egui::Key::Escape)
+                            || (i.key_pressed(egui::Key::G)
+                                && (i.modifiers.ctrl || i.modifiers.command));
+                        let enter = i.key_pressed(egui::Key::Enter);
+                        (cancel, enter)
+                    });
+                    if cancel_pressed {
+                        local.inspector_title_editing = false;
+                        local.inspector_title_just_opened = false;
+                        local.inspector_title_draft.clear();
+                    } else if enter_pressed || (!just_opened && edit_resp.lost_focus()) {
+                        let trimmed = local.inspector_title_draft.trim();
+                        let title = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_owned())
+                        };
+                        intents.push(UiIntent::SetCardTitle {
+                            card_id: card.id,
+                            title,
+                        });
+                        local.inspector_title_editing = false;
+                        local.inspector_title_just_opened = false;
+                    }
+                } else {
+                    let title_row = ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt(("inspector_title_row", card.id))
+                            .sense(egui::Sense::click()),
+                        |ui| {
+                            let row_frame = egui::Frame::NONE
+                                .corner_radius(theme::corner_sm())
+                                .inner_margin(egui::Margin::symmetric(theme::SPACE_XS as i8, 2));
+                            let row_inner_w = (header_inner_w
+                                - f32::from(row_frame.inner_margin.left)
+                                - f32::from(row_frame.inner_margin.right))
+                            .max(64.0);
+                            let mut prepared = row_frame.begin(ui);
+                            {
+                                let ui = &mut prepared.content_ui;
+                                ui.set_max_width(row_inner_w);
+                                ui.set_width(row_inner_w);
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(card.seq_label())
+                                                .size(theme::FONT_CAPTION)
+                                                .color(theme::ACCENT)
+                                                .strong(),
+                                        )
+                                        .selectable(false),
+                                    );
+                                    if let Some(title) = card.custom_title_trimmed() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(title)
+                                                    .size(theme::FONT_SUBHEAD)
+                                                    .color(theme::TEXT_PRIMARY)
+                                                    .strong(),
+                                            )
+                                            .truncate()
+                                            .selectable(false),
+                                        );
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new("双击命名...")
+                                                    .size(theme::FONT_BODY)
+                                                    .color(theme::TEXT_TERTIARY),
+                                            )
+                                            .truncate()
+                                            .selectable(false),
+                                        );
+                                    }
+                                });
+                            }
+                            let row_rect =
+                                prepared.content_ui.min_rect() + prepared.frame.inner_margin;
+                            if ui.rect_contains_pointer(row_rect) {
+                                prepared.frame.fill = theme::SURFACE_SECONDARY;
+                            }
+                            prepared.end(ui);
+                        },
+                    );
+                    let row_resp = title_row.response.on_hover_text("双击或按 F2 自定义标题");
+                    if row_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                    }
+                    if row_resp.double_clicked() {
+                        local.inspector_title_editing = true;
+                        local.inspector_title_just_opened = true;
+                        local.inspector_title_draft =
+                            card.custom_title_trimmed().unwrap_or("").to_owned();
+                    }
+                }
+
                 ui.add_space(theme::SPACE_XS);
                 ui.separator();
                 ui.add_space(theme::SPACE_XS);
-                ui.label(
-                    egui::RichText::new("原文摘录（只读）")
-                        .size(theme::FONT_CAPTION)
-                        .color(theme::TEXT_TERTIARY),
-                );
-                ui.add_space(theme::SPACE_XS);
-                if card.excerpt_text.trim().is_empty() {
-                    ui.label(
-                        egui::RichText::new("(无摘录正文)")
-                            .size(theme::FONT_BODY)
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                } else {
-                    ui.label(
-                        egui::RichText::new(&card.excerpt_text)
-                            .size(theme::FONT_BODY)
-                            .color(theme::TEXT_PRIMARY),
-                    );
-                }
-            });
 
-            ui.add_space(theme::SPACE_SM);
-
-            // Anchor metadata + Jump to Source + Region crop thumbnail
-            if let Some(anchor) = card.anchor_id.and_then(|aid| vm.snapshot.anchors.get(&aid)) {
-                let doc_title = vm
-                    .snapshot
-                    .documents
-                    .get(&anchor.doc_id)
-                    .map_or("未知文档", |d| d.title.as_str());
-
-                let anchor_frame = theme::card_group_frame();
-                let anchor_inner_w = card_frame_inner_width(ui, &anchor_frame);
-                anchor_frame.show(ui, |ui| {
-                    ui.set_max_width(anchor_inner_w);
-                    ui.set_width(anchor_inner_w);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("回溯原文").clicked() {
-                                intents.push(UiIntent::JumpToCardSource { card_id: card.id });
-                            }
-                            ui.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(format!(
-                                                "来源：{} · 第 {} 页",
-                                                truncate_preview(doc_title, 18),
-                                                anchor.page_idx + 1
-                                            ))
-                                            .size(theme::FONT_BODY)
-                                            .color(theme::TEXT_SECONDARY),
-                                        )
-                                        .truncate(),
-                                    );
-                                },
-                            );
-                        });
-                    });
-
+                // Adaptive screenshot preview + source doc/page + jump to source
+                if let Some(anchor) = card.anchor_id.and_then(|aid| vm.snapshot.anchors.get(&aid)) {
                     if let AnchorPayload::Region {
                         image_blob_hash, ..
                     } = &anchor.payload
                     {
-                        ui.add_space(theme::SPACE_XS);
                         let matched_preview = vm
                             .region_preview
                             .filter(|p| p.blob_hash == image_blob_hash)
@@ -731,12 +763,21 @@ pub fn render_inspector_pane(
                                 texture_id,
                                 egui::vec2(size_px[0].max(1) as f32, size_px[1].max(1) as f32),
                             );
-                            let max_w = anchor_inner_w.max(64.0);
-                            ui.add(
-                                egui::Image::from_texture(tex)
-                                    .max_size(egui::vec2(max_w, 180.0))
-                                    .corner_radius(theme::corner_sm()),
-                            );
+                            let max_w = header_inner_w.max(64.0);
+                            let img_resp = ui
+                                .add(
+                                    egui::Image::from_texture(tex)
+                                        .max_size(egui::vec2(max_w, 180.0))
+                                        .corner_radius(theme::corner_sm())
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text("点击回溯原文");
+                            if img_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if img_resp.clicked() {
+                                intents.push(UiIntent::JumpToCardSource { card_id: card.id });
+                            }
                         } else {
                             ui.add(
                                 egui::Label::new(
@@ -750,15 +791,46 @@ pub fn render_inspector_pane(
                                 .truncate(),
                             );
                         }
+                        ui.add_space(theme::SPACE_XS);
                     }
-                });
-            } else {
-                ui.label(
-                    egui::RichText::new("独立知识卡片（未绑定原文锚点）")
-                        .size(theme::FONT_CAPTION)
-                        .color(theme::TEXT_TERTIARY),
-                );
-            }
+
+                    let doc_title = vm
+                        .snapshot
+                        .documents
+                        .get(&anchor.doc_id)
+                        .map_or("未知文档", |d| d.title.as_str());
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("回溯原文").clicked() {
+                                intents.push(UiIntent::JumpToCardSource { card_id: card.id });
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "{} · 第 {} 页",
+                                                truncate_preview(doc_title, 18),
+                                                anchor.page_idx + 1
+                                            ))
+                                            .size(theme::FONT_CAPTION)
+                                            .color(theme::TEXT_SECONDARY),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                        });
+                    });
+                } else {
+                    ui.label(
+                        egui::RichText::new("独立知识卡片（未绑定原文锚点）")
+                            .size(theme::FONT_CAPTION)
+                            .color(theme::TEXT_TERTIARY),
+                    );
+                }
+            });
 
             // Merged multi-anchor quick jump list (1 Card : N Anchors)
             let all_anchors = card.all_anchor_ids();
@@ -939,32 +1011,93 @@ pub fn render_inspector_pane(
             ui.separator();
             ui.add_space(theme::SPACE_SM);
 
-            // Editable comma-separated tags
-            ui.label(
-                egui::RichText::new("标签")
-                    .size(theme::FONT_SUBHEAD)
-                    .color(theme::TEXT_PRIMARY)
-                    .strong(),
-            );
-            ui.add_space(theme::SPACE_XS);
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut local.tags_draft)
-                        .desired_width((ui.available_width() - 80.0).max(64.0))
-                        .hint_text("多个标签用逗号分隔"),
+            // Compact tag chips editor
+            let tags_frame = theme::card_group_frame();
+            let tags_inner_w = card_frame_inner_width(ui, &tags_frame);
+            tags_frame.show(ui, |ui| {
+                ui.set_max_width(tags_inner_w);
+                ui.set_width(tags_inner_w);
+                ui.label(
+                    egui::RichText::new("标签")
+                        .size(theme::FONT_SUBHEAD)
+                        .color(theme::TEXT_PRIMARY)
+                        .strong(),
                 );
-                if ui.button("保存标签").clicked() {
-                    let tags = local
-                        .tags_draft
-                        .split([',', '，'])
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .collect();
-                    intents.push(UiIntent::UpdateCardTags {
-                        card_id: card.id,
-                        tags,
+                ui.add_space(theme::SPACE_XS);
+                if card.tags.is_empty() {
+                    ui.label(
+                        egui::RichText::new("暂无标签")
+                            .size(theme::FONT_CAPTION)
+                            .color(theme::TEXT_TERTIARY),
+                    );
+                } else {
+                    let mut remove_idx: Option<usize> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing =
+                            egui::vec2(theme::SPACE_XS, theme::SPACE_XS);
+                        for (idx, tag) in card.tags.iter().enumerate() {
+                            egui::Frame::NONE
+                                .fill(theme::SURFACE_SECONDARY)
+                                .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                                .corner_radius(theme::corner_sm())
+                                .inner_margin(egui::Margin::symmetric(theme::SPACE_XS as i8, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(tag)
+                                                    .size(theme::FONT_CAPTION)
+                                                    .color(theme::TEXT_PRIMARY),
+                                            )
+                                            .selectable(false),
+                                        );
+                                        let rm_btn = egui::Button::new(
+                                            egui::RichText::new("×")
+                                                .size(theme::FONT_CAPTION)
+                                                .color(theme::TEXT_SECONDARY),
+                                        )
+                                        .frame(false);
+                                        if ui.add(rm_btn).on_hover_text("移除标签").clicked() {
+                                            remove_idx = Some(idx);
+                                        }
+                                    });
+                                });
+                        }
                     });
+                    if let Some(idx) = remove_idx {
+                        let mut next_tags = card.tags.clone();
+                        if idx < next_tags.len() {
+                            next_tags.remove(idx);
+                            intents.push(UiIntent::UpdateCardTags {
+                                card_id: card.id,
+                                tags: next_tags,
+                            });
+                        }
+                    }
+                }
+                ui.add_space(theme::SPACE_XS);
+                let tag_edit_resp = ui.add(
+                    egui::TextEdit::singleline(&mut local.inspector_new_tag_input)
+                        .id_salt(("inspector_new_tag_input", card.id))
+                        .desired_width(tags_inner_w)
+                        .hint_text("输入标签后按 Enter 添加..."),
+                );
+                let tag_enter = (tag_edit_resp.has_focus() || tag_edit_resp.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if tag_enter {
+                    let trimmed = local.inspector_new_tag_input.trim();
+                    if !trimmed.is_empty() {
+                        let mut next_tags = card.tags.clone();
+                        if !next_tags.iter().any(|existing| existing.trim() == trimmed) {
+                            next_tags.push(trimmed.to_owned());
+                            intents.push(UiIntent::UpdateCardTags {
+                                card_id: card.id,
+                                tags: next_tags,
+                            });
+                        }
+                        local.inspector_new_tag_input.clear();
+                    }
                 }
             });
 
@@ -1564,6 +1697,435 @@ mod tests {
             local.inspector_tab,
             InspectorTab::CardPool,
             "clicking 彻底删除 must not switch away from CardPool tab"
+        );
+    }
+
+    #[test]
+    fn details_panel_double_click_default_seq_title_edits_saves_and_clears_back_to_seq() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let mut state = WorkspaceState::new();
+        let mut sixth_card_id = None;
+        for idx in 1..=6 {
+            let evs = state
+                .apply(Command::CreateStandaloneCard {
+                    title_or_excerpt: String::new(),
+                    note_markdown: String::new(),
+                    tags: Vec::new(),
+                    mindmap: None,
+                    now_ms: idx,
+                })
+                .unwrap();
+            if idx == 6 {
+                sixth_card_id = match &evs[0] {
+                    DomainEvent::CardCreated(c) => Some(c.id),
+                    _ => None,
+                };
+            }
+        }
+        let card_id = sixth_card_id.expect("6th card created");
+        assert_eq!(state.snapshot().cards[&card_id].seq_label(), "#6");
+        assert!(state.snapshot().cards[&card_id]
+            .custom_title_trimmed()
+            .is_none());
+
+        let screen_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(340.0, 600.0));
+        let mut local = UiLocalState::new();
+        local.inspector_tab = InspectorTab::Details;
+        let mut shaper = TextShaper::new();
+
+        let empty_page_tex = HashMap::new();
+        let empty_region_tex = HashMap::new();
+        let empty_doc_exists = HashMap::new();
+        fn make_vm<'a>(
+            snap: &'a gloss_core::WorkspaceSnapshot,
+            forest: &'a ForestIndex,
+            links: &'a LinkIndex,
+            card_id: CardId,
+            empty_page_tex: &'a HashMap<u32, crate::view_model::PageTextureView>,
+            empty_region_tex: &'a HashMap<CardId, crate::view_model::CardRegionTexture>,
+            empty_doc_exists: &'a HashMap<gloss_core::DocumentId, bool>,
+        ) -> UiViewModel<'a> {
+            UiViewModel {
+                snapshot: snap,
+                forest,
+                link_index: links,
+                active_doc_id: None,
+                open_doc_tabs: &[],
+                active_page_idx: 0,
+                active_page_size_pt: None,
+                active_doc_page_sizes_pt: &[],
+                fit_to_width: true,
+                zoom: 1.0,
+                active_page_texture: None,
+                active_page_textures: empty_page_tex,
+                region_preview: None,
+                card_region_textures: empty_region_tex,
+                doc_path_exists: empty_doc_exists,
+                vault_dir_name: None,
+                vault_dir_path: None,
+                scroll_to_target: None,
+                focused_anchor_id: None,
+                selected_card_id: Some(card_id),
+                selected_node_id: None,
+                focus_mindmap_node_request: None,
+                focus_sidebar_card_request: None,
+                can_undo: false,
+                can_redo: false,
+                backend_status: "hayro",
+                status_message: None,
+                status_undoable: false,
+            }
+        }
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let vm = make_vm(
+            state.snapshot(),
+            &forest,
+            &links,
+            card_id,
+            &empty_page_tex,
+            &empty_region_tex,
+            &empty_doc_exists,
+        );
+
+        // Warm-up frame to locate "#6" + "双击命名..." row
+        let mut warm_intents = Vec::new();
+        let warm_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_inspector_pane(ui, &vm, &mut local, &mut shaper, &mut warm_intents);
+                });
+            },
+        );
+        let (_, texts) = collect_card_rects_and_text_centers(&warm_out.shapes);
+        warm_out.drop_without_applying_deltas();
+        assert!(texts.iter().any(|(t, _)| t == "#6"));
+        let placeholder_pos = texts
+            .iter()
+            .find(|(t, _)| t == "双击命名...")
+            .map(|(_, pos)| *pos)
+            .expect("must render 双击命名... placeholder for untitled #6 card");
+
+        // Double-click the title row (two quick clicks within egui double-click window)
+        let _ = simulate_click(
+            &ctx,
+            screen_rect,
+            placeholder_pos,
+            0.20,
+            &vm,
+            &mut local,
+            &mut shaper,
+        );
+        let _ = simulate_click(
+            &ctx,
+            screen_rect,
+            placeholder_pos,
+            0.28,
+            &vm,
+            &mut local,
+            &mut shaper,
+        );
+        assert!(
+            local.inspector_title_editing,
+            "double-clicking #6 title row must enter edit mode"
+        );
+        assert!(local.inspector_title_draft.is_empty());
+
+        // Focus frame, then type custom title and press Enter
+        let mut focus_intents = Vec::new();
+        let out_focus = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.35),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_inspector_pane(ui, &vm, &mut local, &mut shaper, &mut focus_intents);
+                });
+            },
+        );
+        out_focus.drop_without_applying_deltas();
+
+        local.inspector_title_draft = "自定义标题".to_owned();
+        let mut save_intents = Vec::new();
+        let out_save = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.45),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_inspector_pane(ui, &vm, &mut local, &mut shaper, &mut save_intents);
+                });
+            },
+        );
+        out_save.drop_without_applying_deltas();
+        assert!(!local.inspector_title_editing);
+        assert!(
+            save_intents.iter().any(|i| matches!(
+                i,
+                UiIntent::SetCardTitle {
+                    card_id: cid,
+                    title: Some(t),
+                } if *cid == card_id && t == "自定义标题"
+            )),
+            "expected SetCardTitle(Some(自定义标题)), got: {save_intents:?}"
+        );
+
+        // Apply custom title to state, re-enter edit mode, clear draft, and press Enter -> None
+        state
+            .apply(Command::SetCardTitle {
+                card_id,
+                title: Some("自定义标题".to_owned()),
+                now_ms: 10,
+            })
+            .unwrap();
+        let forest2 = ForestIndex::rebuild(state.snapshot());
+        let links2 = LinkIndex::rebuild(state.snapshot());
+        let vm2 = make_vm(
+            state.snapshot(),
+            &forest2,
+            &links2,
+            card_id,
+            &empty_page_tex,
+            &empty_region_tex,
+            &empty_doc_exists,
+        );
+
+        let _ = simulate_click(
+            &ctx,
+            screen_rect,
+            placeholder_pos,
+            0.80,
+            &vm2,
+            &mut local,
+            &mut shaper,
+        );
+        let _ = simulate_click(
+            &ctx,
+            screen_rect,
+            placeholder_pos,
+            0.88,
+            &vm2,
+            &mut local,
+            &mut shaper,
+        );
+        assert!(local.inspector_title_editing);
+        assert_eq!(local.inspector_title_draft, "自定义标题");
+
+        local.inspector_title_draft.clear();
+        let mut clear_intents = Vec::new();
+        let out_clear = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.95),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_inspector_pane(ui, &vm2, &mut local, &mut shaper, &mut clear_intents);
+                });
+            },
+        );
+        out_clear.drop_without_applying_deltas();
+        assert!(!local.inspector_title_editing);
+        assert!(
+            clear_intents.iter().any(|i| matches!(
+                i,
+                UiIntent::SetCardTitle {
+                    card_id: cid,
+                    title: None,
+                } if *cid == card_id
+            )),
+            "clearing title and pressing Enter must emit SetCardTitle(None), got: {clear_intents:?}"
+        );
+    }
+
+    #[test]
+    fn details_panel_tag_chips_add_on_enter_and_remove_on_cross_without_readonly_excerpt() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let mut state = WorkspaceState::new();
+        let evs = state
+            .apply(Command::CreateStandaloneCard {
+                title_or_excerpt: "遗留摘录".to_owned(),
+                note_markdown: String::new(),
+                tags: vec!["rust".to_owned()],
+                mindmap: None,
+                now_ms: 1,
+            })
+            .unwrap();
+        let card_id = match &evs[0] {
+            DomainEvent::CardCreated(c) => c.id,
+            _ => unreachable!(),
+        };
+
+        let screen_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(340.0, 680.0));
+        let mut local = UiLocalState::new();
+        local.inspector_tab = InspectorTab::Details;
+        let mut shaper = TextShaper::new();
+        let empty_page_tex = HashMap::new();
+        let empty_region_tex = HashMap::new();
+        let empty_doc_exists = HashMap::new();
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: None,
+            open_doc_tabs: &[],
+            active_page_idx: 0,
+            active_page_size_pt: None,
+            active_doc_page_sizes_pt: &[],
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: Some(card_id),
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        // 1. Verify "原文摘录（只读）" is completely removed and existing chip "rust" is rendered
+        let mut warm_intents = Vec::new();
+        let warm_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_inspector_pane(ui, &vm, &mut local, &mut shaper, &mut warm_intents);
+                });
+            },
+        );
+        let (_, texts) = collect_card_rects_and_text_centers(&warm_out.shapes);
+        warm_out.drop_without_applying_deltas();
+        assert!(
+            !texts.iter().any(|(t, _)| t.contains("原文摘录")),
+            "Details panel must NOT render 原文摘录（只读）, found texts: {texts:?}"
+        );
+        let rust_pos = texts
+            .iter()
+            .find(|(t, _)| t == "rust")
+            .map(|(_, pos)| *pos)
+            .expect("must render rust tag chip");
+        let input_hint_pos = texts
+            .iter()
+            .find(|(t, _)| t.contains("输入标签后按 Enter 添加"))
+            .map(|(_, pos)| *pos)
+            .expect("must render tag input hint");
+
+        // 2. Click tag input, fill new tag, press Enter -> emits UpdateCardTags(["rust", "graph"])
+        let _ = simulate_click(
+            &ctx,
+            screen_rect,
+            input_hint_pos,
+            0.2,
+            &vm,
+            &mut local,
+            &mut shaper,
+        );
+        local.inspector_new_tag_input = "graph".to_owned();
+        let mut add_intents = Vec::new();
+        let out_add = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.3),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_inspector_pane(ui, &vm, &mut local, &mut shaper, &mut add_intents);
+                });
+            },
+        );
+        out_add.drop_without_applying_deltas();
+        assert!(local.inspector_new_tag_input.is_empty());
+        assert!(
+            add_intents.iter().any(|i| matches!(
+                i,
+                UiIntent::UpdateCardTags { card_id: cid, tags }
+                    if *cid == card_id && tags == &vec!["rust".to_owned(), "graph".to_owned()]
+            )),
+            "pressing Enter on tag input must emit UpdateCardTags, got: {add_intents:?}"
+        );
+
+        // 3. Click inline '×' next to "rust" chip -> emits UpdateCardTags([])
+        let chip_cross_pos = texts
+            .iter()
+            .filter(|(t, pos)| t == "×" && (pos.y - rust_pos.y).abs() < 12.0)
+            .min_by(|(_, a), (_, b)| {
+                (a.x - rust_pos.x)
+                    .abs()
+                    .total_cmp(&(b.x - rust_pos.x).abs())
+            })
+            .map(|(_, pos)| *pos)
+            .expect("must find inline × button next to rust tag chip");
+        let rm_intents = simulate_click(
+            &ctx,
+            screen_rect,
+            chip_cross_pos,
+            0.5,
+            &vm,
+            &mut local,
+            &mut shaper,
+        );
+        assert!(
+            rm_intents.iter().any(|i| matches!(
+                i,
+                UiIntent::UpdateCardTags { card_id: cid, tags }
+                    if *cid == card_id && tags.is_empty()
+            )),
+            "clicking chip × must remove tag and emit UpdateCardTags, got: {rm_intents:?}"
         );
     }
 }

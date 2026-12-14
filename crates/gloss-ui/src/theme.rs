@@ -101,6 +101,15 @@ pub const EDGE_STROKE: egui::Color32 = egui::Color32::from_rgb(112, 128, 154);
 pub const REGION_FILL: egui::Color32 =
     egui::Color32::from_rgba_unmultiplied_const(10, 132, 255, 28);
 pub const TRANSPARENT: egui::Color32 = egui::Color32::TRANSPARENT;
+pub const TINT_WHITE: egui::Color32 = egui::Color32::WHITE;
+pub const FILTER_DIM_ALPHA: f32 = 0.20;
+pub const FILTER_MATCH_STROKE_WIDTH: f32 = 2.0;
+
+#[must_use]
+pub fn with_alpha(color: egui::Color32, factor: f32) -> egui::Color32 {
+    color.gamma_multiply(factor)
+}
+
 pub const SHADOW_OVERLAY: egui::Shadow = egui::Shadow {
     offset: [0, 6],
     blur: 16,

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use gloss_core::{
-    AnchorId, AnnotationColor, AnnotationStyle, Card, CardId, DocumentId, LinkId, MindMapNodeId,
-    NormPoint, NormRect, WorkspaceSnapshot,
+    AnchorId, AnnotationColor, Card, CardId, DocumentId, LinkId, MindMapNodeId, NormPoint,
+    NormRect, WorkspaceSnapshot,
 };
 use gloss_graph::{ForestIndex, LinkIndex};
 
@@ -461,8 +461,6 @@ pub fn compute_visible_page_window(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ReaderToolMode {
     #[default]
-    SelectHighlight,
-    SelectUnderline,
     RegionCrop,
     PanInspect,
 }
@@ -636,13 +634,6 @@ pub enum UiIntent {
         active_page_idx: u32,
         render_pages: Vec<(u32, f32)>,
     },
-    ExtractTextExcerpt {
-        doc_id: DocumentId,
-        page_idx: u32,
-        selection_rect: NormRect,
-        style: AnnotationStyle,
-        add_to_mindmap: bool,
-    },
     CropRegionExcerpt {
         doc_id: DocumentId,
         page_idx: u32,
@@ -711,12 +702,6 @@ pub enum UiIntent {
     SetCardsColor {
         card_ids: Vec<CardId>,
         color: AnnotationColor,
-    },
-    ExtractTextAsNodeTitle {
-        doc_id: DocumentId,
-        page_idx: u32,
-        selection_rect: NormRect,
-        target_card_id: CardId,
     },
     BatchMoveMindMapNodesLive {
         moves: Vec<(MindMapNodeId, f32, f32)>,
@@ -895,6 +880,12 @@ pub struct UiLocalState {
     pub markdown_cache: MarkdownRenderCache,
     pub inspector_note_editing: bool,
     pub inspector_note_just_opened: bool,
+    pub inspector_title_editing: bool,
+    pub inspector_title_draft: String,
+    pub inspector_title_just_opened: bool,
+    pub inspector_new_tag_input: String,
+    pub active_tag_filter: BTreeSet<String>,
+    pub tag_filter_popover_open: bool,
     pub split_ratio: f32,
     pub layout_mode: WorkspaceLayoutMode,
     pub last_split_ratio: f32,
@@ -914,7 +905,7 @@ pub type SyncedVisiblePagesSignature = (DocumentId, u32, Vec<(u32, u32)>);
 impl Default for UiLocalState {
     fn default() -> Self {
         Self {
-            tool_mode: ReaderToolMode::SelectHighlight,
+            tool_mode: ReaderToolMode::RegionCrop,
             annotation_color: AnnotationColor::Yellow,
             auto_add_to_mindmap: true,
             region_caption_draft: String::new(),
@@ -980,6 +971,12 @@ impl Default for UiLocalState {
             markdown_cache: MarkdownRenderCache::new(),
             inspector_note_editing: false,
             inspector_note_just_opened: false,
+            inspector_title_editing: false,
+            inspector_title_draft: String::new(),
+            inspector_title_just_opened: false,
+            inspector_new_tag_input: String::new(),
+            active_tag_filter: BTreeSet::new(),
+            tag_filter_popover_open: false,
             split_ratio: DEFAULT_SPLIT_RATIO,
             layout_mode: WorkspaceLayoutMode::Split,
             last_split_ratio: DEFAULT_SPLIT_RATIO,
@@ -1114,6 +1111,10 @@ impl UiLocalState {
                     self.link_target_card_id = None;
                     self.inspector_note_editing = false;
                     self.inspector_note_just_opened = false;
+                    self.inspector_title_editing = false;
+                    self.inspector_title_just_opened = false;
+                    self.inspector_title_draft.clear();
+                    self.inspector_new_tag_input.clear();
                 }
             }
             return;
@@ -1122,6 +1123,10 @@ impl UiLocalState {
         self.editing_card_id = selected_card_id;
         self.inspector_note_editing = false;
         self.inspector_note_just_opened = false;
+        self.inspector_title_editing = false;
+        self.inspector_title_just_opened = false;
+        self.inspector_title_draft.clear();
+        self.inspector_new_tag_input.clear();
         match selected_card_id.and_then(|id| snapshot.cards.get(&id)) {
             Some(card) => {
                 self.note_draft.clone_from(&card.note_markdown);

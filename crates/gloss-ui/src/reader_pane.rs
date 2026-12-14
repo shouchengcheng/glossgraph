@@ -2,9 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use gloss_core::{
-    Anchor, AnchorId, AnchorPayload, AnnotationColor, AnnotationStyle, NormQuad, NormRect,
-};
+use gloss_core::{Anchor, AnchorId, AnchorPayload, AnnotationColor, NormRect};
 
 use crate::theme;
 use crate::view_model::{
@@ -106,25 +104,9 @@ fn draw_anchor_overlay(
 ) {
     let mut effective_focus_norm = anchor.focus_rect();
     match &anchor.payload {
-        AnchorPayload::Text {
-            quad_points, style, ..
-        } => {
-            for quad in quad_points {
-                let rect = norm_rect_to_screen(canvas_rect, NormQuad::bounding_rect(quad));
-                match style {
-                    AnnotationStyle::Highlight { color } => {
-                        painter.rect_filled(
-                            rect,
-                            theme::radius_sm_f32() * 0.5,
-                            theme::annotation_fill_color(*color),
-                        );
-                    }
-                    AnnotationStyle::Underline { color } => {
-                        let stroke = egui::Stroke::new(2.0, theme::annotation_stroke_color(*color));
-                        painter.hline(rect.x_range(), rect.bottom(), stroke);
-                    }
-                }
-            }
+        AnchorPayload::Text { .. } => {
+            // Pure screenshot card mode: legacy text anchors remain readable in storage without
+            // rendering highlight/underline overlays on the document page.
         }
         AnchorPayload::Region {
             norm_rect, color, ..
@@ -301,7 +283,6 @@ fn render_selection_popover(
     pane_rect: egui::Rect,
     sel: PendingReaderSelection,
     selection_screen_rect: Option<egui::Rect>,
-    selected_card_id: Option<gloss_core::CardId>,
     local: &mut UiLocalState,
     intents: &mut Vec<UiIntent>,
 ) -> bool {
@@ -309,7 +290,7 @@ fn render_selection_popover(
     let bound = safe_pane_bound(pane_rect, ctx.content_rect());
     let est_size = ctx
         .memory(|m| m.area_rect(area_id))
-        .map_or(egui::vec2(248.0, 96.0), |r| r.size());
+        .map_or(egui::vec2(216.0, 34.0), |r| r.size());
     let target_rect = selection_screen_rect.unwrap_or_else(|| {
         egui::Rect::from_center_size(sel.anchor_screen_pos, egui::vec2(4.0, 4.0))
     });
@@ -324,7 +305,7 @@ fn render_selection_popover(
         .show(ctx, |ui| {
             theme::compact_pill_frame().show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(theme::SPACE_XS, theme::SPACE_XS);
-                // Row 1: 5 muted academic color dots (14pt) + dismiss
+                // Single compact row: 5 muted academic color dots + "截图入图" + close
                 ui.horizontal(|ui| {
                     for color in [
                         AnnotationColor::Yellow,
@@ -360,53 +341,13 @@ fn render_selection_popover(
                         }
                     }
 
-                    ui.add_space(theme::SPACE_XS);
-                    if ui
-                        .checkbox(&mut local.auto_add_to_mindmap, "入脑图")
-                        .changed()
-                    {
-                        interacted = true;
-                    }
+                    ui.label(egui::RichText::new("·").color(theme::TEXT_TERTIARY));
 
                     if ui
-                        .small_button("×")
-                        .on_hover_text("取消选区 (Esc)")
+                        .small_button("截图入图")
+                        .on_hover_text("生成区域截图卡片并加入脑图 (R / Enter)")
                         .clicked()
                     {
-                        interacted = true;
-                        local.pending_reader_selection = None;
-                    }
-                });
-
-                // Row 2: Compact action buttons
-                ui.horizontal(|ui| {
-                    if ui.small_button("高亮 (H)").clicked() {
-                        interacted = true;
-                        intents.push(UiIntent::ExtractTextExcerpt {
-                            doc_id: sel.doc_id,
-                            page_idx: sel.page_idx,
-                            selection_rect: sel.norm_rect,
-                            style: AnnotationStyle::Highlight {
-                                color: local.annotation_color,
-                            },
-                            add_to_mindmap: local.auto_add_to_mindmap,
-                        });
-                        local.pending_reader_selection = None;
-                    }
-                    if ui.small_button("下划线 (U)").clicked() {
-                        interacted = true;
-                        intents.push(UiIntent::ExtractTextExcerpt {
-                            doc_id: sel.doc_id,
-                            page_idx: sel.page_idx,
-                            selection_rect: sel.norm_rect,
-                            style: AnnotationStyle::Underline {
-                                color: local.annotation_color,
-                            },
-                            add_to_mindmap: local.auto_add_to_mindmap,
-                        });
-                        local.pending_reader_selection = None;
-                    }
-                    if ui.small_button("截图 (R)").clicked() {
                         interacted = true;
                         let caption = local.region_caption_draft.trim().to_owned();
                         intents.push(UiIntent::CropRegionExcerpt {
@@ -419,33 +360,16 @@ fn render_selection_popover(
                         local.region_caption_draft.clear();
                         local.pending_reader_selection = None;
                     }
-                    if let Some(target_card_id) = selected_card_id {
-                        if ui
-                            .small_button("设为标题")
-                            .on_hover_text("将选区文本设为当前选中节点标题")
-                            .clicked()
-                        {
-                            interacted = true;
-                            intents.push(UiIntent::ExtractTextAsNodeTitle {
-                                doc_id: sel.doc_id,
-                                page_idx: sel.page_idx,
-                                selection_rect: sel.norm_rect,
-                                target_card_id,
-                            });
-                            local.pending_reader_selection = None;
-                        }
+
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("取消选区 (C-g / Esc)")
+                        .clicked()
+                    {
+                        interacted = true;
+                        local.pending_reader_selection = None;
                     }
                 });
-
-                // Row 3: Slim optional region caption
-                let edit_resp = ui.add(
-                    egui::TextEdit::singleline(&mut local.region_caption_draft)
-                        .desired_width(216.0)
-                        .hint_text("截图说明（可选）"),
-                );
-                if edit_resp.has_focus() || edit_resp.clicked() {
-                    interacted = true;
-                }
             });
         });
 
@@ -1167,7 +1091,6 @@ pub fn render_reader_pane(
             pane_rect,
             sel,
             pending_selection_screen_rect,
-            vm.selected_card_id,
             local,
             intents,
         );

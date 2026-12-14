@@ -10,8 +10,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gloss_core::{
-    AnchorId, AnchorPayload, AnnotationColor, AnnotationStyle, CardId, Command, CoreError,
-    DocumentFormat, DocumentId, DomainEvent, MindMapInsertSpec, MindMapNodeId, WorkspaceState,
+    AnchorId, AnchorPayload, CardId, Command, CoreError, DocumentFormat, DocumentId, DomainEvent,
+    MindMapInsertSpec, MindMapNodeId, WorkspaceState,
 };
 use gloss_doc::{
     load_blob_rgba, CancellationToken, DocError, DocRequest, DocResponse, DocWorkerPool,
@@ -198,7 +198,6 @@ pub struct AppController {
     pending_vault_relative_paths: HashMap<PathBuf, String>,
     pending_open_imported_path: Option<PathBuf>,
     pending_doc_tasks: usize,
-    pending_title_extracts: HashMap<i64, CardId>,
     waiting_active_page_render: bool,
     pending_render_retry: bool,
     blob_loader: BlobLoaderWorker,
@@ -321,7 +320,6 @@ impl AppController {
             pending_vault_relative_paths: HashMap::new(),
             pending_open_imported_path: None,
             pending_doc_tasks: 0,
-            pending_title_extracts: HashMap::new(),
             waiting_active_page_render: false,
             pending_render_retry: false,
             blob_loader,
@@ -840,24 +838,6 @@ impl AppController {
 
                 self.submit_desired_page_renders(doc_id);
             }
-            UiIntent::ExtractTextExcerpt {
-                doc_id,
-                page_idx,
-                selection_rect,
-                style,
-                add_to_mindmap,
-            } => {
-                let mindmap = self.suggest_mindmap_insert_spec(add_to_mindmap, None);
-                self.docs.try_submit(DocRequest::ExtractText {
-                    doc_id,
-                    page_idx,
-                    selection_rect,
-                    style,
-                    mindmap,
-                    now_ms: Self::now_ms(),
-                })?;
-                self.pending_doc_tasks += 1;
-            }
             UiIntent::CropRegionExcerpt {
                 doc_id,
                 page_idx,
@@ -1141,29 +1121,6 @@ impl AppController {
                     now_ms: Self::now_ms(),
                 })?;
                 self.set_status("已更新语义颜色（已同步文档高亮）", true);
-            }
-            UiIntent::ExtractTextAsNodeTitle {
-                doc_id,
-                page_idx,
-                selection_rect,
-                target_card_id,
-            } => {
-                let mut nonce = Self::now_ms();
-                while self.pending_title_extracts.contains_key(&nonce) {
-                    nonce = nonce.saturating_add(1);
-                }
-                self.docs.try_submit(DocRequest::ExtractText {
-                    doc_id,
-                    page_idx,
-                    selection_rect,
-                    style: AnnotationStyle::Highlight {
-                        color: AnnotationColor::Yellow,
-                    },
-                    mindmap: None,
-                    now_ms: nonce,
-                })?;
-                self.pending_title_extracts.insert(nonce, target_card_id);
-                self.pending_doc_tasks += 1;
             }
             UiIntent::BatchMoveMindMapNodesLive { moves } => {
                 self.dispatch_command(Command::BatchMoveMindMapNodes { moves })?;
@@ -1673,59 +1630,8 @@ impl AppController {
                         }
                     }
                 }
-                DocResponse::TextExtracted {
-                    doc_id,
-                    page_idx,
-                    style,
-                    mindmap,
-                    now_ms,
-                    selection,
-                } => {
+                DocResponse::TextExtracted { .. } => {
                     self.pending_doc_tasks = self.pending_doc_tasks.saturating_sub(1);
-                    if let Some(target_card_id) = self.pending_title_extracts.remove(&now_ms) {
-                        let trimmed = selection.text.trim().to_owned();
-                        if !trimmed.is_empty() {
-                            match self.dispatch_command(Command::SetCardTitle {
-                                card_id: target_card_id,
-                                title: Some(trimmed),
-                                now_ms: Self::now_ms(),
-                            }) {
-                                Ok(_) => {
-                                    self.set_status("已更新节点标题", true);
-                                }
-                                Err(err) => {
-                                    self.set_status(format!("更新节点标题失败：{err}"), false);
-                                }
-                            }
-                        } else {
-                            self.set_status("所选区域未检测到可选中文本", false);
-                        }
-                    } else if !selection.quads.is_empty()
-                        && selection.char_start < selection.char_end
-                    {
-                        let valid_mindmap = self.sanitize_mindmap_spec(mindmap);
-                        match self.dispatch_command(Command::CreateTextExcerpt {
-                            doc_id,
-                            page_idx,
-                            char_start: selection.char_start,
-                            char_end: selection.char_end,
-                            quad_points: selection.quads,
-                            style,
-                            excerpt_text: selection.text,
-                            note_markdown: String::new(),
-                            mindmap: valid_mindmap,
-                            now_ms,
-                        }) {
-                            Ok(_) => {
-                                self.set_status("已创建文本摘录", true);
-                            }
-                            Err(err) => {
-                                self.set_status(format!("创建文本摘录失败：{err}"), false);
-                            }
-                        }
-                    } else {
-                        self.set_status("所选区域未检测到可选中文本", false);
-                    }
                 }
                 DocResponse::RegionCropped {
                     doc_id,
@@ -2652,7 +2558,7 @@ fn move_file_to_trash(src: &Path, trash_dir: &Path) -> Result<Option<PathBuf>, s
 mod tests {
     use std::time::{Duration, Instant};
 
-    use gloss_core::{AnnotationColor, AnnotationStyle, NormRect};
+    use gloss_core::NormRect;
     use gloss_doc::create_minimal_test_pdf;
 
     use super::*;
@@ -2699,20 +2605,17 @@ mod tests {
             let _ = ctrl.poll_background_events();
             assert_eq!(ctrl.state.snapshot().documents.len(), 1);
 
-            // Extract blank whitespace region -> friendly status message, zero cards created.
-            ctrl.handle_intent(UiIntent::ExtractTextExcerpt {
+            // Region crop excerpt on doc A -> creates screenshot card cleanly.
+            ctrl.handle_intent(UiIntent::CropRegionExcerpt {
                 doc_id: doc_a,
                 page_idx: 0,
-                selection_rect: NormRect::new(0.75, 0.75, 0.15, 0.15).unwrap(),
-                style: AnnotationStyle::Highlight {
-                    color: AnnotationColor::Yellow,
-                },
+                norm_rect: NormRect::new(0.10, 0.10, 0.30, 0.20).unwrap(),
+                caption: "Doc A Region".to_owned(),
                 add_to_mindmap: true,
             });
-            wait_for(&mut ctrl, "blank text status", |c| {
-                c.status_message.as_deref() == Some("所选区域未检测到可选中文本")
+            wait_for(&mut ctrl, "doc A region crop excerpt", |c| {
+                c.state.snapshot().cards.len() == 1
             });
-            assert!(ctrl.state.snapshot().cards.is_empty());
 
             ctrl.open_pdf_path(&pdf_b);
             wait_for(&mut ctrl, "doc B open", |c| {

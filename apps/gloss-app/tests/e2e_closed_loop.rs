@@ -7,10 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gloss_app::{AppController, AppError};
-use gloss_core::{
-    AnchorPayload, AnnotationColor, AnnotationStyle, CoreError, DocumentFormat, DocumentId,
-    NormRect,
-};
+use gloss_core::{AnchorPayload, AnnotationColor, CoreError, DocumentFormat, DocumentId, NormRect};
 use gloss_doc::{create_minimal_test_pdf, crop_rgba_to_png_blob};
 use gloss_graph::{ForestIndex, LinkIndex};
 use gloss_storage::StorageEngine;
@@ -108,20 +105,18 @@ fn e2e_closed_loop_pdf_excerpts_mindmap_links_undo_persist_and_relocate() {
         (initial_tex.width as usize) * (initial_tex.height as usize) * 4
     );
 
-    // 2. Text excerpt (Highlight & Underline) -> verify Anchor, Card, auto-inserted MindMapNode.
-    controller.handle_intent(UiIntent::ExtractTextExcerpt {
+    // 2. Region crop excerpt on page 1 -> verify Anchor, Card, auto-inserted MindMapNode.
+    controller.handle_intent(UiIntent::CropRegionExcerpt {
         doc_id,
         page_idx: 0,
-        selection_rect: NormRect::new(0.05, 0.03, 0.50, 0.10).unwrap(),
-        style: AnnotationStyle::Highlight {
-            color: AnnotationColor::Yellow,
-        },
+        norm_rect: NormRect::new(0.05, 0.03, 0.50, 0.10).unwrap(),
+        caption: "GlossGraph Page One Anchor".to_owned(),
         add_to_mindmap: true,
     });
     poll_until(
         &mut controller,
         Duration::from_secs(5),
-        "highlight text excerpt on page 1",
+        "region crop excerpt on page 1",
         |c| c.state.snapshot().cards.len() == 1,
     );
 
@@ -140,13 +135,10 @@ fn e2e_closed_loop_pdf_excerpts_mindmap_links_undo_persist_and_relocate() {
     assert_eq!(anchor1.page_idx, 0);
     assert!(matches!(
         &anchor1.payload,
-        AnchorPayload::Text {
-            style: AnnotationStyle::Highlight {
-                color: AnnotationColor::Yellow
-            },
-            quad_points,
+        AnchorPayload::Region {
+            image_blob_hash,
             ..
-        } if !quad_points.is_empty()
+        } if !image_blob_hash.is_empty()
     ));
     let card1 = &controller.state.snapshot().cards[&card1_id];
     assert!(card1.excerpt_text.contains("GlossGraph Page One Anchor"));
@@ -168,19 +160,17 @@ fn e2e_closed_loop_pdf_excerpts_mindmap_links_undo_persist_and_relocate() {
     controller.pending_page_texture.take();
 
     controller.handle_intent(UiIntent::SelectMindMapNode(node1_id));
-    controller.handle_intent(UiIntent::ExtractTextExcerpt {
+    controller.handle_intent(UiIntent::CropRegionExcerpt {
         doc_id,
         page_idx: 1,
-        selection_rect: NormRect::new(0.05, 0.03, 0.55, 0.10).unwrap(),
-        style: AnnotationStyle::Underline {
-            color: AnnotationColor::Blue,
-        },
+        norm_rect: NormRect::new(0.05, 0.03, 0.55, 0.10).unwrap(),
+        caption: "GlossGraph Page Two Target".to_owned(),
         add_to_mindmap: true,
     });
     poll_until(
         &mut controller,
         Duration::from_secs(5),
-        "underline text excerpt on page 2",
+        "region crop excerpt on page 2",
         |c| c.state.snapshot().cards.len() == 2,
     );
 
@@ -210,13 +200,10 @@ fn e2e_closed_loop_pdf_excerpts_mindmap_links_undo_persist_and_relocate() {
     assert_eq!(anchor2.page_idx, 1);
     assert!(matches!(
         &anchor2.payload,
-        AnchorPayload::Text {
-            style: AnnotationStyle::Underline {
-                color: AnnotationColor::Blue
-            },
-            quad_points,
+        AnchorPayload::Region {
+            image_blob_hash,
             ..
-        } if !quad_points.is_empty()
+        } if !image_blob_hash.is_empty()
     ));
     let card2 = &controller.state.snapshot().cards[&card2_id];
     assert!(card2.excerpt_text.contains("GlossGraph Page Two Target"));
@@ -717,19 +704,17 @@ fn e2e_marginnote_mindmap_merge_group_color_sync_hoist_detach_and_auto_expand_pe
 
     // Excerpt A (page 0)
     controller.selected_node_id = None;
-    controller.handle_intent(UiIntent::ExtractTextExcerpt {
+    controller.handle_intent(UiIntent::CropRegionExcerpt {
         doc_id,
         page_idx: 0,
-        selection_rect: NormRect::new(0.05, 0.03, 0.60, 0.12).unwrap(),
-        style: AnnotationStyle::Highlight {
-            color: AnnotationColor::Yellow,
-        },
+        norm_rect: NormRect::new(0.05, 0.03, 0.60, 0.12).unwrap(),
+        caption: "Alpha Concept Page One".to_owned(),
         add_to_mindmap: true,
     });
     poll_until(
         &mut controller,
         Duration::from_secs(5),
-        "extract card A",
+        "crop card A",
         |c| c.state.snapshot().cards.len() == 1,
     );
     let card_a = *controller.state.snapshot().cards.keys().next().unwrap();
@@ -740,19 +725,17 @@ fn e2e_marginnote_mindmap_merge_group_color_sync_hoist_detach_and_auto_expand_pe
 
     // Excerpt B (page 1)
     controller.selected_node_id = None;
-    controller.handle_intent(UiIntent::ExtractTextExcerpt {
+    controller.handle_intent(UiIntent::CropRegionExcerpt {
         doc_id,
         page_idx: 1,
-        selection_rect: NormRect::new(0.05, 0.03, 0.60, 0.12).unwrap(),
-        style: AnnotationStyle::Highlight {
-            color: AnnotationColor::Yellow,
-        },
+        norm_rect: NormRect::new(0.05, 0.03, 0.60, 0.12).unwrap(),
+        caption: "Beta Evidence Page Two".to_owned(),
         add_to_mindmap: true,
     });
     poll_until(
         &mut controller,
         Duration::from_secs(5),
-        "extract card B",
+        "crop card B",
         |c| c.state.snapshot().cards.len() == 2,
     );
     let card_b = *controller
@@ -769,19 +752,17 @@ fn e2e_marginnote_mindmap_merge_group_color_sync_hoist_detach_and_auto_expand_pe
 
     // Excerpt C (page 2)
     controller.selected_node_id = None;
-    controller.handle_intent(UiIntent::ExtractTextExcerpt {
+    controller.handle_intent(UiIntent::CropRegionExcerpt {
         doc_id,
         page_idx: 2,
-        selection_rect: NormRect::new(0.05, 0.03, 0.60, 0.12).unwrap(),
-        style: AnnotationStyle::Underline {
-            color: AnnotationColor::Blue,
-        },
+        norm_rect: NormRect::new(0.05, 0.03, 0.60, 0.12).unwrap(),
+        caption: "Gamma Heading Page Three".to_owned(),
         add_to_mindmap: true,
     });
     poll_until(
         &mut controller,
         Duration::from_secs(5),
-        "extract card C",
+        "crop card C",
         |c| c.state.snapshot().cards.len() == 3,
     );
     let card_c = *controller
@@ -793,7 +774,7 @@ fn e2e_marginnote_mindmap_merge_group_color_sync_hoist_detach_and_auto_expand_pe
         .unwrap();
     let node_c = controller.state.nodes_for_card(card_c)[0].id;
 
-    // 2. Test SetCardTitle (inline edit), ExtractTextAsNodeTitle (async), & SetCardsColor sync to PDF anchor.
+    // 2. Test SetCardTitle (inline edit) & SetCardsColor on screenshot cards.
     controller.handle_intent(UiIntent::SetCardTitle {
         card_id: card_a,
         title: Some("核心论点 A".to_owned()),
@@ -807,27 +788,20 @@ fn e2e_marginnote_mindmap_merge_group_color_sync_hoist_detach_and_auto_expand_pe
     assert_eq!(controller.status_message.as_deref(), Some("已更新节点标题"));
     assert!(controller.status_undoable);
 
-    controller.handle_intent(UiIntent::ExtractTextAsNodeTitle {
-        doc_id,
-        page_idx: 2,
-        selection_rect: NormRect::new(0.05, 0.03, 0.60, 0.12).unwrap(),
-        target_card_id: card_c,
+    controller.handle_intent(UiIntent::SetCardTitle {
+        card_id: card_c,
+        title: Some("Gamma Heading Page Three".to_owned()),
     });
-    poll_until(
-        &mut controller,
-        Duration::from_secs(5),
-        "async ExtractTextAsNodeTitle for card C",
-        |c| {
-            c.state.snapshot().cards[&card_c]
-                .custom_title
-                .as_deref()
-                .is_some_and(|t| t.contains("Gamma Heading Page Three"))
-        },
+    assert_eq!(
+        controller.state.snapshot().cards[&card_c]
+            .custom_title
+            .as_deref(),
+        Some("Gamma Heading Page Three")
     );
     assert_eq!(
         controller.state.snapshot().cards.len(),
         3,
-        "ExtractTextAsNodeTitle must not create an extra card"
+        "SetCardTitle must not create an extra card"
     );
 
     controller.handle_intent(UiIntent::SetCardsColor {
@@ -844,21 +818,11 @@ fn e2e_marginnote_mindmap_merge_group_color_sync_hoist_detach_and_auto_expand_pe
     );
     assert!(matches!(
         &controller.state.snapshot().anchors[&anchor_a].payload,
-        AnchorPayload::Text {
-            style: AnnotationStyle::Highlight {
-                color: AnnotationColor::Green
-            },
-            ..
-        }
+        AnchorPayload::Region { .. }
     ));
     assert!(matches!(
         &controller.state.snapshot().anchors[&anchor_b].payload,
-        AnchorPayload::Text {
-            style: AnnotationStyle::Highlight {
-                color: AnnotationColor::Green
-            },
-            ..
-        }
+        AnchorPayload::Region { .. }
     ));
 
     // 3. Test GroupMindMapNodes (Ctrl+G) -> verify parent group node & atomic Undo/Redo.
@@ -1032,12 +996,7 @@ fn e2e_marginnote_mindmap_merge_group_color_sync_hoist_detach_and_auto_expand_pe
     );
     assert!(matches!(
         &reopened.state.snapshot().anchors[&anchor_a].payload,
-        AnchorPayload::Text {
-            style: AnnotationStyle::Highlight {
-                color: AnnotationColor::Green
-            },
-            ..
-        }
+        AnchorPayload::Region { .. }
     ));
     assert_eq!(
         reopened.forest,
@@ -1197,21 +1156,19 @@ fn e2e_card_pool_permanent_delete_region_recrop_drag_order_and_remove_document()
         other => panic!("expected Region anchor after undo, got {other:?}"),
     }
 
-    // 3. Create a text excerpt on doc1 and a text excerpt on doc2; test DeleteCardPermanently + atomic Undo.
+    // 3. Create a region excerpt on doc1 and a region excerpt on doc2; test DeleteCardPermanently + atomic Undo.
     controller.selected_node_id = None;
-    controller.handle_intent(UiIntent::ExtractTextExcerpt {
+    controller.handle_intent(UiIntent::CropRegionExcerpt {
         doc_id: doc1,
         page_idx: 0,
-        selection_rect: NormRect::new(0.05, 0.03, 0.65, 0.12).unwrap(),
-        style: AnnotationStyle::Highlight {
-            color: AnnotationColor::Yellow,
-        },
+        norm_rect: NormRect::new(0.05, 0.03, 0.65, 0.12).unwrap(),
+        caption: "Doc 1 Region Excerpt".to_owned(),
         add_to_mindmap: true,
     });
     poll_until(
         &mut controller,
         Duration::from_secs(5),
-        "text excerpt on doc1",
+        "region excerpt on doc1",
         |c| c.state.snapshot().cards.len() == 2,
     );
     let doc1_text_card = *controller
@@ -1227,19 +1184,17 @@ fn e2e_card_pool_permanent_delete_region_recrop_drag_order_and_remove_document()
     let doc1_text_node = controller.state.nodes_for_card(doc1_text_card)[0].id;
 
     controller.selected_node_id = None;
-    controller.handle_intent(UiIntent::ExtractTextExcerpt {
+    controller.handle_intent(UiIntent::CropRegionExcerpt {
         doc_id: doc2,
         page_idx: 0,
-        selection_rect: NormRect::new(0.05, 0.03, 0.65, 0.12).unwrap(),
-        style: AnnotationStyle::Underline {
-            color: AnnotationColor::Blue,
-        },
+        norm_rect: NormRect::new(0.05, 0.03, 0.65, 0.12).unwrap(),
+        caption: "Doc 2 Region Excerpt".to_owned(),
         add_to_mindmap: true,
     });
     poll_until(
         &mut controller,
         Duration::from_secs(5),
-        "text excerpt on doc2",
+        "region excerpt on doc2",
         |c| c.state.snapshot().cards.len() == 3,
     );
     let doc2_text_card = *controller
@@ -1508,13 +1463,11 @@ fn e2e_folder_vault_auto_scan_seq_no_multipage_scroll_and_trash_remove() {
     }
 
     // 3. Create excerpts with custom_title == None and verify monotonic seq_no persistence across restart.
-    ctrl.handle_intent(UiIntent::ExtractTextExcerpt {
+    ctrl.handle_intent(UiIntent::CropRegionExcerpt {
         doc_id: paper_a_id,
         page_idx: 0,
-        selection_rect: NormRect::new(0.05, 0.03, 0.65, 0.12).unwrap(),
-        style: AnnotationStyle::Highlight {
-            color: AnnotationColor::Yellow,
-        },
+        norm_rect: NormRect::new(0.05, 0.03, 0.65, 0.12).unwrap(),
+        caption: "Paper A Page 1".to_owned(),
         add_to_mindmap: true,
     });
     poll_until(
@@ -1528,13 +1481,11 @@ fn e2e_folder_vault_auto_scan_seq_no_multipage_scroll_and_trash_remove() {
     assert_eq!(ctrl.state.snapshot().cards[&card1_id].custom_title, None);
     assert_eq!(ctrl.state.snapshot().cards[&card1_id].display_label(), "#1");
 
-    ctrl.handle_intent(UiIntent::ExtractTextExcerpt {
+    ctrl.handle_intent(UiIntent::CropRegionExcerpt {
         doc_id: paper_a_id,
         page_idx: 1,
-        selection_rect: NormRect::new(0.05, 0.03, 0.65, 0.12).unwrap(),
-        style: AnnotationStyle::Underline {
-            color: AnnotationColor::Blue,
-        },
+        norm_rect: NormRect::new(0.05, 0.03, 0.65, 0.12).unwrap(),
+        caption: "Paper A Page 2".to_owned(),
         add_to_mindmap: true,
     });
     poll_until(
@@ -2314,19 +2265,17 @@ fn e2e_lazy_vault_scan_does_not_open_pdfs_and_close_tab_releases_memory() {
     );
 
     // Create an excerpt card so we can verify closing the tab preserves all DB cards/anchors/documents.
-    ctrl.handle_intent(UiIntent::ExtractTextExcerpt {
+    ctrl.handle_intent(UiIntent::CropRegionExcerpt {
         doc_id: valid_doc.id,
         page_idx: 0,
-        selection_rect: NormRect::new(0.05, 0.03, 0.65, 0.12).unwrap(),
-        style: AnnotationStyle::Highlight {
-            color: AnnotationColor::Yellow,
-        },
+        norm_rect: NormRect::new(0.05, 0.03, 0.65, 0.12).unwrap(),
+        caption: "Valid Doc Region".to_owned(),
         add_to_mindmap: true,
     });
     poll_until(
         &mut ctrl,
         Duration::from_secs(5),
-        "text excerpt created on valid.pdf",
+        "region excerpt created on valid.pdf",
         |c| c.state.snapshot().cards.len() == 1,
     );
 
