@@ -43,6 +43,7 @@ interface InspectorSidebarProps {
   onSelectTab: (tab: InspectorTabId) => void;
   onOpenDocument: (docId: string) => void;
   onImportDocument: (doc: GlossDocument) => void;
+  onImportError?: (message: string) => void;
   onDeleteDocument: (docId: string, keepCards: boolean) => void;
   onSelectCard: (cardId: string) => void;
   onSelectTagFilter: (tag: string | null) => void;
@@ -77,6 +78,7 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
   onSelectTab,
   onOpenDocument,
   onImportDocument,
+  onImportError,
   onDeleteDocument,
   onSelectCard,
   onSelectTagFilter,
@@ -126,8 +128,13 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
   const handleImportFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files ? Array.from(e.target.files) : [];
     for (const file of files) {
-      const doc = await importFileToDocument(file);
-      onImportDocument(doc);
+      try {
+        const doc = await importFileToDocument(file);
+        onImportDocument(doc);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        onImportError?.(msg || `导入《${file.name}》失败`);
+      }
     }
     e.target.value = '';
   };

@@ -120,6 +120,7 @@ export interface DocumentPage {
   passages: DocumentPassage[];
   diagrams?: DocumentDiagramBox[];
   imageDataUrl?: string;
+  aspectRatio?: number;
 }
 
 export interface GlossDocument {
@@ -131,6 +132,7 @@ export interface GlossDocument {
   fileSizeBytes: number;
   fingerprint: string;
   pages: DocumentPage[];
+  isLivePdf?: boolean;
   createdAtMs: number;
 }
 

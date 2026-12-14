@@ -57,6 +57,7 @@ import {
 } from './core/mindmapCamera';
 import { createSeedWorkspace } from './core/seedData';
 import { importFileToDocument } from './core/documentImport';
+import { evictPdfSession } from './core/pdfRenderer';
 import { ReaderPane } from './components/ReaderPane';
 import { MindMapPane, ReparentPlacement } from './components/MindMapPane';
 import { CardInspectorSheet } from './components/CardInspectorSheet';
@@ -239,16 +240,29 @@ export function App() {
     showToast(`已导入文档《${doc.title}》`);
   };
 
+  const handleImportError = useCallback(
+    (message: string) => {
+      showToast(`导入失败：${message}`);
+    },
+    [showToast]
+  );
+
   const handleTopImportFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files ? Array.from(e.target.files) : [];
     for (const file of files) {
-      const doc = await importFileToDocument(file);
-      handleImportDocument(doc);
+      try {
+        const doc = await importFileToDocument(file);
+        handleImportDocument(doc);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        handleImportError(msg || `导入《${file.name}》失败`);
+      }
     }
     e.target.value = '';
   };
 
   const handleDeleteDocument = (docId: string, keepCards: boolean) => {
+    evictPdfSession(docId);
     const docTitle = snapshot.documents[docId]?.title ?? '文档';
     const res = deleteDocument(history, docId, { keepCards });
     setHistory(res.state);
@@ -617,6 +631,7 @@ export function App() {
       onSelectDoc={handleOpenDocument}
       onCloseDocTab={handleCloseDocTab}
       onImportDocument={handleImportDocument}
+      onImportError={handleImportError}
       onCreateRegionExcerpt={handleCreateRegionExcerpt}
       onLiveAdjustRegion={handleLiveAdjustRegion}
       onCommitAdjustRegion={handleCommitAdjustRegion}
@@ -926,6 +941,7 @@ export function App() {
                 onSelectTab={setInspectorTab}
                 onOpenDocument={handleOpenDocument}
                 onImportDocument={handleImportDocument}
+                onImportError={handleImportError}
                 onDeleteDocument={handleDeleteDocument}
                 onSelectCard={(cardId) => setInspectedCardId(cardId)}
                 onSelectTagFilter={setSelectedTagFilter}
@@ -973,6 +989,7 @@ export function App() {
                     activeDocId={activeDocId}
                     onOpenDocument={handleOpenDocument}
                     onImportDocument={handleImportDocument}
+                    onImportError={handleImportError}
                     onDeleteDocument={handleDeleteDocument}
                     onInspectCard={handleInspectCard}
                     onLocateCardInMindMap={handleLocateCardInMindMap}
@@ -989,6 +1006,7 @@ export function App() {
                     activeDocId={activeDocId}
                     onOpenDocument={handleOpenDocument}
                     onImportDocument={handleImportDocument}
+                    onImportError={handleImportError}
                     onDeleteDocument={handleDeleteDocument}
                     onInspectCard={handleInspectCard}
                     onLocateCardInMindMap={handleLocateCardInMindMap}

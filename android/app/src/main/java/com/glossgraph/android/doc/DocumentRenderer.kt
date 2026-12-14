@@ -120,6 +120,12 @@ class AndroidPdfRendererPool(
             return@withContext PdfInspectResult(0, 0L, validation.reason)
         }
         val valid = validation as LocalPdfPathValidation.Valid
+        val fileDiag = DocumentImportHelper.formatFileDiagnostic(valid.file.absolutePath)
+        if (!DocumentImportHelper.hasPdfMagicHeader(valid.file)) {
+            val msg = "文件内容不是有效的 PDF（缺少 %PDF- 文件头；$fileDiag）"
+            Log.e(TAG, "inspectPdf invalid PDF header: $fileDiag")
+            return@withContext PdfInspectResult(0, valid.byteCount, msg)
+        }
 
         pdfGate.runExclusive {
             try {
@@ -128,13 +134,13 @@ class AndroidPdfRendererPool(
                         val count = renderer.pageCount
                         Log.i(
                             TAG,
-                            "inspectPdf ok: file=${valid.file.name}, bytes=${valid.byteCount}, pageCount=$count"
+                            "inspectPdf ok: $fileDiag, pageCount=$count"
                         )
                         if (count <= 0) {
                             PdfInspectResult(
                                 pageCount = 0,
                                 fileSizeBytes = valid.byteCount,
-                                errorMessage = "该 PDF 文档不包含可渲染页面（pageCount = 0）"
+                                errorMessage = "该 PDF 文档不包含可渲染页面（pageCount = 0；$fileDiag）"
                             )
                         } else {
                             PdfInspectResult(
@@ -146,14 +152,18 @@ class AndroidPdfRendererPool(
                     }
                 }
             } catch (err: SecurityException) {
-                Log.e(TAG, "inspectPdf encrypted PDF: ${valid.file.name}", err)
-                PdfInspectResult(0, valid.byteCount, "该 PDF 已加密或受密码保护，暂不支持打开")
+                Log.e(TAG, "inspectPdf encrypted PDF: $fileDiag", err)
+                PdfInspectResult(
+                    0,
+                    valid.byteCount,
+                    "该 PDF 已加密或受密码保护，暂不支持打开（SecurityException；$fileDiag）"
+                )
             } catch (err: Throwable) {
-                Log.e(TAG, "inspectPdf failed: ${valid.file.name}", err)
+                Log.e(TAG, "inspectPdf failed: $fileDiag", err)
                 PdfInspectResult(
                     pageCount = 0,
                     fileSizeBytes = valid.byteCount,
-                    errorMessage = "PDF 解析失败：${err.message ?: "文件损坏或格式不受支持"}"
+                    errorMessage = "PDF 解析失败（${err.javaClass.simpleName}: ${err.message ?: "文件损坏或格式不受支持"}；$fileDiag）"
                 )
             }
         }
@@ -178,6 +188,7 @@ class AndroidPdfRendererPool(
             return@withContext PdfRenderResult.Failure(validation.reason)
         }
         val valid = validation as LocalPdfPathValidation.Valid
+        val fileDiag = DocumentImportHelper.formatFileDiagnostic(valid.file.absolutePath)
 
         val quantizedWidth = DocumentImportHelper.sanitizeRenderWidthPx(targetWidthPx)
         val cacheKey = "$docId:$pageIndex:$quantizedWidth"
@@ -207,25 +218,22 @@ class AndroidPdfRendererPool(
                 val renderer = openOrReuseRendererLocked(docId, valid.file)
                 val totalPages = renderer.pageCount
                 if (totalPages <= 0) {
-                    val msg = "PDF 页面数为 0，无法渲染"
+                    val msg = "PDF 页面数为 0，无法渲染（$fileDiag）"
                     Log.e(TAG, "renderPage failed docId=$docId: $msg")
                     return@runExclusive PdfRenderResult.Failure(msg)
                 }
                 if (pageIndex !in 0 until totalPages) {
-                    val msg = "页码越界：请求第 ${pageIndex + 1} 页，文档共 $totalPages 页"
+                    val msg = "页码越界：请求第 ${pageIndex + 1} 页，文档共 $totalPages 页（$fileDiag）"
                     Log.e(TAG, "renderPage failed docId=$docId: $msg")
                     return@runExclusive PdfRenderResult.Failure(msg)
                 }
 
                 val bitmap = renderer.openPage(pageIndex).use { page ->
-                    val pageWidth = page.width.coerceAtLeast(1)
-                    val pageHeight = page.height.coerceAtLeast(1)
-                    val aspect = pageHeight.toFloat() / pageWidth.toFloat()
-                    val w = quantizedWidth.coerceIn(
-                        DocumentImportHelper.MIN_RENDER_WIDTH_PX,
-                        DocumentImportHelper.MAX_RENDER_WIDTH_PX
+                    val (w, h) = DocumentImportHelper.computeSafePageBitmapSize(
+                        pageWidth = page.width,
+                        pageHeight = page.height,
+                        targetWidthPx = targetWidthPx
                     )
-                    val h = (w * aspect).roundToInt().coerceIn(1, 4096)
                     val outBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                     outBitmap.eraseColor(Color.WHITE)
                     page.render(outBitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
@@ -237,7 +245,7 @@ class AndroidPdfRendererPool(
                 Log.i(
                     TAG,
                     "renderPage ok: docId=$docId page=${pageIndex + 1}/$totalPages " +
-                        "bitmap=${bitmap.width}x${bitmap.height} targetWidth=$targetWidthPx elapsedMs=$elapsedMs"
+                        "bitmap=${bitmap.width}x${bitmap.height} targetWidth=$targetWidthPx elapsedMs=$elapsedMs $fileDiag"
                 )
                 PdfRenderResult.Success(
                     bitmap = bitmap,
@@ -248,22 +256,25 @@ class AndroidPdfRendererPool(
                 )
             } catch (err: SecurityException) {
                 closeActiveHandleLocked()
-                Log.e(TAG, "renderPage encrypted docId=$docId page=$pageIndex", err)
-                PdfRenderResult.Failure("该 PDF 已加密或受密码保护，无法渲染", err)
+                Log.e(TAG, "renderPage encrypted docId=$docId page=$pageIndex $fileDiag", err)
+                PdfRenderResult.Failure("该 PDF 已加密或受密码保护，无法渲染（SecurityException；$fileDiag）", err)
             } catch (err: IllegalStateException) {
                 closeActiveHandleLocked()
-                Log.e(TAG, "renderPage illegal state docId=$docId page=$pageIndex", err)
-                PdfRenderResult.Failure("PDF 渲染器状态异常：${err.message ?: "请重试打开"}", err)
+                Log.e(TAG, "renderPage illegal state docId=$docId page=$pageIndex $fileDiag", err)
+                PdfRenderResult.Failure(
+                    "PDF 渲染器状态异常（IllegalStateException: ${err.message ?: "请重试打开"}；$fileDiag）",
+                    err
+                )
             } catch (err: OutOfMemoryError) {
                 tileCache.evictAll()
                 closeActiveHandleLocked()
-                Log.e(TAG, "renderPage OOM docId=$docId page=$pageIndex width=$quantizedWidth", err)
-                PdfRenderResult.Failure("内存不足，无法渲染第 ${pageIndex + 1} 页", err)
+                Log.e(TAG, "renderPage OOM docId=$docId page=$pageIndex width=$quantizedWidth $fileDiag", err)
+                PdfRenderResult.Failure("内存不足，无法渲染第 ${pageIndex + 1} 页（OutOfMemoryError；$fileDiag）", err)
             } catch (err: Throwable) {
                 closeActiveHandleLocked()
-                Log.e(TAG, "renderPage failed docId=$docId page=$pageIndex", err)
+                Log.e(TAG, "renderPage failed docId=$docId page=$pageIndex $fileDiag", err)
                 PdfRenderResult.Failure(
-                    reason = "第 ${pageIndex + 1} 页渲染失败：${err.message ?: err.javaClass.simpleName}",
+                    reason = "第 ${pageIndex + 1} 页渲染失败（${err.javaClass.simpleName}: ${err.message ?: "未知异常"}；$fileDiag）",
                     cause = err
                 )
             } finally {
