@@ -70,36 +70,37 @@ Document (1) ──< (N) Anchor (N) >── (1) Card (1) ──< (N) MindMapNode
 
 ## 4. 渲染与并发管线（`gloss-doc` & `gloss-ui`）
 
-### 4.1 线程模型、严格 Lazy 加载、多格式虚拟分页与零拷贝数据流
-- **严格 Lazy 加载与关闭标签即释放内存（`gloss-doc` & `gloss-app`）**：
-  - 工作文件夹扫描（`scan_vault_documents`）严格仅读取文件名、扩展名、文件大小与头尾 64KB 指纹，以 `page_count = 0` 注册轻量元数据，**绝不提前解析 PDF/EPUB/图片**；仅在用户主动打开文档时按需解析并回填真实页数（`UpdateDocumentMetadata`）。
-  - 顶部已打开文档标签栏支持 `×` 与 `Ctrl/Cmd + W` 关闭标签：显式销毁 `gloss-doc` 中该文档的解析后端实例（`Drop`）、按 epoch 取消过期队列任务并立即清空该文档全部 CPU 瓦片缓存与 GPU `page_textures`，不触碰数据库记录。
-- **`DocumentBackend` 统一多格式抽象（`gloss-doc`，纯 Rust 零外部 DLL）**：
-  - `HayroPdfBackend`（`.pdf`）：`hayro` 纯 Rust 渲染；
-  - `ImageDocBackend`（`.png/.jpg/.jpeg/.webp`）：`image` 纯 Rust 单页解码与等比重采样；
-  - `ReflowTextBackend`（`.md/.txt/.epub`）：`pulldown-cmark` + 纯 Rust `zip`（`deflate`）+ `cosmic-text` 固定逻辑页宽（`595 × 842 pt`，页边距 `40 pt`）虚拟分页与 `SwashCache` 光栅化，确保窗口缩放与分栏拖拽时页数与归一化 `[0, 1] × [0, 1]` 锚点坐标零漂移。
+### 4.1 线程模型、10x 内存硬预算（≤ 50MB）、两阶段多核渲染与零拷贝数据流
+- **PDF 零堆常驻映射与热解析池（`gloss-doc`）**：
+  - 通过 `memmap2` 只读内存映射（唯一 `unsafe` 严格隔离在 `crates/gloss-doc/src/mmap_source.rs` 并附完整 `// SAFETY:` 不变量注释，其余 5 Crate 维持 `#![forbid(unsafe_code)]`）替代整文件 `Vec<u8>` 常驻；
+  - Hot `hayro::Pdf` 解析池硬上限 **`MAX_HOT_OPEN_DOCS = 2`**，后台闲置标签自动降级释放解析树（不关闭标签、不丢滚动位置），切回时按需瞬时重新 mmap 恢复。
+- **两阶段渐进渲染、多核 Worker 池与 `viewport_gen` 抢占（`gloss-doc` & `gloss-ui`）**：
+  - `Pass 1` 以 `0.35x` 极速上屏（`< 25ms`），滚动静止 `60ms` 后由 `2–4` 线程多核 Worker 池异步渲染 `Pass 2` 高清帧无缝替换；放大超过 `1.5x` 时强制通过 `hayro::render_into` 仅渲染可见视口局部瓦片（Sub-Tile）；
+  - 每次滚动/翻页递增全局 `viewport_gen: AtomicU64` 抢占丢弃过期任务；`ScratchPool` 复用临时 RGBA 缓冲区消除堆碎片。
+- **RAM / VRAM 硬配额与 `SpatialGrid` 空间索引（`gloss-graph` & `gloss-app`）**：
+  - `TileCache` 硬预算 **`24 MB` + 3 页滑窗**；UI 主线程 `cached_page_rgba` 严格仅保留**当前主视口 1 页**（供 `< 1.5ms` 零重绘截图裁剪），其余页面上传 GPU 后立即释放 RAM 像素；
+  - 脑图卡片截图统一在后台降采样至 `max_width = 480px`，由 `SpatialGrid`（Uniform Grid `O(1)` 空间索引）驱动视锥淘汰：移出相机 `0.5` 屏外的节点立即释放 `TextureHandle`，VRAM 严格封顶 **`16 MB`**。
 - **分栏防卡顿、Markdown 批注缓存与 `M-x` 模糊搜索（`gloss-core` & `gloss-ui`）**：
   - 文档/脑图分栏保持 `1px` 视觉线 + `10pt` 交互热区（`[20%, 80%]`，双击重置 `50%/50%`），支持三态全屏（`文档` / `分栏` / `脑图`）`220ms` Cubic Ease-Out 动画切换与自动回弹；拖拽与动画期间仅实时缩放已有 GPU 纹理预览，结束当帧触发高清重渲染；
   - 批注渲染通过 `pulldown-cmark` + `(内容哈希, 4pt 量化宽度)` 缓存（容量 256 项），60FPS 零每帧重解析；
   - `M-x`（兼容 `Ctrl/Cmd + K`）命令面板基于纯 Rust `nucleo-matcher` 支持多词跳字模糊匹配、按得分排序、命中字符高亮与全宽左对齐行容器，面板高度按结果数动态计算并受限于视口 `60%` 上限 + 内部滚动。
 - **截图摘录零重渲染与 `< 2ms` 乐观直通显存（`gloss-doc` & `gloss-app`）**：
-  - `AppController` 维护受控 `cached_page_rgba`（与可见页 ±2 同步淘汰、零拷贝共享 `Arc<[u8]>`），`TileCache::get_latest_for_page` 优先复用最高分辨率已渲染页缓冲，彻底消除 `hayro` 重复光栅化；
-  - 框选松手瞬间在主线程执行 `crop_rgba_raw`（行级 `memcpy` + `BLAKE3` 内容寻址），原始 `Arc<[u8]>` 直通 `ColorImage::from_rgba_unmultiplied` 上传 GPU 显存（零 PNG 编解码往返），乐观同帧建卡出图；
-  - 后台独立 `gloss-doc-blob-persist` 线程以 `CompressionType::Fast` + `FilterType::NoFilter` 异步原子落盘 `<hash>.png`，正常退出与切换工作区时依次 `flush_blobs()` + `storage.flush()` 排空防丢数，并通过 `tracing::debug!` 记录微秒级耗时。
+  - 框选松手瞬间在主线程从当前 1 页 `cached_page_rgba` 执行 `crop_rgba_raw`（行级 `memcpy` + `BLAKE3` 内容寻址），原始 `Arc<[u8]>` 直通 `ColorImage::from_rgba_unmultiplied` 上传 GPU 显存（零 PNG 编解码往返），乐观同帧建卡出图；
+  - 后台独立 `gloss-doc-blob-persist` 线程以 `CompressionType::Fast` + `FilterType::NoFilter` 异步原子落盘 `<hash>.png`，正常退出与切换工作区时依次 `flush_blobs()` + `storage.flush()` 排空防丢数，并通过 `tracing::info!` / `tracing::debug!` 记录微秒/毫秒级量化指标。
 
 ```text
 [UI 主线程 (winit + wgpu + egui)]
-   │  1. 连续垂直虚拟滚动计算视口可见页 [first_vis..=last_vis] 与预取窗口 ±1 页
-   │  2. 发送 RenderRequest(doc_id, page, zoom, cancel_token) -> 有界队列 (cap=16)
-   │     （视口外过期页与关闭标签立即 cancel，GPU 纹理缓存仅保留当前文档可见页 ±2 页）
+   │  1. Pass 1 (0.35x) 立即上屏 + 60ms 静止后 Pass 2 高清（>1.5x 局部视口瓦片）
+   │  2. 递增 viewport_gen: AtomicU64 抢占过期任务 -> 有界队列 (cap=16)
+   │     （UI RAM 仅保留当前 1 页；GPU 页纹理 3 页滑窗；脑图纹理 480px + 16MB 视锥淘汰）
    ▼
-[Document Worker 线程池 (gloss-doc / DocumentBackend: hayro + image + reflow)]
-   │  3. 按需打开并渲染 RGBA 瓦片至内存缓冲区，封装为 Arc<[u8]>
-   │  4. 写入受控 LRU 缓存 (硬上限 256 MB；CloseDocument 立即销毁后端并全量驱逐)
+[Document Worker 多核池 (2–4 线程 / memmap2 + Hot Pool ≤ 2 + ScratchPool)]
+   │  3. 按需映射并渲染 RGBA 瓦片至内存缓冲区，封装为 Arc<[u8]>
+   │  4. 写入受控 LRU 缓存 (硬上限 24 MB + 3 页滑窗；CloseDocument 立即销毁后端并全量驱逐)
    ▼
 [UI 主线程纹理上传队列]
    │  5. 直接通过 wgpu::Queue::write_texture 上传至显存（零序列化）
-   │  6. 同一 RenderPass 内合成：连续虚拟页纹理 + 高亮/选区/8 控制柄矢量层 + 无限画布脑图（含截图预览与 Markdown 批注小框）
+   │  6. 同一 RenderPass 内合成：连续虚拟页/局部瓦片 + 区域选区矢量层 + SpatialGrid O(1) 无限画布脑图
 ```
 
 ### 4.2 文本排版与 CJK/IME 处理
@@ -108,16 +109,15 @@ Document (1) ──< (N) Anchor (N) >── (1) Card (1) ──< (N) MindMapNode
 
 ---
 
-## 5. 文件夹工作区持久化、拷贝导入与文件自愈设计（`gloss-storage` & `gloss-app`）
+## 5. 文件夹工作区持久化、增量索引与 SQLite 4MB 封顶（`gloss-storage` & `gloss-app`）
 
 - **文件夹工作区（Folder-First Vault）自包含布局**：
   - 应用级轻配置（`%LOCALAPPDATA%\glossgraph\app_config.json` / `$XDG_DATA_HOME/glossgraph/app_config.json`）仅记忆 `last_vault_dir`。
   - 每个工作文件夹 `<vault_dir>` 在 `<vault_dir>/.glossgraph/` 下自包含存储：`glossgraph.db`（SQLite WAL）、`blobs/`（区域截图 PNG）及可选 `trash/`（删除文档时可选安全回收目录）。
-  - 点击顶部文档下拉列表、侧边栏「文档」页或切换工作文件夹时，后台通过 `DocRequest::ScanVaultFolder` 递归扫描全部受支持文档（`.pdf/.png/.jpg/.jpeg/.webp/.md/.txt/.epub`，跳过隐藏目录），**严格 Lazy 仅注册元数据不提前解析**，自动写入 `documents.relative_path` 与 `documents.format`，自动以指纹自愈重命名/移动的文档，并标注缺失文件。
+  - **增量元数据扫描（`ScanVaultMetadata`）**：仅比对 `(rel_path, file_size, mtime_ns)` 元数据，未变更文件零打开、零 `BLAKE3`（500 份文件 `< 5ms`），仅在缺失文档重定位自愈或首次打开时按需计算指纹。
   - **拷贝导入（`ImportDocumentsToVault`）**：支持文件对话框与窗口拖拽外部文档，后台拷贝至 `<vault_dir>`；同名冲突通过全文件 `BLAKE3` 哈希判定，相同内容直接复用，不同内容自动追加 `-1`/`-2` 序号防覆盖，完成后自动刷新索引并打开。
-- **存储引擎与 Schema v4**：单文件 SQLite 数据库，强制开启 `PRAGMA journal_mode = WAL;`、`PRAGMA synchronous = NORMAL;` 与 `PRAGMA foreign_keys = ON;`，Schema v4 包含 `workspace_meta`（持久化 `next_card_seq_no`）、`cards.seq_no`、`cards.custom_title`、`documents.relative_path` 与 `documents.format`，支持 `v1 -> v2 -> v3 -> v4` 事务性幂等迁移；彻底删除卡片或文档时在单事务内显式级联清理 `card_links`、`mindmap_nodes`、`card_anchors`、`cards` 与无引用 `anchors`，并在 `tx.commit()` 成功后同步删除 `blobs/` 与 `assets/` 下无引用的孤儿 PNG 截图文件。
+- **存储引擎与 Schema v5**：单文件 SQLite 数据库，强制开启 `PRAGMA journal_mode = WAL;`、`PRAGMA synchronous = NORMAL;`、`PRAGMA foreign_keys = ON;` 与 **`PRAGMA cache_size = -4000;`（4MB 页缓存硬上限）**；Schema v5 包含 `idx_anchors_doc_page(doc_id, page_idx)` 与 `idx_nodes_parent_order(parent_id, order_index)` 复合索引，支持 `v1 -> v2 -> v3 -> v4 -> v5` 事务性幂等迁移；彻底删除卡片或文档时在单事务内显式级联清理 `card_links`、`mindmap_nodes`、`card_anchors`、`cards` 与无引用 `anchors`，并在 `tx.commit()` 成功后同步删除 `blobs/` 与 `assets/` 下无引用的孤儿 PNG 截图文件。
 - **防抖落盘**：脑图拖拽等高频写操作先更新内存状态，通过后台异步通道聚合，经 $300\text{ ms}$ 防抖窗口后以单次事务批量刷盘。
-- **文件指纹自愈**：导入或扫描文档时计算文件大小与头尾各 $64\text{ KB}$ 的 `BLAKE3` 哈希作为文件指纹。当本地文档被移动或重命名导致路径失效时，自动通过指纹执行 `RelocateDocument` 恢复全部历史摘录锚点。
 
 ---
 

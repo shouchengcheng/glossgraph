@@ -1,6 +1,6 @@
 //! Headless-testable application controller orchestrating core state, graph indices, storage, and doc workers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -10,12 +10,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gloss_core::{
-    AnchorId, AnchorPayload, CardId, Command, CoreError, DocumentFormat, DocumentId, DomainEvent,
-    MindMapInsertSpec, MindMapNodeId, WorkspaceState,
+    AnchorId, AnchorPayload, CardId, Command, CoreError, DocumentFingerprint, DocumentFormat,
+    DocumentId, DomainEvent, MindMapInsertSpec, MindMapNodeId, NormRect, WorkspaceState,
 };
 use gloss_doc::{
-    load_blob_rgba, CancellationToken, DocError, DocRequest, DocResponse, DocWorkerPool,
-    ImportOutcome, PageMetrics,
+    compute_file_fingerprint, load_blob_rgba_downsampled, CancellationToken, DocError, DocRequest,
+    DocResponse, DocWorkerPool, ImportOutcome, PageMetrics, RenderPass, MINDMAP_BLOB_MAX_WIDTH,
+    PASS1_PREVIEW_SCALE,
 };
 use gloss_graph::{
     compute_forest_layout_with_sizes, suggest_child_position_with_sizes, ForestIndex, LayoutConfig,
@@ -83,7 +84,7 @@ impl From<std::io::Error> for AppError {
 }
 
 /// Newly rasterized PDF page RGBA bitmap waiting for GPU texture upload on the UI thread.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PendingTextureUpdate {
     pub doc_id: DocumentId,
     pub page_idx: u32,
@@ -91,6 +92,8 @@ pub struct PendingTextureUpdate {
     pub width: u32,
     pub height: u32,
     pub rgba: std::sync::Arc<[u8]>,
+    pub pass: RenderPass,
+    pub sub_rect: Option<NormRect>,
 }
 
 /// Newly cropped or decoded region RGBA bitmap waiting for GPU texture upload on the UI thread.
@@ -120,7 +123,9 @@ impl BlobLoaderWorker {
             .name("gloss-blob-loader".to_owned())
             .spawn(move || {
                 while let Ok(hash) = req_rx.recv() {
-                    let result = load_blob_rgba(&blob_dir, &hash).map_err(|e| e.to_string());
+                    let result =
+                        load_blob_rgba_downsampled(&blob_dir, &hash, MINDMAP_BLOB_MAX_WIDTH)
+                            .map_err(|e| e.to_string());
                     if resp_tx.send((hash, result)).is_err() {
                         break;
                     }
@@ -191,10 +196,15 @@ pub struct AppController {
     pub doc_path_exists: HashMap<DocumentId, bool>,
     loaded_doc_ids: HashSet<DocumentId>,
     last_requested_render_key: Option<(DocumentId, u32, u32)>,
-    inflight_page_renders: HashMap<u32, (u32, CancellationToken)>,
+    inflight_page_renders: HashMap<u32, (u32, RenderPass, Option<NormRect>, CancellationToken)>,
     desired_render_pages: HashMap<u32, (u32, f32)>,
-    rendered_page_scales: HashMap<(DocumentId, u32), u32>,
+    desired_render_hires: bool,
+    desired_render_sub_rects: HashMap<u32, NormRect>,
+    rendered_page_scales: HashMap<(DocumentId, u32), (u32, RenderPass, Option<NormRect>)>,
     cached_page_rgba: HashMap<(DocumentId, u32), CachedPageRgba>,
+    vault_file_meta_cache: HashMap<String, (u64, i64)>,
+    doc_open_started_at: HashMap<DocumentId, Instant>,
+    pending_open_started_at: HashMap<PathBuf, Instant>,
     pending_vault_relative_paths: HashMap<PathBuf, String>,
     pending_open_imported_path: Option<PathBuf>,
     pending_doc_tasks: usize,
@@ -202,7 +212,7 @@ pub struct AppController {
     pending_render_retry: bool,
     blob_loader: BlobLoaderWorker,
     queued_blob_hashes: HashSet<String>,
-    decoded_blob_hashes: HashSet<String>,
+    pub(crate) decoded_blob_hashes: HashSet<String>,
     blob_dimensions: HashMap<String, [u32; 2]>,
     inflight_blob_count: usize,
     failed_blob_hashes: HashSet<String>,
@@ -315,8 +325,13 @@ impl AppController {
             last_requested_render_key: None,
             inflight_page_renders: HashMap::new(),
             desired_render_pages: HashMap::new(),
+            desired_render_hires: true,
+            desired_render_sub_rects: HashMap::new(),
             rendered_page_scales: HashMap::new(),
             cached_page_rgba: HashMap::new(),
+            vault_file_meta_cache: HashMap::new(),
+            doc_open_started_at: HashMap::new(),
+            pending_open_started_at: HashMap::new(),
             pending_vault_relative_paths: HashMap::new(),
             pending_open_imported_path: None,
             pending_doc_tasks: 0,
@@ -366,6 +381,12 @@ impl AppController {
         let first = iter.next()?;
         let (min_p, max_p) = iter.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
         Some((min_p, max_p))
+    }
+
+    /// Returns the number of full-page RGBA buffers currently retained in UI RAM (strictly `<= 1`).
+    #[must_use]
+    pub fn cached_page_rgba_len(&self) -> usize {
+        self.cached_page_rgba.len()
     }
 
     /// Current Unix epoch timestamp in milliseconds.
@@ -780,6 +801,8 @@ impl AppController {
             UiIntent::SyncVisiblePages {
                 active_page_idx,
                 render_pages,
+                hires_ready,
+                sub_rects,
             } => {
                 let Some(doc_id) = self.active_doc_id else {
                     return Ok(());
@@ -810,21 +833,51 @@ impl AppController {
                         self.render_scale = clamped_scale;
                     }
                 }
+                let mut next_sub_rects: HashMap<u32, NormRect> =
+                    HashMap::with_capacity(sub_rects.len());
+                for (page_idx, rect) in sub_rects {
+                    if page_idx < doc.page_count {
+                        next_sub_rects.insert(page_idx, rect);
+                    }
+                }
                 self.desired_render_pages = next_desired;
+                self.desired_render_hires = hires_ready;
+                self.desired_render_sub_rects = next_sub_rects;
 
-                // Cancel in-flight renders for pages outside the requested window or at stale scales.
+                let vp_gen = if !hires_ready {
+                    self.docs.bump_viewport_gen()
+                } else {
+                    self.docs.current_viewport_gen()
+                };
+
+                // Cancel in-flight renders for pages outside the requested window or with stale pass/scale/sub_rect.
                 let stale_pages: Vec<u32> = self
                     .inflight_page_renders
                     .iter()
-                    .filter(|(page_idx, (scale_t, _))| {
-                        self.desired_render_pages
-                            .get(page_idx)
-                            .is_none_or(|(want_t, _)| want_t != scale_t)
+                    .filter(|(page_idx, (scale_t, pass, sub_rect, _))| {
+                        let Some(&(want_hires_t, want_hires_scale)) =
+                            self.desired_render_pages.get(page_idx)
+                        else {
+                            return true;
+                        };
+                        if hires_ready {
+                            let want_sub = self.desired_render_sub_rects.get(page_idx).copied();
+                            *pass != RenderPass::HiResPass2
+                                || *scale_t != want_hires_t
+                                || *sub_rect != want_sub
+                        } else {
+                            let pass1_t = Self::zoom_to_thousandths(
+                                (want_hires_scale * PASS1_PREVIEW_SCALE).max(0.25),
+                            );
+                            *pass != RenderPass::PreviewPass1
+                                || *scale_t != pass1_t
+                                || sub_rect.is_some()
+                        }
                     })
                     .map(|(&page_idx, _)| page_idx)
                     .collect();
                 for page_idx in stale_pages {
-                    if let Some((_, token)) = self.inflight_page_renders.remove(&page_idx) {
+                    if let Some((_, _, _, token)) = self.inflight_page_renders.remove(&page_idx) {
                         token.cancel();
                     }
                 }
@@ -836,7 +889,7 @@ impl AppController {
                     return Ok(());
                 }
 
-                self.submit_desired_page_renders(doc_id);
+                self.submit_desired_page_renders(doc_id, vp_gen);
             }
             UiIntent::CropRegionExcerpt {
                 doc_id,
@@ -1354,9 +1407,11 @@ impl AppController {
 
         match self.docs.try_submit(DocRequest::OpenDocument {
             doc_id: None,
-            path: path_buf,
+            path: path_buf.clone(),
         }) {
             Ok(()) => {
+                self.pending_open_started_at
+                    .insert(path_buf, Instant::now());
                 self.pending_doc_tasks += 1;
                 self.set_status("正在打开 PDF 文档…", false);
             }
@@ -1394,15 +1449,15 @@ impl AppController {
         }
     }
 
-    /// Non-blockingly scans the active vault folder on the background worker to discover new,
-    /// moved, or missing PDF files.
+    /// Non-blockingly scans the active vault folder metadata (`file_size` + `mtime_ns`) on the
+    /// background worker without opening file contents or computing BLAKE3 hashes.
     pub fn refresh_vault_folder(&mut self) {
         let Some(vault_dir) = self.vault_dir.clone() else {
             return;
         };
         match self
             .docs
-            .try_submit(DocRequest::ScanVaultFolder { vault_dir })
+            .try_submit(DocRequest::ScanVaultMetadata { vault_dir })
         {
             Ok(()) => {
                 self.pending_doc_tasks += 1;
@@ -1500,6 +1555,7 @@ impl AppController {
                             self.ensure_doc_in_tabs(existing_id);
                             self.cancel_all_page_renders();
                             self.desired_render_pages.clear();
+                            self.desired_render_sub_rects.clear();
                             self.active_doc_id = Some(existing_id);
                             self.active_page_idx = 0;
                             self.focused_anchor_id = None;
@@ -1511,6 +1567,11 @@ impl AppController {
                             self.active_doc_id = Some(existing_id);
                             self.active_page_idx = 0;
                         }
+                        if let Some(started_at) = self.pending_open_started_at.remove(&path) {
+                            self.doc_open_started_at
+                                .entry(existing_id)
+                                .or_insert(started_at);
+                        }
                         if self.active_doc_id == Some(existing_id) {
                             self.ensure_doc_in_tabs(existing_id);
                             let max_page = self
@@ -1521,7 +1582,8 @@ impl AppController {
                                 .map_or(0, |d| d.page_count.saturating_sub(1));
                             self.active_page_idx = self.active_page_idx.min(max_page);
                             if !self.desired_render_pages.is_empty() {
-                                self.submit_desired_page_renders(existing_id);
+                                let vp_gen = self.docs.current_viewport_gen();
+                                self.submit_desired_page_renders(existing_id, vp_gen);
                             } else {
                                 self.request_active_page_render();
                             }
@@ -1546,6 +1608,11 @@ impl AppController {
                                     _ => None,
                                 });
                                 if let Some(new_doc_id) = registered_id {
+                                    if let Some(started_at) =
+                                        self.pending_open_started_at.remove(&path)
+                                    {
+                                        self.doc_open_started_at.insert(new_doc_id, started_at);
+                                    }
                                     self.open_requested_doc_ids.insert(new_doc_id);
                                     self.loaded_doc_ids.insert(new_doc_id);
                                     self.doc_page_metrics.insert(new_doc_id, page_metrics);
@@ -1557,6 +1624,7 @@ impl AppController {
                                         self.ensure_doc_in_tabs(new_doc_id);
                                         self.cancel_all_page_renders();
                                         self.desired_render_pages.clear();
+                                        self.desired_render_sub_rects.clear();
                                         self.active_doc_id = Some(new_doc_id);
                                         self.active_page_idx = 0;
                                         self.focused_anchor_id = None;
@@ -1588,28 +1656,74 @@ impl AppController {
                     width,
                     height,
                     rgba,
-                    ..
+                    cache_hit: _,
+                    pass,
+                    sub_rect,
                 } => {
+                    if let Some(started_at) = self.doc_open_started_at.remove(&doc_id) {
+                        tracing::info!(
+                            target: "gloss_app::perf",
+                            doc_open_first_paint_ms = started_at.elapsed().as_secs_f64() * 1000.0,
+                            pdf_cache_bytes = self.docs.cache_bytes(),
+                            "document first paint"
+                        );
+                    }
                     if self.active_doc_id == Some(doc_id) {
                         let matches_inflight = self
                             .inflight_page_renders
                             .get(&page_idx)
-                            .is_some_and(|(t, _)| *t == zoom_thousandths);
-                        let matches_desired = self
-                            .desired_render_pages
-                            .get(&page_idx)
-                            .is_some_and(|(t, _)| *t == zoom_thousandths);
+                            .is_some_and(|(t, p, sr, _)| {
+                                *t == zoom_thousandths && *p == pass && *sr == sub_rect
+                            });
+                        let matches_desired = self.desired_render_pages.get(&page_idx).is_some_and(
+                            |&(want_t, want_scale)| match pass {
+                                RenderPass::HiResPass2 => {
+                                    want_t == zoom_thousandths
+                                        && self.desired_render_sub_rects.get(&page_idx).copied()
+                                            == sub_rect
+                                }
+                                RenderPass::PreviewPass1 => {
+                                    Self::zoom_to_thousandths(
+                                        (want_scale * PASS1_PREVIEW_SCALE).max(0.25),
+                                    ) == zoom_thousandths
+                                        && sub_rect.is_none()
+                                }
+                            },
+                        );
                         let matches_active = self.active_page_idx == page_idx
-                            && zoom_thousandths == self.render_scale_thousandths();
+                            && ((pass == RenderPass::HiResPass2
+                                && zoom_thousandths == self.render_scale_thousandths())
+                                || (pass == RenderPass::PreviewPass1
+                                    && zoom_thousandths
+                                        == Self::zoom_to_thousandths(
+                                            (self.effective_render_scale() * PASS1_PREVIEW_SCALE)
+                                                .max(0.25),
+                                        )));
 
                         if matches_inflight {
                             self.inflight_page_renders.remove(&page_idx);
                         }
-                        if matches_inflight || matches_desired || matches_active {
+                        let already_hires_same_scale = pass == RenderPass::PreviewPass1
+                            && self
+                                .rendered_page_scales
+                                .get(&(doc_id, page_idx))
+                                .is_some_and(|&(rt, rp, _)| {
+                                    rp == RenderPass::HiResPass2
+                                        && self
+                                            .desired_render_pages
+                                            .get(&page_idx)
+                                            .is_some_and(|&(wt, _)| wt == rt)
+                                });
+
+                        if !already_hires_same_scale
+                            && (matches_inflight || matches_desired || matches_active)
+                        {
                             self.rendered_page_scales
-                                .insert((doc_id, page_idx), zoom_thousandths);
-                            self.cached_page_rgba
-                                .insert((doc_id, page_idx), (width, height, Arc::clone(&rgba)));
+                                .insert((doc_id, page_idx), (zoom_thousandths, pass, sub_rect));
+                            if sub_rect.is_none() && page_idx == self.active_page_idx {
+                                self.cached_page_rgba
+                                    .insert((doc_id, page_idx), (width, height, Arc::clone(&rgba)));
+                            }
                             self.prune_cached_page_rgba();
                             let update = PendingTextureUpdate {
                                 doc_id,
@@ -1618,6 +1732,8 @@ impl AppController {
                                 width,
                                 height,
                                 rgba,
+                                pass,
+                                sub_rect,
                             };
                             self.pending_page_textures.retain(|item| {
                                 !(item.doc_id == doc_id && item.page_idx == page_idx)
@@ -1869,6 +1985,198 @@ impl AppController {
                         );
                     }
                 }
+                DocResponse::VaultMetadataScanned {
+                    vault_dir,
+                    files,
+                    scan_ms,
+                } => {
+                    self.pending_doc_tasks = self.pending_doc_tasks.saturating_sub(1);
+                    if self.vault_dir.as_deref() != Some(vault_dir.as_path()) {
+                        continue;
+                    }
+
+                    tracing::info!(
+                        target: "gloss_app::perf",
+                        vault_scan_ms = scan_ms,
+                        file_count = files.len(),
+                        "incremental vault metadata scan"
+                    );
+
+                    let discovered_abs_paths: HashSet<String> = files
+                        .iter()
+                        .map(|meta| meta.abs_path.to_string_lossy().into_owned())
+                        .collect();
+                    let mut matched_doc_ids: HashSet<DocumentId> = HashSet::new();
+                    let mut healed_count: usize = 0;
+
+                    for meta in files {
+                        let abs_str = meta.abs_path.to_string_lossy().into_owned();
+
+                        let existing_by_path = self
+                            .state
+                            .snapshot()
+                            .documents
+                            .values()
+                            .find(|doc| {
+                                doc.file_path == abs_str
+                                    || doc.relative_path.as_deref()
+                                        == Some(meta.relative_path.as_str())
+                            })
+                            .map(|doc| (doc.id, doc.file_path.clone(), doc.relative_path.clone()));
+
+                        if let Some((doc_id, old_path, old_rel)) = existing_by_path {
+                            matched_doc_ids.insert(doc_id);
+                            self.doc_path_exists.insert(doc_id, true);
+                            self.vault_file_meta_cache.insert(
+                                meta.relative_path.clone(),
+                                (meta.file_size, meta.mtime_ns),
+                            );
+                            if old_path != abs_str
+                                || old_rel.as_deref() != Some(meta.relative_path.as_str())
+                            {
+                                let _ = self.dispatch_command(Command::RelocateDocument {
+                                    doc_id,
+                                    new_path: abs_str,
+                                    new_relative_path: Some(meta.relative_path),
+                                });
+                            }
+                            continue;
+                        }
+
+                        let meta_fp = DocumentFingerprint {
+                            file_size: meta.file_size,
+                            head_tail_blake3: format!("meta-{}-{}", meta.file_size, meta.mtime_ns),
+                        };
+
+                        let missing_same_size: Vec<(DocumentId, DocumentFingerprint)> = self
+                            .state
+                            .snapshot()
+                            .documents
+                            .values()
+                            .filter(|doc| {
+                                doc.fingerprint.file_size == meta.file_size
+                                    && !matched_doc_ids.contains(&doc.id)
+                                    && !discovered_abs_paths.contains(&doc.file_path)
+                            })
+                            .map(|doc| (doc.id, doc.fingerprint.clone()))
+                            .collect();
+
+                        let healed_doc_id = if missing_same_size.is_empty() {
+                            None
+                        } else if let Some((doc_id, _)) =
+                            missing_same_size.iter().find(|(_, fp)| *fp == meta_fp)
+                        {
+                            Some(*doc_id)
+                        } else {
+                            let has_hashed_candidate = missing_same_size
+                                .iter()
+                                .any(|(_, fp)| !fp.head_tail_blake3.starts_with("meta-"));
+                            if has_hashed_candidate {
+                                compute_file_fingerprint(&meta.abs_path)
+                                    .ok()
+                                    .and_then(|fp| {
+                                        missing_same_size
+                                            .iter()
+                                            .find(|(_, cand_fp)| *cand_fp == fp)
+                                            .map(|(doc_id, _)| *doc_id)
+                                    })
+                            } else {
+                                None
+                            }
+                        };
+
+                        if let Some(doc_id) = healed_doc_id {
+                            matched_doc_ids.insert(doc_id);
+                            self.vault_file_meta_cache.insert(
+                                meta.relative_path.clone(),
+                                (meta.file_size, meta.mtime_ns),
+                            );
+                            if self
+                                .dispatch_command(Command::RelocateDocument {
+                                    doc_id,
+                                    new_path: abs_str,
+                                    new_relative_path: Some(meta.relative_path),
+                                })
+                                .is_ok()
+                            {
+                                self.doc_path_exists.insert(doc_id, true);
+                                self.loaded_doc_ids.remove(&doc_id);
+                                self.open_requested_doc_ids.remove(&doc_id);
+                                if self.active_doc_id == Some(doc_id) {
+                                    self.ensure_doc_open(doc_id);
+                                }
+                                healed_count += 1;
+                            }
+                            continue;
+                        }
+
+                        let is_pending_import = self
+                            .pending_open_imported_path
+                            .as_deref()
+                            .is_some_and(|pending| {
+                                self.paths_refer_to_same_doc(pending, &meta.abs_path)
+                            });
+
+                        self.vault_file_meta_cache
+                            .insert(meta.relative_path.clone(), (meta.file_size, meta.mtime_ns));
+
+                        match self.dispatch_command(Command::RegisterDocument {
+                            doc_id: None,
+                            title: meta.title,
+                            file_path: abs_str,
+                            relative_path: Some(meta.relative_path),
+                            format: meta.format,
+                            page_count: 0,
+                            fingerprint: meta_fp,
+                            now_ms: Self::now_ms(),
+                        }) {
+                            Ok(events) => {
+                                if let Some(new_doc_id) = events.iter().find_map(|ev| match ev {
+                                    DomainEvent::DocumentRegistered(doc) => Some(doc.id),
+                                    _ => None,
+                                }) {
+                                    matched_doc_ids.insert(new_doc_id);
+                                    self.doc_path_exists.insert(new_doc_id, true);
+                                    if is_pending_import {
+                                        self.pending_open_imported_path = None;
+                                        self.activate_document_tab(new_doc_id);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                self.set_status(format!("注册文档失败：{err}"), false);
+                            }
+                        }
+                    }
+
+                    // Refresh existence flags for all documents so missing vault files display "缺失".
+                    let doc_checks: Vec<(DocumentId, bool)> = self
+                        .state
+                        .snapshot()
+                        .documents
+                        .values()
+                        .map(|doc| {
+                            let in_vault = Path::new(&doc.file_path).starts_with(&vault_dir)
+                                || doc.relative_path.is_some();
+                            let exists = if in_vault {
+                                discovered_abs_paths.contains(&doc.file_path)
+                            } else {
+                                Path::new(&doc.file_path).exists()
+                            };
+                            (doc.id, exists)
+                        })
+                        .collect();
+                    for (doc_id, exists) in doc_checks {
+                        self.doc_path_exists.insert(doc_id, exists);
+                    }
+
+                    if healed_count > 0 {
+                        self.set_status(
+                            format!("已自动修复 {healed_count} 份移动的文档路径"),
+                            false,
+                        );
+                    }
+                }
                 DocResponse::DocumentsImported {
                     vault_dir,
                     imported,
@@ -2013,7 +2321,8 @@ impl AppController {
             self.pending_render_retry = false;
             if let Some(doc_id) = self.active_doc_id {
                 if !self.desired_render_pages.is_empty() {
-                    self.submit_desired_page_renders(doc_id);
+                    let vp_gen = self.docs.current_viewport_gen();
+                    self.submit_desired_page_renders(doc_id, vp_gen);
                 } else {
                     self.request_active_page_render();
                 }
@@ -2023,13 +2332,21 @@ impl AppController {
         changed
     }
 
-    /// Triggers non-blocking background PNG decoding for all cards with uncached region anchors.
-    pub fn request_all_card_region_previews(&mut self) {
+    /// Triggers non-blocking background downsampled PNG decoding ONLY for currently visible mindmap
+    /// cards (`visible_card_ids`) plus the currently selected card (`selected_card_id`).
+    pub fn queue_missing_card_region_blobs(&mut self, visible_card_ids: &BTreeSet<CardId>) {
         let hashes_to_request: Vec<String> = {
             let snapshot = self.state.snapshot();
             let mut seen = HashSet::new();
             let mut pending = Vec::new();
-            for card in snapshot.cards.values() {
+            for card_id in visible_card_ids
+                .iter()
+                .copied()
+                .chain(self.selected_card_id)
+            {
+                let Some(card) = snapshot.cards.get(&card_id) else {
+                    continue;
+                };
                 for anchor_id in card.all_anchor_ids() {
                     if let Some(anchor) = snapshot.anchors.get(&anchor_id) {
                         if let AnchorPayload::Region {
@@ -2056,6 +2373,12 @@ impl AppController {
             self.inflight_blob_count += 1;
             self.blob_loader.request(hash);
         }
+    }
+
+    /// Triggers non-blocking background PNG decoding for all cards with uncached region anchors.
+    pub fn request_all_card_region_previews(&mut self) {
+        let all_card_ids: BTreeSet<CardId> = self.state.snapshot().cards.keys().copied().collect();
+        self.queue_missing_card_region_blobs(&all_card_ids);
     }
 
     /// Triggers asynchronous background PNG decoding for any uncached region anchors.
@@ -2160,6 +2483,7 @@ impl AppController {
             path,
         }) {
             Ok(()) => {
+                self.doc_open_started_at.insert(doc_id, Instant::now());
                 self.open_requested_doc_ids.insert(doc_id);
                 self.pending_doc_tasks += 1;
             }
@@ -2181,49 +2505,81 @@ impl AppController {
         if let Some(prev) = self.active_render_cancel.take() {
             prev.cancel();
         }
-        for (_, (_, token)) in self.inflight_page_renders.drain() {
+        for (_, (_, _, _, token)) in self.inflight_page_renders.drain() {
             token.cancel();
         }
     }
 
-    fn submit_desired_page_renders(&mut self, doc_id: DocumentId) {
+    fn submit_desired_page_renders(&mut self, doc_id: DocumentId, vp_gen: u64) {
         if !self.loaded_doc_ids.contains(&doc_id) {
             return;
         }
+        let active_page = self.active_page_idx;
         let mut pages: Vec<(u32, u32, f32)> = self
             .desired_render_pages
             .iter()
             .map(|(&page_idx, &(scale_t, scale))| (page_idx, scale_t, scale))
             .collect();
-        pages.sort_unstable_by_key(|&(page_idx, _, _)| page_idx);
+        pages.sort_unstable_by_key(|&(page_idx, _, _)| (page_idx.abs_diff(active_page), page_idx));
 
-        for (page_idx, scale_t, scale) in pages {
-            if self.rendered_page_scales.get(&(doc_id, page_idx)) == Some(&scale_t) {
+        for (page_idx, hires_scale_t, hires_scale) in pages {
+            let (submit_zoom, target_scale_t, pass, sub_rect) = if self.desired_render_hires {
+                let sub_rect_for_page = self.desired_render_sub_rects.get(&page_idx).copied();
+                (
+                    hires_scale,
+                    hires_scale_t,
+                    RenderPass::HiResPass2,
+                    sub_rect_for_page,
+                )
+            } else {
+                // Skip Pass 1 preview if this page already has a HiRes texture at this scale.
+                let already_hires = self
+                    .rendered_page_scales
+                    .get(&(doc_id, page_idx))
+                    .is_some_and(|&(rt, rp, _)| {
+                        rp == RenderPass::HiResPass2 && rt == hires_scale_t
+                    });
+                if already_hires {
+                    continue;
+                }
+                let pass1_scale_t =
+                    Self::zoom_to_thousandths((hires_scale * PASS1_PREVIEW_SCALE).max(0.25));
+                (hires_scale, pass1_scale_t, RenderPass::PreviewPass1, None)
+            };
+
+            if self
+                .rendered_page_scales
+                .get(&(doc_id, page_idx))
+                .is_some_and(|&(rt, rp, rsr)| rt == target_scale_t && rp == pass && rsr == sub_rect)
+            {
                 continue;
             }
             if self
                 .inflight_page_renders
                 .get(&page_idx)
-                .is_some_and(|(t, _)| *t == scale_t)
+                .is_some_and(|&(t, p, sr, _)| t == target_scale_t && p == pass && sr == sub_rect)
             {
                 continue;
             }
-            if let Some((_, old_token)) = self.inflight_page_renders.remove(&page_idx) {
+            if let Some((_, _, _, old_token)) = self.inflight_page_renders.remove(&page_idx) {
                 old_token.cancel();
             }
             let cancel = CancellationToken::new();
-            match self.docs.try_submit(DocRequest::RenderPage {
+            match self.docs.try_submit(DocRequest::RenderPagePass {
                 doc_id,
                 page_idx,
-                zoom: scale,
+                zoom: submit_zoom,
+                pass,
+                viewport_gen: vp_gen,
+                sub_rect,
                 cancel: cancel.clone(),
             }) {
                 Ok(()) => {
                     self.inflight_page_renders
-                        .insert(page_idx, (scale_t, cancel.clone()));
+                        .insert(page_idx, (target_scale_t, pass, sub_rect, cancel.clone()));
                     if page_idx == self.active_page_idx {
                         self.active_render_cancel = Some(cancel);
-                        self.last_requested_render_key = Some((doc_id, page_idx, scale_t));
+                        self.last_requested_render_key = Some((doc_id, page_idx, target_scale_t));
                         self.waiting_active_page_render = true;
                     }
                 }
@@ -2249,23 +2605,31 @@ impl AppController {
         if let Some(prev) = self.active_render_cancel.take() {
             prev.cancel();
         }
-        if let Some((_, prev_inflight)) = self.inflight_page_renders.remove(&self.active_page_idx) {
+        if let Some((_, _, _, prev_inflight)) =
+            self.inflight_page_renders.remove(&self.active_page_idx)
+        {
             prev_inflight.cancel();
         }
         let cancel = CancellationToken::new();
         self.active_render_cancel = Some(cancel.clone());
         let scale = self.effective_render_scale();
         let scale_thousandths = Self::zoom_to_thousandths(scale);
+        let vp_gen = self.docs.bump_viewport_gen();
 
-        match self.docs.try_submit(DocRequest::RenderPage {
+        match self.docs.try_submit(DocRequest::RenderPagePass {
             doc_id,
             page_idx: self.active_page_idx,
             zoom: scale,
+            pass: RenderPass::HiResPass2,
+            viewport_gen: vp_gen,
+            sub_rect: None,
             cancel: cancel.clone(),
         }) {
             Ok(()) => {
-                self.inflight_page_renders
-                    .insert(self.active_page_idx, (scale_thousandths, cancel));
+                self.inflight_page_renders.insert(
+                    self.active_page_idx,
+                    (scale_thousandths, RenderPass::HiResPass2, None, cancel),
+                );
                 self.last_requested_render_key =
                     Some((doc_id, self.active_page_idx, scale_thousandths));
                 self.waiting_active_page_render = true;
@@ -2470,14 +2834,8 @@ impl AppController {
     fn prune_cached_page_rgba(&mut self) {
         if let Some(active_doc_id) = self.active_doc_id {
             let active_page = self.active_page_idx;
-            let (mut keep_min, mut keep_max) =
-                (active_page.saturating_sub(2), active_page.saturating_add(2));
-            if let Some((win_min, win_max)) = self.desired_render_page_bounds() {
-                keep_min = keep_min.min(win_min.saturating_sub(1));
-                keep_max = keep_max.max(win_max.saturating_add(1));
-            }
             self.cached_page_rgba.retain(|&(doc_id, page_idx), _| {
-                doc_id == active_doc_id && page_idx >= keep_min && page_idx <= keep_max
+                doc_id == active_doc_id && page_idx == active_page
             });
         } else {
             self.cached_page_rgba.clear();

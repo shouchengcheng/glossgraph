@@ -11,7 +11,8 @@ use crate::view_model::{
     position_popover_outside_rect, screen_rect_to_norm, ActiveRegionResize, AnchorPulse,
     ContinuousDocLayout, PendingReaderSelection, ReaderToolMode, RegionResizeHandle, UiIntent,
     UiLocalState, UiViewModel, DEFAULT_PAGE_SIZE_PT, DIVIDER_DEBOUNCE_MS, PAGE_VERTICAL_GAP_PT,
-    READER_HORIZONTAL_MARGIN_PT, VIEWPORT_CLAMP_MARGIN,
+    PASS2_HIRES_SETTLE_MS, READER_HORIZONTAL_MARGIN_PT, SUBTILE_ZOOM_THRESHOLD,
+    VIEWPORT_CLAMP_MARGIN,
 };
 
 const MIN_DRAG_PIXELS: f32 = 4.0;
@@ -498,6 +499,28 @@ fn render_reader_micro_pill(
         });
 }
 
+fn compute_page_visible_sub_rect(
+    page_local_rect: egui::Rect,
+    viewport: egui::Rect,
+) -> Option<NormRect> {
+    if page_local_rect.width() <= 0.0 || page_local_rect.height() <= 0.0 {
+        return None;
+    }
+    let vis = page_local_rect.intersect(viewport);
+    if vis.width() <= 0.0 || vis.height() <= 0.0 {
+        return None;
+    }
+    let x0 = ((vis.min.x - page_local_rect.min.x) / page_local_rect.width() - 0.10).clamp(0.0, 1.0);
+    let y0 =
+        ((vis.min.y - page_local_rect.min.y) / page_local_rect.height() - 0.10).clamp(0.0, 1.0);
+    let x1 = ((vis.max.x - page_local_rect.min.x) / page_local_rect.width() + 0.10).clamp(0.0, 1.0);
+    let y1 =
+        ((vis.max.y - page_local_rect.min.y) / page_local_rect.height() + 0.10).clamp(0.0, 1.0);
+    let w = (x1 - x0).clamp(0.0, 1.0 - x0);
+    let h = (y1 - y0).clamp(0.0, 1.0 - y0);
+    NormRect::new(x0, y0, w, h).ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn maybe_sync_visible_pages(
     ctx: &egui::Context,
@@ -506,6 +529,8 @@ fn maybe_sync_visible_pages(
     first_vis: u32,
     last_vis: u32,
     center_page: u32,
+    scroll_y: f32,
+    sub_rects: Vec<(u32, NormRect)>,
     doc_layout: &ContinuousDocLayout,
     now_secs: f64,
     local: &mut UiLocalState,
@@ -576,15 +601,41 @@ fn maybe_sync_visible_pages(
     }
 
     let signature = (doc_id, center_page, quantized);
-    if local.last_synced_visible_pages.as_ref() != Some(&signature) {
+    let signature_changed = local.last_synced_visible_pages.as_ref() != Some(&signature);
+    let scroll_changed = local.last_synced_visible_pages.is_some()
+        && (scroll_y - local.reader_last_scroll_y).abs() > 1.0;
+    let now = Instant::now();
+
+    if signature_changed || scroll_changed {
         local.last_synced_visible_pages = Some(signature);
+        local.reader_last_scroll_y = scroll_y;
+        local.reader_last_viewport_change_at = Some(now);
+        local.reader_hires_dispatched = false;
         if let Some(center_slot) = doc_layout.pages.get(center_page as usize) {
             local.last_requested_render_scale = Some(center_slot.render_scale);
         }
         intents.push(UiIntent::SyncVisiblePages {
             active_page_idx: center_page,
             render_pages,
+            hires_ready: false,
+            sub_rects,
         });
+        ctx.request_repaint_after(Duration::from_millis(20));
+    } else if !local.reader_hires_dispatched {
+        if let Some(changed_at) = local.reader_last_viewport_change_at {
+            let elapsed_ms = now.saturating_duration_since(changed_at).as_millis() as u64;
+            if elapsed_ms >= PASS2_HIRES_SETTLE_MS {
+                local.reader_hires_dispatched = true;
+                intents.push(UiIntent::SyncVisiblePages {
+                    active_page_idx: center_page,
+                    render_pages,
+                    hires_ready: true,
+                    sub_rects,
+                });
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(20));
+            }
+        }
     }
 }
 
@@ -613,6 +664,9 @@ pub fn render_reader_pane(
         local.last_reader_pane_width = None;
         local.last_reader_resize_time_secs = None;
         local.last_synced_visible_pages = None;
+        local.reader_last_viewport_change_at = None;
+        local.reader_last_scroll_y = 0.0;
+        local.reader_hires_dispatched = false;
         let center_ui_rect = pane_rect;
         ui.painter()
             .rect_filled(center_ui_rect, 0.0, theme::SURFACE_CANVAS);
@@ -753,7 +807,7 @@ pub fn render_reader_pane(
         scroll_area = scroll_area.vertical_scroll_offset(target_y);
     }
 
-    let (first_vis, last_vis, center_page) = scroll_area
+    let (first_vis, last_vis, center_page, scroll_y, sub_rects) = scroll_area
         .show_viewport(ui, |ui, viewport| {
             let content_w =
                 (doc_layout.max_width + 2.0 * READER_HORIZONTAL_MARGIN_PT).max(pane_rect.width());
@@ -772,14 +826,24 @@ pub fn render_reader_pane(
             }
 
             let mut any_page_drag_active = false;
+            let mut sub_rects: Vec<(u32, NormRect)> = Vec::new();
 
             for page_idx in first_vis..=last_vis {
                 let Some(slot) = doc_layout.pages.get(page_idx as usize) else {
                     continue;
                 };
 
-                let page_x = content_rect.min.x
-                    + ((content_w - slot.size.x) * 0.5).max(READER_HORIZONTAL_MARGIN_PT);
+                let page_local_x =
+                    ((content_w - slot.size.x) * 0.5).max(READER_HORIZONTAL_MARGIN_PT);
+                if safe_zoom > SUBTILE_ZOOM_THRESHOLD {
+                    let page_local_rect =
+                        egui::Rect::from_min_size(egui::pos2(page_local_x, slot.top_y), slot.size);
+                    if let Some(sr) = compute_page_visible_sub_rect(page_local_rect, viewport) {
+                        sub_rects.push((page_idx, sr));
+                    }
+                }
+
+                let page_x = content_rect.min.x + page_local_x;
                 let canvas_rect = egui::Rect::from_min_size(
                     egui::pos2(page_x, content_rect.min.y + slot.top_y),
                     slot.size,
@@ -799,9 +863,12 @@ pub fn render_reader_pane(
                         .flatten()
                 });
                 if let Some(tex) = page_tex {
+                    let target_rect = tex
+                        .sub_rect
+                        .map_or(canvas_rect, |sr| norm_rect_to_screen(canvas_rect, sr));
                     painter.image(
                         tex.texture_id,
-                        canvas_rect,
+                        target_rect,
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                         theme::PAPER_BG,
                     );
@@ -1078,7 +1145,7 @@ pub fn render_reader_pane(
                 }
             }
 
-            (first_vis, last_vis, center_page)
+            (first_vis, last_vis, center_page, viewport.min.y, sub_rects)
         })
         .inner;
 
@@ -1139,6 +1206,8 @@ pub fn render_reader_pane(
         first_vis,
         last_vis,
         center_page,
+        scroll_y,
+        sub_rects,
         &doc_layout,
         now_secs,
         local,
@@ -1530,6 +1599,168 @@ mod tests {
         assert!(
             emitted_locate,
             "clicking 「定位脑图」 inside the popover must emit UiIntent::LocateAnchorInMindMap"
+        );
+    }
+
+    #[test]
+    fn reader_two_pass_emits_pass1_immediately_then_pass2_after_60ms_and_computes_subtile_above_1_5x(
+    ) {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let mut state = WorkspaceState::new();
+        let doc_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "两阶段高倍瓦片测试".to_owned(),
+                file_path: "/tmp/twopass.pdf".to_owned(),
+                relative_path: Some("twopass.pdf".to_owned()),
+                format: DocumentFormat::Pdf,
+                page_count: 3,
+                fingerprint: DocumentFingerprint {
+                    file_size: 256,
+                    head_tail_blake3: "twopass_hash".to_owned(),
+                },
+                now_ms: 1,
+            })
+            .unwrap();
+        let doc_id = match &doc_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let page_sizes = [[595.0, 842.0]; 3];
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
+            active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &page_sizes,
+            fit_to_width: false,
+            zoom: 2.0, // > SUBTILE_ZOOM_THRESHOLD (1.5)
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(600.0, 500.0),
+        ));
+        let mut local = UiLocalState::new();
+
+        let run_frame = |time_secs: f64, local: &mut UiLocalState| -> Vec<UiIntent> {
+            let mut intents = Vec::new();
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect,
+                    time: Some(time_secs),
+                    ..Default::default()
+                },
+                |ui| {
+                    render_reader_pane(ui, &vm, local, &mut intents);
+                },
+            );
+            out.drop_without_applying_deltas();
+            intents
+        };
+
+        // Frame 1: immediately emits Pass 1 (hires_ready = false) with localized sub_rects
+        let pass1_intents = run_frame(0.1, &mut local);
+        let (pass1_hires, pass1_sub_rects) = pass1_intents
+            .iter()
+            .find_map(|i| match i {
+                UiIntent::SyncVisiblePages {
+                    hires_ready,
+                    sub_rects,
+                    ..
+                } => Some((*hires_ready, sub_rects.clone())),
+                _ => None,
+            })
+            .expect("first frame must immediately emit Pass 1 SyncVisiblePages");
+        assert!(
+            !pass1_hires,
+            "initial viewport change must emit Pass 1 with hires_ready = false"
+        );
+        assert!(
+            !pass1_sub_rects.is_empty(),
+            "zoom 2.0 (> 1.5x) must compute localized sub_rects for visible pages"
+        );
+        for &(_, sr) in &pass1_sub_rects {
+            assert!(sr.x >= 0.0 && sr.y >= 0.0);
+            assert!(sr.x + sr.width <= 1.0 + 1e-5);
+            assert!(sr.y + sr.height <= 1.0 + 1e-5);
+            assert!(
+                sr.width < 1.0 || sr.height < 1.0,
+                "sub_rect at 2.0x inside 600x500 viewport must be a strict sub-region: {sr:?}"
+            );
+        }
+        assert!(!local.reader_hires_dispatched);
+
+        // Frame 2: immediately before 60ms settle -> no Pass 2 yet
+        let mid_intents = run_frame(0.12, &mut local);
+        assert!(
+            !mid_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::SyncVisiblePages { .. })),
+            "must wait >= 60ms before emitting Pass 2 HiRes"
+        );
+        assert!(!local.reader_hires_dispatched);
+
+        // Advance settle timer past PASS2_HIRES_SETTLE_MS (60ms) -> emits Pass 2 HiRes
+        std::thread::sleep(Duration::from_millis(PASS2_HIRES_SETTLE_MS + 10));
+        let pass2_intents = run_frame(0.2, &mut local);
+        let (pass2_hires, pass2_sub_rects) = pass2_intents
+            .iter()
+            .find_map(|i| match i {
+                UiIntent::SyncVisiblePages {
+                    hires_ready,
+                    sub_rects,
+                    ..
+                } => Some((*hires_ready, sub_rects.clone())),
+                _ => None,
+            })
+            .expect("after 60ms settle must emit Pass 2 HiRes SyncVisiblePages");
+        assert!(
+            pass2_hires,
+            "settled frame must emit Pass 2 with hires_ready = true"
+        );
+        assert!(
+            !pass2_sub_rects.is_empty(),
+            "Pass 2 at 2.0x must also carry localized sub_rects"
+        );
+        assert!(local.reader_hires_dispatched);
+
+        // Frame 4: once Pass 2 is dispatched and viewport is unchanged, no duplicate emissions
+        let settled_intents = run_frame(0.3, &mut local);
+        assert!(
+            !settled_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::SyncVisiblePages { .. })),
+            "settled reader must not emit duplicate SyncVisiblePages after Pass 2"
         );
     }
 }

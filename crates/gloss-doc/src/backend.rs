@@ -13,14 +13,17 @@ use hayro::hayro_interpret::{
     ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask, TransformExt,
 };
 use hayro::hayro_syntax::Pdf;
-use hayro::kurbo::{BezPath, Rect};
+use hayro::kurbo::{Affine, BezPath, Rect};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::peniko::ImageAlphaType;
+use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 
 use crate::coords::{extract_text_selection, CharBox};
+use crate::crop::crop_rgba_raw;
 use crate::error::DocError;
 use crate::image_backend::ImageDocBackend;
+use crate::mmap_source::open_readonly_mmap;
 use crate::reflow_backend::ReflowTextBackend;
 
 const MIN_PDF_BYTES: usize = 20;
@@ -29,6 +32,25 @@ const VALIDATION_CHUNK_BYTES: usize = 4096;
 pub(crate) const MAX_RENDER_DIMENSION_PX: f32 = 4096.0;
 pub(crate) const MIN_ZOOM: f32 = 0.1;
 pub(crate) const MAX_ZOOM: f32 = 8.0;
+
+/// Scale multiplier for fast Pass 1 preview frames (`0.35x`).
+pub const PASS1_PREVIEW_SCALE: f32 = 0.35;
+
+/// Zoom threshold above which partial viewport sub-tile rasterization is enforced (`> 1.5x`).
+pub const SUBTILE_ZOOM_THRESHOLD: f32 = 1.5;
+
+/// Hard upper bound on simultaneously hot parsed document backends retained in RAM.
+pub const MAX_HOT_OPEN_DOCS: usize = 2;
+
+/// Two-pass progressive rendering stage for a page request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RenderPass {
+    /// Fast low-resolution preview frame (`0.35x`) for instant first paint during scroll/turn.
+    PreviewPass1,
+    /// Full-resolution (or viewport sub-tile) crisp frame rendered after viewport settles.
+    #[default]
+    HiResPass2,
+}
 
 /// Active PDF rendering and text extraction backend kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -97,8 +119,8 @@ pub trait PdfBackend: Send + Sync {
     fn open_file(&self, path: &Path) -> Result<Box<dyn LoadedPdfDocument>, DocError>;
 }
 
-/// Thread-confined handle to an opened document (PDF, Image, Markdown, PlainText, or EPUB).
-pub trait LoadedPdfDocument: Send {
+/// Thread-safe handle to an opened document (PDF, Image, Markdown, PlainText, or EPUB).
+pub trait LoadedPdfDocument: Send + Sync {
     /// Returns the [`DocumentFormat`] of this opened document (defaults to [`DocumentFormat::Pdf`]).
     fn format(&self) -> DocumentFormat {
         DocumentFormat::Pdf
@@ -112,6 +134,29 @@ pub trait LoadedPdfDocument: Send {
 
     /// Rasterizes zero-based `page_idx` at `zoom` into an unpremultiplied RGBA8 bitmap.
     fn render_page(&self, page_idx: u32, zoom: f32) -> Result<RenderedPage, DocError>;
+
+    /// Rasterizes either the full page (`sub_rect == None`) or a normalized sub-rectangle
+    /// (`sub_rect == Some(rect)`) at `zoom`.
+    ///
+    /// Backends that support clipped viewport rasterization (such as [`HayroDocument`]) override
+    /// this to avoid allocating oversized full-page bitmaps when `zoom > SUBTILE_ZOOM_THRESHOLD`.
+    fn render_page_region(
+        &self,
+        page_idx: u32,
+        zoom: f32,
+        sub_rect: Option<NormRect>,
+    ) -> Result<RenderedPage, DocError> {
+        let full = self.render_page(page_idx, zoom)?;
+        let Some(rect) = sub_rect else {
+            return Ok(full);
+        };
+        let raw = crop_rgba_raw(&full.rgba, full.width, full.height, rect)?;
+        Ok(RenderedPage {
+            width: raw.width,
+            height: raw.height,
+            rgba: Arc::from(raw.rgba),
+        })
+    }
 
     /// Extracts ordered character boxes in normalized `[0, 1]` coordinates for `page_idx`.
     fn extract_chars(&self, page_idx: u32) -> Result<Vec<CharBox>, DocError>;
@@ -227,9 +272,7 @@ impl PdfBackend for HayroBackend {
     }
 
     fn open_file(&self, path: &Path) -> Result<Box<dyn LoadedPdfDocument>, DocError> {
-        validate_pdf_file(path)?;
-        let bytes = fs::read(path)?;
-        let doc = HayroDocument::from_bytes(bytes, &path.display().to_string())?;
+        let doc = HayroDocument::open_file(path)?;
         Ok(Box::new(doc))
     }
 }
@@ -303,14 +346,7 @@ impl PdfEngine {
     pub fn open_document(&self, path: &Path) -> Result<OpenedDocument, DocError> {
         let format = resolve_format_for_path(path)?;
         let backend: Arc<dyn DocumentBackend> = match format {
-            DocumentFormat::Pdf => {
-                validate_pdf_file(path)?;
-                let bytes = fs::read(path)?;
-                Arc::new(HayroDocument::from_bytes(
-                    bytes,
-                    &path.display().to_string(),
-                )?)
-            }
+            DocumentFormat::Pdf => Arc::new(HayroDocument::open_file(path)?),
             DocumentFormat::Image => Arc::new(ImageDocBackend::open_file(path)?),
             DocumentFormat::Markdown | DocumentFormat::PlainText | DocumentFormat::Epub => {
                 Arc::new(ReflowTextBackend::open_file(path, format)?)
@@ -364,10 +400,32 @@ pub struct HayroDocument {
 }
 
 impl HayroDocument {
+    /// Opens a PDF file using read-only OS memory mapping (`memmap2`), falling back to `fs::read`
+    /// only if memory mapping fails (e.g. on special filesystems).
+    pub fn open_file(path: &Path) -> Result<Self, DocError> {
+        validate_pdf_file(path)?;
+        let label = path.display().to_string();
+        match open_readonly_mmap(path) {
+            Ok(mmap) => Self::from_data(Arc::new(mmap), &label),
+            Err(_) => {
+                let bytes = fs::read(path)?;
+                Self::from_bytes(bytes, &label)
+            }
+        }
+    }
+
     /// Parses PDF bytes into a validated, non-empty [`HayroDocument`].
     pub fn from_bytes(bytes: Vec<u8>, source_label: &str) -> Result<Self, DocError> {
-        validate_pdf_bytes(&bytes)?;
-        let pdf = Pdf::new(Arc::new(bytes)).map_err(|err| {
+        Self::from_data(Arc::new(bytes), source_label)
+    }
+
+    /// Parses any shared byte source (`MmapBytes` or `Vec<u8>`) into a validated [`HayroDocument`].
+    pub fn from_data<T>(data: Arc<T>, source_label: &str) -> Result<Self, DocError>
+    where
+        T: AsRef<[u8]> + Send + Sync + 'static,
+    {
+        validate_pdf_bytes((*data).as_ref())?;
+        let pdf = Pdf::new(data).map_err(|err| {
             DocError::InvalidPdf(format!("failed to parse PDF '{source_label}': {err}"))
         })?;
 
@@ -466,6 +524,110 @@ impl LoadedPdfDocument for HayroDocument {
         if width == 0 || height == 0 || rgba.len() != expected_len {
             return Err(DocError::InvalidPdf(format!(
                 "hayro produced invalid bitmap ({width}x{height}, {} bytes)",
+                rgba.len()
+            )));
+        }
+
+        Ok(RenderedPage {
+            width,
+            height,
+            rgba: Arc::from(rgba),
+        })
+    }
+
+    fn render_page_region(
+        &self,
+        page_idx: u32,
+        zoom: f32,
+        sub_rect: Option<NormRect>,
+    ) -> Result<RenderedPage, DocError> {
+        let Some(rect) = sub_rect else {
+            return self.render_page(page_idx, zoom);
+        };
+
+        let clamped_zoom = if zoom.is_finite() {
+            zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+        } else {
+            1.0
+        };
+
+        if clamped_zoom <= SUBTILE_ZOOM_THRESHOLD {
+            let full = self.render_page(page_idx, clamped_zoom)?;
+            let raw = crop_rgba_raw(&full.rgba, full.width, full.height, rect)?;
+            return Ok(RenderedPage {
+                width: raw.width,
+                height: raw.height,
+                rgba: Arc::from(raw.rgba),
+            });
+        }
+
+        let valid_rect = NormRect::new(rect.x, rect.y, rect.width, rect.height)
+            .map_err(|err| DocError::InvalidNormRect(err.to_string()))?;
+
+        let pages = self.pdf.pages();
+        let page = pages
+            .get(page_idx as usize)
+            .ok_or(DocError::InvalidPageIndex {
+                page_idx,
+                page_count: self.page_metrics.len() as u32,
+            })?;
+
+        let (base_w, base_h) = page.render_dimensions();
+        let raw_tile_w = (base_w * clamped_zoom * valid_rect.width).max(1.0);
+        let raw_tile_h = (base_h * clamped_zoom * valid_rect.height).max(1.0);
+        let max_tile_edge = raw_tile_w.max(raw_tile_h);
+        let effective_scale = if max_tile_edge > MAX_RENDER_DIMENSION_PX {
+            clamped_zoom * (MAX_RENDER_DIMENSION_PX / max_tile_edge)
+        } else {
+            clamped_zoom
+        };
+
+        let tile_w = ((base_w * effective_scale * valid_rect.width).round() as u32)
+            .clamp(1, MAX_RENDER_DIMENSION_PX as u32) as u16;
+        let tile_h = ((base_h * effective_scale * valid_rect.height).round() as u32)
+            .clamp(1, MAX_RENDER_DIMENSION_PX as u32) as u16;
+
+        let tx = -(f64::from(valid_rect.x) * f64::from(base_w) * f64::from(effective_scale));
+        let ty = -(f64::from(valid_rect.y) * f64::from(base_h) * f64::from(effective_scale));
+        let transform = Affine::translate((tx, ty))
+            * Affine::scale_non_uniform(f64::from(effective_scale), f64::from(effective_scale))
+            * page.initial_transform(true).to_kurbo();
+
+        let cache = RenderCache::new();
+        let interpreter_settings = InterpreterSettings::default();
+        let render_settings = RenderSettings::default();
+        let mut ctx = RenderContext::new(tile_w, tile_h);
+        hayro::render_into(
+            page,
+            &cache,
+            &interpreter_settings,
+            &render_settings,
+            &mut ctx,
+            transform,
+        );
+        ctx.flush();
+
+        let mut pixmap = Pixmap::new(ctx.width(), ctx.height());
+        ctx.render_with(
+            &mut pixmap,
+            &mut Resources::default(),
+            RasterizerSettings {
+                target_init: TargetInit::Clear(WHITE),
+                ..Default::default()
+            },
+        );
+
+        let width = u32::from(pixmap.width());
+        let height = u32::from(pixmap.height());
+        let rgba = pixmap.take_rgba8(ImageAlphaType::Alpha);
+
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| DocError::InvalidNormRect("bitmap dimensions overflow".to_string()))?;
+        if width == 0 || height == 0 || rgba.len() != expected_len {
+            return Err(DocError::InvalidPdf(format!(
+                "hayro produced invalid sub-tile bitmap ({width}x{height}, {} bytes)",
                 rgba.len()
             )));
         }

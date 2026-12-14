@@ -29,6 +29,7 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 crossbeam-channel = "0.5.17"
 blake3 = "1.8.9"
 lru = "0.19.2"
+memmap2 = "0.9"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 hayro = { version = "0.10.0", features = ["embed-fonts", "embed-cmaps"] }
 pulldown-cmark = { version = "0.13", default-features = false }

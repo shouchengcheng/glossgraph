@@ -6,6 +6,7 @@ pub mod filter;
 pub mod forest;
 pub mod layout;
 pub mod link_index;
+pub mod spatial_grid;
 
 pub use camera::{
     compute_locate_node_plan, cubic_bezier_aabb_intersects_viewport,
@@ -19,3 +20,4 @@ pub use layout::{
     suggest_child_position_with_sizes, LayoutConfig, NodeSize,
 };
 pub use link_index::LinkIndex;
+pub use spatial_grid::{SpatialGrid, DEFAULT_SPATIAL_CELL_SIZE};

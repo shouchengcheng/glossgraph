@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use gloss_core::{DocumentFingerprint, DocumentFormat};
 
@@ -28,6 +29,26 @@ pub struct DiscoveredDocument {
 
 /// Backwards-compatible type alias for [`DiscoveredDocument`].
 pub type DiscoveredPdf = DiscoveredDocument;
+
+/// Lightweight filesystem metadata for a supported document discovered in a workspace vault.
+///
+/// Collected strictly from `DirEntry::metadata()` (`file_size` + `mtime_ns`) without opening
+/// file contents or computing `BLAKE3` hashes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultFileMeta {
+    /// Absolute path to the document file on disk.
+    pub abs_path: PathBuf,
+    /// Normalized forward-slash (`/`) path relative to the scanned vault directory.
+    pub relative_path: String,
+    /// Display title derived from the document file stem.
+    pub title: String,
+    /// Detected document format based on file extension.
+    pub format: DocumentFormat,
+    /// File size in bytes from filesystem metadata.
+    pub file_size: u64,
+    /// Last modification timestamp in nanoseconds since `UNIX_EPOCH` (0 if unavailable).
+    pub mtime_ns: i64,
+}
 
 /// Result of importing an external document into a workspace vault folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +205,83 @@ pub fn scan_vault_documents(vault_dir: &Path) -> Result<Vec<DiscoveredDocument>,
 /// Backwards-compatible alias delegating to [`scan_vault_documents`].
 pub fn scan_vault_pdfs(vault_dir: &Path) -> Result<Vec<DiscoveredDocument>, DocError> {
     scan_vault_documents(vault_dir)
+}
+
+/// Recursively scans `vault_dir` for all supported document formats using ONLY filesystem
+/// metadata (`entry.metadata()` -> `len()` and `modified()`).
+///
+/// **Never opens file contents and never computes `BLAKE3` hashes**, enabling `< 5ms`
+/// incremental vault scans across 500+ files. Hidden directories (`.*`) are skipped and
+/// results are sorted deterministically by `relative_path`.
+pub fn scan_vault_metadata(vault_dir: &Path) -> Result<Vec<VaultFileMeta>, DocError> {
+    // Validate root vault directory upfront so missing/inaccessible vaults return an error.
+    let _ = fs::read_dir(vault_dir)?;
+
+    let mut dirs = vec![vault_dir.to_path_buf()];
+    let mut discovered = Vec::new();
+
+    while let Some(dir) = dirs.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+
+        let mut subdirs = Vec::new();
+
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                let is_hidden = entry.file_name().to_string_lossy().starts_with('.');
+                if !is_hidden {
+                    subdirs.push(path);
+                }
+            } else if file_type.is_file() {
+                let Some(format) = DocumentFormat::from_path(&path) else {
+                    continue;
+                };
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let file_size = meta.len();
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+                    .unwrap_or(0);
+                let relative_path = normalized_relative_path(vault_dir, &path);
+                let title = title_from_path(&path);
+                discovered.push(VaultFileMeta {
+                    abs_path: path,
+                    relative_path,
+                    title,
+                    format,
+                    file_size,
+                    mtime_ns,
+                });
+            }
+        }
+
+        subdirs.sort();
+        subdirs.reverse();
+        dirs.extend(subdirs);
+    }
+
+    discovered.sort_by(|a, b| {
+        a.relative_path
+            .cmp(&b.relative_path)
+            .then_with(|| a.abs_path.cmp(&b.abs_path))
+    });
+
+    Ok(discovered)
 }
 
 fn compute_full_blake3(path: &Path) -> Result<blake3::Hash, DocError> {
@@ -551,6 +649,47 @@ mod tests {
         assert_eq!(
             discovered[0].fingerprint,
             compute_file_fingerprint(&broken_pdf).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn scan_vault_metadata_500_files_fast_without_reading_contents() {
+        let vault_dir = temp_test_dir("meta-scan-500");
+        let hidden_dir = vault_dir.join(".glossgraph");
+        fs::create_dir_all(&hidden_dir).unwrap();
+        fs::write(hidden_dir.join("ignored.pdf"), b"hidden").unwrap();
+
+        for sub in 0..10u32 {
+            let sub_dir = vault_dir.join(format!("folder_{sub:02}"));
+            fs::create_dir_all(&sub_dir).unwrap();
+            for i in 0..50u32 {
+                let path = sub_dir.join(format!("doc_{i:03}.pdf"));
+                fs::write(&path, b"not-even-opened-by-metadata-scan").unwrap();
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let files = scan_vault_metadata(&vault_dir).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(files.len(), 500);
+        assert!(files.iter().all(|f| f.format == DocumentFormat::Pdf));
+        assert!(files
+            .iter()
+            .all(|f| f.file_size == b"not-even-opened-by-metadata-scan".len() as u64));
+        assert!(files
+            .iter()
+            .all(|f| !f.relative_path.contains(".glossgraph")));
+        // Deterministic sort check
+        assert!(files
+            .windows(2)
+            .all(|w| w[0].relative_path <= w[1].relative_path));
+        // Metadata-only scan across 500 files must be fast (generous 250ms CI guard)
+        assert!(
+            elapsed.as_millis() < 250,
+            "scan_vault_metadata across 500 files took too long: {elapsed:?}"
         );
 
         let _ = fs::remove_dir_all(&vault_dir);

@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use gloss_core::{AnnotationColor, CardId, MindMapNodeId};
 use gloss_graph::{
-    compute_locate_node_plan, cubic_bezier_aabb_intersects_viewport,
-    rect_intersects_world_viewport, NodeSize, INFINITE_CANVAS_MAX_ZOOM, INFINITE_CANVAS_MIN_ZOOM,
+    compute_locate_node_plan, cubic_bezier_aabb_intersects_viewport, NodeSize,
+    INFINITE_CANVAS_MAX_ZOOM, INFINITE_CANVAS_MIN_ZOOM,
 };
 
 use crate::markdown_view;
@@ -1248,11 +1248,12 @@ pub fn render_mindmap_pane(
         );
     }
 
-    // Precompute screen rects of all visible nodes for Shift-merge, Alt-link & drag-drop hit testing
-    let mut all_visible_screen_rects: Vec<(MindMapNodeId, CardId, egui::Rect)> =
-        Vec::with_capacity(visible_ids.len());
-    for &nid in &visible_ids {
-        if let Some(node) = vm.snapshot.mindmap_nodes.get(&nid) {
+    // Rebuild Uniform Grid spatial index for O(1) frustum culling, point hit-testing, and
+    // 0.5-screen expanded VRAM eviction tracking.
+    local
+        .mindmap_spatial_grid
+        .rebuild(visible_ids.iter().filter_map(|&nid| {
+            let node = vm.snapshot.mindmap_nodes.get(&nid)?;
             let (wx, wy) = effective_node_world_pos(
                 node.id,
                 node.x,
@@ -1261,35 +1262,69 @@ pub fn render_mindmap_pane(
                 local.active_batch_drag.as_ref(),
             );
             let (nw, nh) = node_world_size(vm, node.card_id);
-            let min_screen = world_to_screen(origin, local.pan_offset, zoom, wx, wy);
-            let rect = egui::Rect::from_min_size(min_screen, egui::vec2(nw * zoom, nh * zoom));
-            all_visible_screen_rects.push((nid, node.card_id, rect));
+            let extra_note_h = vm.snapshot.cards.get(&node.card_id).map_or(0.0, |c| {
+                let collapsed = local.hidden_note_card_ids.contains(&node.card_id);
+                compute_mindmap_note_box_extra_height(c, nw, local.show_node_notes, collapsed)
+            });
+            Some((node.id, wx, wy, nw, nh + extra_note_h))
+        }));
+
+    // Track all cards within camera viewport + 0.5 screen margin on all 4 sides for 16MB VRAM eviction
+    let vp_w = (vp_max_x - vp_min_x).abs();
+    let vp_h = (vp_max_y - vp_min_y).abs();
+    let pad_x = vp_w * 0.5;
+    let pad_y = vp_h * 0.5;
+    let expanded_node_ids = local.mindmap_spatial_grid.query_rect(
+        vp_min_x - pad_x,
+        vp_min_y - pad_y,
+        vp_max_x + pad_x,
+        vp_max_y + pad_y,
+    );
+    local.visible_mindmap_card_ids.clear();
+    for nid in expanded_node_ids {
+        if let Some(node) = vm.snapshot.mindmap_nodes.get(&nid) {
+            local.visible_mindmap_card_ids.insert(node.card_id);
         }
     }
+    if let Some(sel_card_id) = vm.selected_card_id {
+        local.visible_mindmap_card_ids.insert(sel_card_id);
+    }
 
-    // Update Shift-drag card merge target (plain drag only moves free coordinates)
+    // Update Shift-drag card merge target via O(1) SpatialGrid point hit-test
     if let Some(drag) = local.active_node_drag {
         if shift_held {
             let dragged_node = vm.snapshot.mindmap_nodes.get(&drag.node_id);
             let src_card = dragged_node.map(|n| n.card_id);
             let (drag_w, drag_h) =
                 src_card.map_or((NODE_WIDTH, NODE_HEIGHT), |cid| node_world_size(vm, cid));
-            let probe_pos = ctx.pointer_latest_pos().unwrap_or_else(|| {
-                world_to_screen(
-                    origin,
-                    local.pan_offset,
-                    zoom,
+            let (probe_wx, probe_wy) = ctx.pointer_latest_pos().map_or(
+                (
                     drag.current_world.0 + drag_w * 0.5,
                     drag.current_world.1 + drag_h * 0.5,
-                )
+                ),
+                |pos| screen_to_world(origin, local.pan_offset, zoom, pos),
+            );
+            let hits = local.mindmap_spatial_grid.query_point(probe_wx, probe_wy);
+            local.merge_target_node_id = hits.into_iter().rev().find(|&nid| {
+                if nid == drag.node_id {
+                    return false;
+                }
+                let Some(node) = vm.snapshot.mindmap_nodes.get(&nid) else {
+                    return false;
+                };
+                if Some(node.card_id) == src_card {
+                    return false;
+                }
+                let (wx, wy) = effective_node_world_pos(
+                    node.id,
+                    node.x,
+                    node.y,
+                    local.active_node_drag,
+                    local.active_batch_drag.as_ref(),
+                );
+                let (nw, nh) = node_world_size(vm, node.card_id);
+                probe_wx >= wx && probe_wx <= wx + nw && probe_wy >= wy && probe_wy <= wy + nh
             });
-            local.merge_target_node_id = all_visible_screen_rects
-                .iter()
-                .rev()
-                .find(|&&(nid, cid, rect)| {
-                    nid != drag.node_id && Some(cid) != src_card && rect.contains(probe_pos)
-                })
-                .map(|&(nid, _, _)| nid);
         } else {
             local.merge_target_node_id = None;
         }
@@ -1297,19 +1332,34 @@ pub fn render_mindmap_pane(
         local.merge_target_node_id = None;
     }
 
-    // Update Alt-drag link creation hover target
+    // Update Alt-drag link creation hover target via O(1) SpatialGrid point hit-test
     let link_drag_hover_target = if let Some((src_nid, _)) = local.active_link_drag {
         let src_card = vm.snapshot.mindmap_nodes.get(&src_nid).map(|n| n.card_id);
         let cursor = ctx.pointer_latest_pos();
         if let Some(pos) = cursor {
             local.active_link_drag = Some((src_nid, pos));
-            all_visible_screen_rects
-                .iter()
-                .rev()
-                .find(|&&(nid, cid, rect)| {
-                    nid != src_nid && Some(cid) != src_card && rect.contains(pos)
-                })
-                .map(|&(nid, _, _)| nid)
+            let (cursor_wx, cursor_wy) = screen_to_world(origin, local.pan_offset, zoom, pos);
+            let hits = local.mindmap_spatial_grid.query_point(cursor_wx, cursor_wy);
+            hits.into_iter().rev().find(|&nid| {
+                if nid == src_nid {
+                    return false;
+                }
+                let Some(node) = vm.snapshot.mindmap_nodes.get(&nid) else {
+                    return false;
+                };
+                if Some(node.card_id) == src_card {
+                    return false;
+                }
+                let (wx, wy) = effective_node_world_pos(
+                    node.id,
+                    node.x,
+                    node.y,
+                    local.active_node_drag,
+                    local.active_batch_drag.as_ref(),
+                );
+                let (nw, nh) = node_world_size(vm, node.card_id);
+                cursor_wx >= wx && cursor_wx <= wx + nw && cursor_wy >= wy && cursor_wy <= wy + nh
+            })
         } else {
             None
         }
@@ -1320,24 +1370,16 @@ pub fn render_mindmap_pane(
     let mut frame_hovered_node: Option<MindMapNodeId> = None;
     let mut visible_node_rects: Vec<NodePillTarget> = Vec::new();
 
-    // Two-pass ordering when tag filter is active: non-matching nodes FIRST (background),
-    // matching nodes SECOND (foreground). Node world coordinates stay strictly unchanged.
-    let ordered_visible_ids: Vec<MindMapNodeId> = if tag_filter_active {
-        let mut ordered = Vec::with_capacity(visible_ids.len());
-        for &nid in &visible_ids {
-            if !node_matches_tag_filter(nid) {
-                ordered.push(nid);
-            }
-        }
-        for &nid in &visible_ids {
-            if node_matches_tag_filter(nid) {
-                ordered.push(nid);
-            }
-        }
-        ordered
+    // O(1) frustum culling via SpatialGrid; when tag filter is active, draw non-matching nodes
+    // FIRST (background) and matching nodes SECOND (foreground).
+    let mut ordered_visible_ids = local
+        .mindmap_spatial_grid
+        .query_rect(vp_min_x, vp_min_y, vp_max_x, vp_max_y);
+    if tag_filter_active {
+        ordered_visible_ids.sort_by_key(|&nid| (node_matches_tag_filter(nid), nid));
     } else {
-        visible_ids.clone()
-    };
+        ordered_visible_ids.sort();
+    }
 
     for &node_id in &ordered_visible_ids {
         let Some(node) = vm.snapshot.mindmap_nodes.get(&node_id) else {
@@ -1352,22 +1394,6 @@ pub fn render_mindmap_pane(
             local.active_batch_drag.as_ref(),
         );
         let (nw, nh) = node_world_size(vm, node.card_id);
-        let extra_note_h = card.map_or(0.0, |c| {
-            let collapsed = local.hidden_note_card_ids.contains(&node.card_id);
-            compute_mindmap_note_box_extra_height(c, nw, local.show_node_notes, collapsed)
-        });
-        if !rect_intersects_world_viewport(
-            wx,
-            wy,
-            nw,
-            nh + extra_note_h,
-            vp_min_x,
-            vp_min_y,
-            vp_max_x,
-            vp_max_y,
-        ) {
-            continue;
-        }
 
         let min_screen = world_to_screen(origin, local.pan_offset, zoom, wx, wy);
         let node_size = egui::vec2(nw * zoom, nh * zoom);
@@ -2017,10 +2043,17 @@ pub fn render_mindmap_pane(
 
     // Paint live Alt + Drag link creation dashed curve & finalize on release
     if let Some((src_nid, cursor_pos)) = local.active_link_drag {
-        if let Some((_, _, src_rect)) = all_visible_screen_rects
-            .iter()
-            .find(|&&(nid, _, _)| nid == src_nid)
-        {
+        if let Some(src_node) = vm.snapshot.mindmap_nodes.get(&src_nid) {
+            let (sx, sy) = effective_node_world_pos(
+                src_node.id,
+                src_node.x,
+                src_node.y,
+                local.active_node_drag,
+                local.active_batch_drag.as_ref(),
+            );
+            let (sw, sh) = node_world_size(vm, src_node.card_id);
+            let src_min = world_to_screen(origin, local.pan_offset, zoom, sx, sy);
+            let src_rect = egui::Rect::from_min_size(src_min, egui::vec2(sw * zoom, sh * zoom));
             let pts = link_bezier_points(src_rect.center(), cursor_pos, zoom);
             let sampled = sample_cubic_bezier(pts, LINK_BEZIER_SAMPLES);
             canvas_ui.painter().extend(egui::Shape::dashed_line(
@@ -2558,6 +2591,128 @@ mod tests {
         assert!(
             local.active_tag_filter.is_empty(),
             "clicking 全部显示 must clear active_tag_filter"
+        );
+    }
+
+    #[test]
+    fn mindmap_spatial_grid_tracks_0_5_screen_visible_cards_for_vram_eviction() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let mut state = WorkspaceState::new();
+        let make_node = |state: &mut WorkspaceState, title: &str, x: f32, y: f32, now_ms: i64| {
+            let ev = state
+                .apply(Command::CreateStandaloneCard {
+                    title_or_excerpt: title.to_owned(),
+                    note_markdown: String::new(),
+                    tags: Vec::new(),
+                    mindmap: Some(MindMapInsertSpec {
+                        parent_id: None,
+                        x,
+                        y,
+                    }),
+                    now_ms,
+                })
+                .unwrap();
+            let card_id = match &ev[0] {
+                DomainEvent::CardCreated(c) => c.id,
+                _ => unreachable!(),
+            };
+            let node_id = match &ev[1] {
+                DomainEvent::MindMapNodeCreated(n) => n.id,
+                _ => unreachable!(),
+            };
+            (card_id, node_id)
+        };
+
+        // Viewport is 800x600 at pan=(0,0), zoom=1.0 -> world [0, 800] x [0, 600].
+        // 0.5-screen expanded frustum is [-400, 1200] x [-300, 900].
+        let (inside_card, inside_node) = make_node(&mut state, "视口内卡片", 100.0, 100.0, 1);
+        let (margin_card, _margin_node) = make_node(&mut state, "半屏边距内卡片", 1000.0, 200.0, 2);
+        let (far_card, _far_node) = make_node(&mut state, "视口外远端卡片", 3000.0, 2500.0, 3);
+        let (selected_far_card, _selected_far_node) =
+            make_node(&mut state, "选中远端卡片", -3500.0, -2500.0, 4);
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = HashMap::new();
+        let empty_doc_exists = HashMap::new();
+        let empty_page_tex = HashMap::new();
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: None,
+            open_doc_tabs: &[],
+            active_page_idx: 0,
+            active_page_size_pt: None,
+            active_doc_page_sizes_pt: &[],
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: Some(selected_far_card),
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let mut local = UiLocalState::new();
+        local.pan_offset = egui::vec2(0.0, 0.0);
+        local.canvas_zoom = 1.0;
+
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(800.0, 600.0),
+        ));
+        let mut intents = Vec::new();
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ui| {
+                render_mindmap_pane(ui, &vm, &mut local, &mut intents);
+            },
+        );
+        out.drop_without_applying_deltas();
+
+        assert_eq!(local.mindmap_spatial_grid.len(), 4);
+        assert!(
+            local
+                .mindmap_spatial_grid
+                .query_point(150.0, 120.0)
+                .contains(&inside_node),
+            "SpatialGrid query_point must hit inside_node in O(1)"
+        );
+        assert!(
+            local.visible_mindmap_card_ids.contains(&inside_card),
+            "card inside viewport must be tracked for VRAM retention"
+        );
+        assert!(
+            local.visible_mindmap_card_ids.contains(&margin_card),
+            "card within 0.5-screen margin must be tracked for VRAM retention"
+        );
+        assert!(
+            local.visible_mindmap_card_ids.contains(&selected_far_card),
+            "vm.selected_card_id must always be retained in visible_mindmap_card_ids"
+        );
+        assert!(
+            !local.visible_mindmap_card_ids.contains(&far_card),
+            "card outside 0.5-screen margin must be excluded to trigger VRAM eviction"
         );
     }
 }

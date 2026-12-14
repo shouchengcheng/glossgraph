@@ -2,10 +2,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender, TrySendError};
 use gloss_core::{
@@ -13,15 +13,20 @@ use gloss_core::{
     NormRect,
 };
 
-use crate::backend::{BackendKind, LoadedPdfDocument, PageMetrics, PdfEngine};
+use crate::backend::{
+    BackendKind, LoadedPdfDocument, PageMetrics, PdfEngine, RenderPass, MAX_HOT_OPEN_DOCS,
+    MIN_ZOOM, PASS1_PREVIEW_SCALE,
+};
 use crate::coords::{extract_text_selection, TextSelectionResult};
 use crate::crop::{crop_rgba_raw, encode_and_persist_png_fast};
 use crate::error::DocError;
 use crate::fingerprint::{
     compute_file_fingerprint, find_relocated_file, import_document_to_vault, scan_vault_documents,
-    title_from_path, DiscoveredDocument, ImportOutcome,
+    scan_vault_metadata, title_from_path, DiscoveredDocument, ImportOutcome, VaultFileMeta,
 };
-use crate::tile_cache::{RenderedTile, TileCache, TileKey, DEFAULT_TILE_CACHE_MAX_BYTES};
+use crate::tile_cache::{
+    RenderedTile, ScratchPool, TileCache, TileKey, DEFAULT_TILE_CACHE_MAX_BYTES,
+};
 
 /// Bounded request queue capacity (`cap = 16`) providing backpressure during rapid scrolling.
 pub const RENDER_QUEUE_CAPACITY: usize = 16;
@@ -69,6 +74,15 @@ pub enum DocRequest {
         zoom: f32,
         cancel: CancellationToken,
     },
+    RenderPagePass {
+        doc_id: DocumentId,
+        page_idx: u32,
+        zoom: f32,
+        pass: RenderPass,
+        viewport_gen: u64,
+        sub_rect: Option<NormRect>,
+        cancel: CancellationToken,
+    },
     ExtractText {
         doc_id: DocumentId,
         page_idx: u32,
@@ -104,6 +118,9 @@ pub enum DocRequest {
     ScanVaultFolder {
         vault_dir: PathBuf,
     },
+    ScanVaultMetadata {
+        vault_dir: PathBuf,
+    },
     ImportDocumentsToVault {
         sources: Vec<PathBuf>,
         vault_dir: PathBuf,
@@ -131,6 +148,8 @@ pub enum DocResponse {
         height: u32,
         rgba: Arc<[u8]>,
         cache_hit: bool,
+        pass: RenderPass,
+        sub_rect: Option<NormRect>,
     },
     TextExtracted {
         doc_id: DocumentId,
@@ -164,6 +183,11 @@ pub enum DocResponse {
         vault_dir: PathBuf,
         pdfs: Vec<DiscoveredDocument>,
     },
+    VaultMetadataScanned {
+        vault_dir: PathBuf,
+        files: Vec<VaultFileMeta>,
+        scan_ms: f64,
+    },
     DocumentsImported {
         vault_dir: PathBuf,
         imported: Vec<ImportOutcome>,
@@ -178,6 +202,127 @@ pub enum DocResponse {
 struct WorkerEnvelope {
     req: DocRequest,
     epoch: u64,
+}
+
+struct RenderJob {
+    doc_id: DocumentId,
+    page_idx: u32,
+    zoom: f32,
+    pass: RenderPass,
+    req_viewport_gen: Option<u64>,
+    sub_rect: Option<NormRect>,
+    cancel: CancellationToken,
+    epoch: u64,
+}
+
+struct HotDocEntry {
+    path: PathBuf,
+    doc: Option<Arc<dyn LoadedPdfDocument>>,
+    last_used_seq: u64,
+}
+
+struct HotDocPool {
+    entries: HashMap<DocumentId, HotDocEntry>,
+    seq: u64,
+    max_hot: usize,
+}
+
+impl HotDocPool {
+    fn new(max_hot: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            seq: 0,
+            max_hot: max_hot.max(1),
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    fn hot_count(&self) -> usize {
+        self.entries.values().filter(|e| e.doc.is_some()).count()
+    }
+
+    fn enforce_cap(&mut self, protect: Option<DocumentId>) {
+        while self.hot_count() > self.max_hot {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(&id, entry)| entry.doc.is_some() && Some(id) != protect)
+                .min_by_key(|(_, entry)| entry.last_used_seq)
+                .map(|(&id, _)| id);
+            if let Some(victim_id) = victim {
+                if let Some(entry) = self.entries.get_mut(&victim_id) {
+                    // Demote: drop the parsed backend tree while keeping its path for on-demand re-mmap.
+                    entry.doc = None;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn insert(
+        &mut self,
+        doc_id: DocumentId,
+        path: PathBuf,
+        doc: Arc<dyn LoadedPdfDocument>,
+    ) -> usize {
+        let seq = self.next_seq();
+        self.entries.insert(
+            doc_id,
+            HotDocEntry {
+                path,
+                doc: Some(doc),
+                last_used_seq: seq,
+            },
+        );
+        self.enforce_cap(Some(doc_id));
+        self.hot_count()
+    }
+
+    fn remove(&mut self, doc_id: DocumentId) -> usize {
+        self.entries.remove(&doc_id);
+        self.hot_count()
+    }
+}
+
+fn get_or_reopen_doc(
+    hot_docs: &Arc<RwLock<HotDocPool>>,
+    doc_id: DocumentId,
+    engine: &PdfEngine,
+    open_doc_count: &AtomicUsize,
+) -> Result<Arc<dyn LoadedPdfDocument>, DocError> {
+    let reopen_path = {
+        let mut guard = hot_docs.write().unwrap_or_else(|e| e.into_inner());
+        let seq = guard.next_seq();
+        let entry = guard
+            .entries
+            .get_mut(&doc_id)
+            .ok_or(DocError::DocumentNotLoaded)?;
+        entry.last_used_seq = seq;
+        if let Some(doc) = &entry.doc {
+            return Ok(Arc::clone(doc));
+        }
+        entry.path.clone()
+    };
+
+    // Transparently re-mmap / reopen demoted document outside the pool lock.
+    let reopened: Arc<dyn LoadedPdfDocument> = Arc::from(engine.open_file(&reopen_path)?);
+
+    let mut guard = hot_docs.write().unwrap_or_else(|e| e.into_inner());
+    let seq = guard.next_seq();
+    let Some(entry) = guard.entries.get_mut(&doc_id) else {
+        // Document was explicitly closed while reopening.
+        return Err(DocError::DocumentNotLoaded);
+    };
+    entry.doc = Some(Arc::clone(&reopened));
+    entry.last_used_seq = seq;
+    guard.enforce_cap(Some(doc_id));
+    open_doc_count.store(guard.hot_count(), Ordering::Release);
+    Ok(reopened)
 }
 
 enum BlobPersistMsg {
@@ -208,18 +353,22 @@ fn bump_doc_epoch(doc_epochs: &Mutex<HashMap<DocumentId, u64>>, doc_id: Document
     *entry
 }
 
-/// Background document worker pool with bounded queue (`cap = 16`), cancellation, LRU tile cache,
+/// Background document worker pool with bounded queue (`cap = 16`), hot parse pool (`cap = 2`),
+/// `2–4` parallel rasterizer threads, `viewport_gen` preemption, 24 MB LRU tile cache,
 /// and dedicated async PNG blob persistence worker.
 pub struct DocWorkerPool {
     req_tx: Option<Sender<WorkerEnvelope>>,
     resp_rx: Receiver<DocResponse>,
     blob_tx: Option<Sender<BlobPersistMsg>>,
     tile_cache: Arc<Mutex<TileCache>>,
+    scratch_pool: Arc<ScratchPool>,
     doc_epochs: Arc<Mutex<HashMap<DocumentId, u64>>>,
+    viewport_gen: Arc<AtomicU64>,
     open_doc_count: Arc<AtomicUsize>,
     backend_kind: BackendKind,
     backend_status: String,
     worker_handle: Option<JoinHandle<()>>,
+    raster_handles: Vec<JoinHandle<()>>,
     blob_worker_handle: Option<JoinHandle<()>>,
 }
 
@@ -229,6 +378,7 @@ impl std::fmt::Debug for DocWorkerPool {
             .field("backend_kind", &self.backend_kind)
             .field("backend_status", &self.backend_status)
             .field("open_doc_count", &self.open_document_count())
+            .field("viewport_gen", &self.current_viewport_gen())
             .field("cache_len", &self.cache_len())
             .field("cache_bytes", &self.cache_bytes())
             .finish()
@@ -236,7 +386,7 @@ impl std::fmt::Debug for DocWorkerPool {
 }
 
 impl DocWorkerPool {
-    /// Spawns a document worker pool storing region crop PNGs in `blob_dir` with a 256 MB tile cache.
+    /// Spawns a document worker pool storing region crop PNGs in `blob_dir` with a 24 MB tile cache.
     #[must_use]
     pub fn new(blob_dir: impl Into<PathBuf>) -> Self {
         Self::with_max_cache_bytes(blob_dir, DEFAULT_TILE_CACHE_MAX_BYTES)
@@ -258,27 +408,70 @@ impl DocWorkerPool {
         let blob_dir = blob_dir.into();
         let backend_kind = engine.backend_kind();
         let backend_status = engine.status_message().to_string();
+        let engine = Arc::new(engine);
         let tile_cache = Arc::new(Mutex::new(TileCache::new(max_cache_bytes)));
-        let worker_cache = Arc::clone(&tile_cache);
+        let scratch_pool = Arc::new(ScratchPool::default());
+        let hot_docs = Arc::new(RwLock::new(HotDocPool::new(MAX_HOT_OPEN_DOCS)));
         let doc_epochs = Arc::new(Mutex::new(HashMap::new()));
-        let worker_epochs = Arc::clone(&doc_epochs);
+        let viewport_gen = Arc::new(AtomicU64::new(0));
         let open_doc_count = Arc::new(AtomicUsize::new(0));
-        let worker_open_count = Arc::clone(&open_doc_count);
 
         let (req_tx, req_rx) = bounded::<WorkerEnvelope>(RENDER_QUEUE_CAPACITY);
+        let (render_tx, render_rx) = bounded::<RenderJob>(RENDER_QUEUE_CAPACITY);
         let (resp_tx, resp_rx) = unbounded::<DocResponse>();
         let (blob_tx, blob_rx) = bounded::<BlobPersistMsg>(BLOB_PERSIST_QUEUE_CAPACITY);
         let persist_blob_dir = blob_dir.clone();
+
+        let raster_thread_count = thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2);
+        let mut raster_handles = Vec::with_capacity(raster_thread_count);
+        for idx in 0..raster_thread_count {
+            let r_rx = render_rx.clone();
+            let r_resp_tx = resp_tx.clone();
+            let r_engine = Arc::clone(&engine);
+            let r_tile_cache = Arc::clone(&tile_cache);
+            let r_hot_docs = Arc::clone(&hot_docs);
+            let r_doc_epochs = Arc::clone(&doc_epochs);
+            let r_viewport_gen = Arc::clone(&viewport_gen);
+            let r_open_count = Arc::clone(&open_doc_count);
+            let handle = thread::Builder::new()
+                .name(format!("gloss-doc-raster-{idx}"))
+                .spawn(move || {
+                    run_raster_worker_loop(
+                        r_rx,
+                        r_resp_tx,
+                        r_engine,
+                        r_tile_cache,
+                        r_hot_docs,
+                        r_doc_epochs,
+                        r_viewport_gen,
+                        r_open_count,
+                    );
+                })
+                .expect("failed to spawn gloss-doc rasterizer thread");
+            raster_handles.push(handle);
+        }
+
+        let worker_cache = Arc::clone(&tile_cache);
+        let worker_hot_docs = Arc::clone(&hot_docs);
+        let worker_epochs = Arc::clone(&doc_epochs);
+        let worker_viewport_gen = Arc::clone(&viewport_gen);
+        let worker_open_count = Arc::clone(&open_doc_count);
+        let worker_engine = Arc::clone(&engine);
 
         let worker_handle = thread::Builder::new()
             .name("gloss-doc-worker".to_string())
             .spawn(move || {
                 run_worker_loop(
                     req_rx,
+                    render_tx,
                     resp_tx,
-                    engine,
+                    worker_engine,
                     worker_cache,
+                    worker_hot_docs,
                     worker_epochs,
+                    worker_viewport_gen,
                     worker_open_count,
                     blob_dir,
                 );
@@ -297,25 +490,60 @@ impl DocWorkerPool {
             resp_rx,
             blob_tx: Some(blob_tx),
             tile_cache,
+            scratch_pool,
             doc_epochs,
+            viewport_gen,
             open_doc_count,
             backend_kind,
             backend_status,
             worker_handle: Some(worker_handle),
+            raster_handles,
             blob_worker_handle: Some(blob_worker_handle),
         }
     }
 
+    /// Atomically increments the global viewport generation counter, preemptively invalidating
+    /// any queued or in-flight [`DocRequest::RenderPagePass`] jobs carrying an older generation.
+    pub fn bump_viewport_gen(&self) -> u64 {
+        self.viewport_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Returns the current global viewport generation counter.
+    #[must_use]
+    pub fn current_viewport_gen(&self) -> u64 {
+        self.viewport_gen.load(Ordering::Acquire)
+    }
+
+    /// Returns a shared handle to the worker pool's reusable RGBA [`ScratchPool`].
+    #[must_use]
+    pub fn scratch_pool(&self) -> &Arc<ScratchPool> {
+        &self.scratch_pool
+    }
+
     /// Non-blocking submission to the bounded request queue (`cap = 16`).
     ///
-    /// Pre-cancelled [`DocRequest::RenderPage`] requests are dropped cleanly without occupying
-    /// a queue slot. Submitting [`DocRequest::CloseDocument`] advances that document's epoch so
-    /// any queued stale renders for the closed document are skipped cleanly.
+    /// Pre-cancelled render requests and stale [`DocRequest::RenderPagePass`] requests whose
+    /// `viewport_gen < current_viewport_gen()` are dropped cleanly without occupying a queue slot.
+    /// Submitting [`DocRequest::CloseDocument`] advances that document's epoch so any queued stale
+    /// renders for the closed document are skipped cleanly.
     /// Returns [`DocError::QueueFull`] when the queue is at capacity.
     pub fn try_submit(&self, req: DocRequest) -> Result<(), DocError> {
         let (epoch, bumped_doc_id) = match &req {
             DocRequest::RenderPage { doc_id, cancel, .. } => {
                 if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                (current_doc_epoch(&self.doc_epochs, *doc_id), None)
+            }
+            DocRequest::RenderPagePass {
+                doc_id,
+                viewport_gen,
+                cancel,
+                ..
+            } => {
+                if cancel.is_cancelled()
+                    || *viewport_gen < self.viewport_gen.load(Ordering::Acquire)
+                {
                     return Ok(());
                 }
                 (current_doc_epoch(&self.doc_epochs, *doc_id), None)
@@ -373,7 +601,8 @@ impl DocWorkerPool {
             .len()
     }
 
-    /// Returns the number of currently open document parser instances retained in RAM.
+    /// Returns the number of currently hot open document parser instances retained in RAM
+    /// (bounded by [`MAX_HOT_OPEN_DOCS`] = 2).
     #[must_use]
     pub fn open_document_count(&self) -> usize {
         self.open_doc_count.load(Ordering::Acquire)
@@ -432,6 +661,9 @@ impl Drop for DocWorkerPool {
         if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
         }
+        for handle in self.raster_handles.drain(..) {
+            let _ = handle.join();
+        }
         drop(self.blob_tx.take());
         if let Some(handle) = self.blob_worker_handle.take() {
             let _ = handle.join();
@@ -466,32 +698,94 @@ fn zoom_to_thousandths(zoom: f32) -> u32 {
     (clamped * 1000.0).round().max(1.0) as u32
 }
 
+fn is_render_stale(
+    cancel: &CancellationToken,
+    doc_id: DocumentId,
+    expected_epoch: u64,
+    doc_epochs: &Mutex<HashMap<DocumentId, u64>>,
+    req_viewport_gen: Option<u64>,
+    viewport_gen: &AtomicU64,
+) -> bool {
+    if cancel.is_cancelled() || current_doc_epoch(doc_epochs, doc_id) != expected_epoch {
+        return true;
+    }
+    if let Some(req_gen) = req_viewport_gen {
+        if req_gen < viewport_gen.load(Ordering::Acquire) {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_raster_worker_loop(
+    render_rx: Receiver<RenderJob>,
+    resp_tx: Sender<DocResponse>,
+    engine: Arc<PdfEngine>,
+    tile_cache: Arc<Mutex<TileCache>>,
+    hot_docs: Arc<RwLock<HotDocPool>>,
+    doc_epochs: Arc<Mutex<HashMap<DocumentId, u64>>>,
+    viewport_gen: Arc<AtomicU64>,
+    open_doc_count: Arc<AtomicUsize>,
+) {
+    while let Ok(job) = render_rx.recv() {
+        if is_render_stale(
+            &job.cancel,
+            job.doc_id,
+            job.epoch,
+            &doc_epochs,
+            job.req_viewport_gen,
+            &viewport_gen,
+        ) {
+            continue;
+        }
+
+        if let Some(response) = handle_render_page(
+            job,
+            &engine,
+            &doc_epochs,
+            &viewport_gen,
+            &tile_cache,
+            &hot_docs,
+            &open_doc_count,
+        ) {
+            if resp_tx.send(response).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_worker_loop(
     req_rx: Receiver<WorkerEnvelope>,
+    render_tx: Sender<RenderJob>,
     resp_tx: Sender<DocResponse>,
-    engine: PdfEngine,
+    engine: Arc<PdfEngine>,
     tile_cache: Arc<Mutex<TileCache>>,
+    hot_docs: Arc<RwLock<HotDocPool>>,
     doc_epochs: Arc<Mutex<HashMap<DocumentId, u64>>>,
+    viewport_gen: Arc<AtomicU64>,
     open_doc_count: Arc<AtomicUsize>,
     blob_dir: PathBuf,
 ) {
-    let mut open_docs: HashMap<DocumentId, Box<dyn LoadedPdfDocument>> = HashMap::new();
-
     while let Ok(WorkerEnvelope { req, epoch }) = req_rx.recv() {
         match req {
             DocRequest::OpenDocument { doc_id, path } => {
-                let response =
-                    match handle_open_document(doc_id, &path, &engine, &tile_cache, &mut open_docs)
-                    {
-                        Ok(resp) => {
-                            open_doc_count.store(open_docs.len(), Ordering::Release);
-                            resp
-                        }
-                        Err(err) => DocResponse::RequestFailed {
-                            context: format!("open_document({})", path.display()),
-                            error: err.to_string(),
-                        },
-                    };
+                let response = match handle_open_document(
+                    doc_id,
+                    &path,
+                    &engine,
+                    &tile_cache,
+                    &hot_docs,
+                    &open_doc_count,
+                ) {
+                    Ok(resp) => resp,
+                    Err(err) => DocResponse::RequestFailed {
+                        context: format!("open_document({})", path.display()),
+                        error: err.to_string(),
+                    },
+                };
                 if resp_tx.send(response).is_err() {
                     break;
                 }
@@ -502,22 +796,54 @@ fn run_worker_loop(
                 zoom,
                 cancel,
             } => {
-                if cancel.is_cancelled() || current_doc_epoch(&doc_epochs, doc_id) != epoch {
+                if is_render_stale(&cancel, doc_id, epoch, &doc_epochs, None, &viewport_gen) {
                     continue;
                 }
-                if let Some(response) = handle_render_page(
+                let job = RenderJob {
                     doc_id,
                     page_idx,
                     zoom,
+                    pass: RenderPass::HiResPass2,
+                    req_viewport_gen: None,
+                    sub_rect: None,
+                    cancel,
+                    epoch,
+                };
+                if render_tx.send(job).is_err() {
+                    break;
+                }
+            }
+            DocRequest::RenderPagePass {
+                doc_id,
+                page_idx,
+                zoom,
+                pass,
+                viewport_gen: req_gen,
+                sub_rect,
+                cancel,
+            } => {
+                if is_render_stale(
                     &cancel,
+                    doc_id,
                     epoch,
                     &doc_epochs,
-                    &tile_cache,
-                    &open_docs,
+                    Some(req_gen),
+                    &viewport_gen,
                 ) {
-                    if resp_tx.send(response).is_err() {
-                        break;
-                    }
+                    continue;
+                }
+                let job = RenderJob {
+                    doc_id,
+                    page_idx,
+                    zoom,
+                    pass,
+                    req_viewport_gen: Some(req_gen),
+                    sub_rect,
+                    cancel,
+                    epoch,
+                };
+                if render_tx.send(job).is_err() {
+                    break;
                 }
             }
             DocRequest::ExtractText {
@@ -535,7 +861,9 @@ fn run_worker_loop(
                     style,
                     mindmap,
                     now_ms,
-                    &open_docs,
+                    &engine,
+                    &hot_docs,
+                    &open_doc_count,
                 ) {
                     Ok(resp) => resp,
                     Err(err) => DocResponse::RequestFailed {
@@ -564,8 +892,10 @@ fn run_worker_loop(
                     note_markdown,
                     mindmap,
                     now_ms,
+                    &engine,
                     &tile_cache,
-                    &open_docs,
+                    &hot_docs,
+                    &open_doc_count,
                     &blob_dir,
                 ) {
                     Ok(resp) => resp,
@@ -591,8 +921,10 @@ fn run_worker_loop(
                     anchor_id,
                     norm_rect,
                     now_ms,
+                    &engine,
                     &tile_cache,
-                    &open_docs,
+                    &hot_docs,
+                    &open_doc_count,
                     &blob_dir,
                 ) {
                     Ok(resp) => resp,
@@ -610,8 +942,11 @@ fn run_worker_loop(
             DocRequest::CloseDocument { doc_id } => {
                 // Immediately drop the backend parser instance to release document RAM
                 // and evict every cached CPU tile belonging to this document.
-                open_docs.remove(&doc_id);
-                open_doc_count.store(open_docs.len(), Ordering::Release);
+                let hot_count = hot_docs
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(doc_id);
+                open_doc_count.store(hot_count, Ordering::Release);
                 tile_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -648,6 +983,32 @@ fn run_worker_loop(
                     break;
                 }
             }
+            DocRequest::ScanVaultMetadata { vault_dir } => {
+                let started = Instant::now();
+                let response = match scan_vault_metadata(&vault_dir) {
+                    Ok(files) => {
+                        let scan_ms = started.elapsed().as_secs_f64() * 1000.0;
+                        tracing::info!(
+                            target: "gloss_doc::perf",
+                            vault_scan_ms = scan_ms,
+                            count = files.len(),
+                            "incremental vault metadata scan"
+                        );
+                        DocResponse::VaultMetadataScanned {
+                            vault_dir,
+                            files,
+                            scan_ms,
+                        }
+                    }
+                    Err(err) => DocResponse::RequestFailed {
+                        context: format!("scan_vault_metadata({})", vault_dir.display()),
+                        error: err.to_string(),
+                    },
+                };
+                if resp_tx.send(response).is_err() {
+                    break;
+                }
+            }
             DocRequest::ImportDocumentsToVault { sources, vault_dir } => {
                 let mut imported = Vec::new();
                 let mut errors = Vec::new();
@@ -675,9 +1036,10 @@ fn handle_open_document(
     path: &Path,
     engine: &PdfEngine,
     tile_cache: &Arc<Mutex<TileCache>>,
-    open_docs: &mut HashMap<DocumentId, Box<dyn LoadedPdfDocument>>,
+    hot_docs: &Arc<RwLock<HotDocPool>>,
+    open_doc_count: &AtomicUsize,
 ) -> Result<DocResponse, DocError> {
-    let loaded = engine.open_file(path)?;
+    let loaded: Arc<dyn LoadedPdfDocument> = Arc::from(engine.open_file(path)?);
     let format = loaded.format();
     let page_count = loaded.page_count();
     if page_count == 0 {
@@ -699,7 +1061,12 @@ fn handle_open_document(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .invalidate_doc(resolved_id);
-    open_docs.insert(resolved_id, loaded);
+    let hot_count = hot_docs.write().unwrap_or_else(|e| e.into_inner()).insert(
+        resolved_id,
+        path.to_path_buf(),
+        loaded,
+    );
+    open_doc_count.store(hot_count, Ordering::Release);
 
     Ok(DocResponse::DocumentOpened {
         doc_id: Some(resolved_id),
@@ -713,56 +1080,106 @@ fn handle_open_document(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_render_page(
-    doc_id: DocumentId,
-    page_idx: u32,
-    zoom: f32,
-    cancel: &CancellationToken,
-    expected_epoch: u64,
+    job: RenderJob,
+    engine: &PdfEngine,
     doc_epochs: &Mutex<HashMap<DocumentId, u64>>,
+    viewport_gen: &AtomicU64,
     tile_cache: &Arc<Mutex<TileCache>>,
-    open_docs: &HashMap<DocumentId, Box<dyn LoadedPdfDocument>>,
+    hot_docs: &Arc<RwLock<HotDocPool>>,
+    open_doc_count: &AtomicUsize,
 ) -> Option<DocResponse> {
-    if cancel.is_cancelled() || current_doc_epoch(doc_epochs, doc_id) != expected_epoch {
+    let RenderJob {
+        doc_id,
+        page_idx,
+        zoom,
+        pass,
+        req_viewport_gen,
+        sub_rect,
+        cancel,
+        epoch: expected_epoch,
+    } = job;
+
+    if is_render_stale(
+        &cancel,
+        doc_id,
+        expected_epoch,
+        doc_epochs,
+        req_viewport_gen,
+        viewport_gen,
+    ) {
         return None;
     }
 
-    let zoom_thousandths = zoom_to_thousandths(zoom);
+    let started = Instant::now();
+    let effective_zoom = match pass {
+        RenderPass::PreviewPass1 => (zoom * PASS1_PREVIEW_SCALE).max(MIN_ZOOM),
+        RenderPass::HiResPass2 => zoom,
+    };
+    let zoom_thousandths = zoom_to_thousandths(effective_zoom);
     let key = TileKey {
         doc_id,
         page_idx,
         zoom_thousandths,
     };
 
-    if let Some(hit) = tile_cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-    {
-        return Some(DocResponse::PageRendered {
-            doc_id,
-            page_idx,
-            zoom_thousandths,
-            width: hit.width,
-            height: hit.height,
-            rgba: hit.rgba,
-            cache_hit: true,
-        });
+    if sub_rect.is_none() {
+        let hit_opt = {
+            let mut cache = tile_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.get(&key)
+        };
+        if let Some(hit) = hit_opt {
+            if pass == RenderPass::PreviewPass1 {
+                let page_pass1_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let pdf_cache_bytes = tile_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .current_bytes();
+                tracing::info!(
+                    target: "gloss_doc::perf",
+                    page_pass1_ms,
+                    pdf_cache_bytes,
+                    page_idx,
+                    cache_hit = true,
+                    "pdf page pass 1 rendered"
+                );
+            }
+            return Some(DocResponse::PageRendered {
+                doc_id,
+                page_idx,
+                zoom_thousandths,
+                width: hit.width,
+                height: hit.height,
+                rgba: hit.rgba,
+                cache_hit: true,
+                pass,
+                sub_rect: None,
+            });
+        }
     }
 
-    let Some(doc) = open_docs.get(&doc_id) else {
-        return Some(DocResponse::RequestFailed {
-            context: format!("render_page(doc={doc_id}, page={page_idx})"),
-            error: DocError::DocumentNotLoaded.to_string(),
-        });
+    let doc = match get_or_reopen_doc(hot_docs, doc_id, engine, open_doc_count) {
+        Ok(d) => d,
+        Err(err) => {
+            return Some(DocResponse::RequestFailed {
+                context: format!("render_page(doc={doc_id}, page={page_idx})"),
+                error: err.to_string(),
+            });
+        }
     };
 
-    if cancel.is_cancelled() || current_doc_epoch(doc_epochs, doc_id) != expected_epoch {
+    if is_render_stale(
+        &cancel,
+        doc_id,
+        expected_epoch,
+        doc_epochs,
+        req_viewport_gen,
+        viewport_gen,
+    ) {
         return None;
     }
 
-    let rendered = match doc.render_page(page_idx, zoom) {
+    let rendered = match doc.render_page_region(page_idx, effective_zoom, sub_rect) {
         Ok(r) => r,
         Err(err) => {
             return Some(DocResponse::RequestFailed {
@@ -772,19 +1189,45 @@ fn handle_render_page(
         }
     };
 
-    if cancel.is_cancelled() || current_doc_epoch(doc_epochs, doc_id) != expected_epoch {
+    if is_render_stale(
+        &cancel,
+        doc_id,
+        expected_epoch,
+        doc_epochs,
+        req_viewport_gen,
+        viewport_gen,
+    ) {
         return None;
     }
 
-    let tile = RenderedTile {
-        width: rendered.width,
-        height: rendered.height,
-        rgba: Arc::clone(&rendered.rgba),
+    let pdf_cache_bytes = if sub_rect.is_none() {
+        let tile = RenderedTile {
+            width: rendered.width,
+            height: rendered.height,
+            rgba: Arc::clone(&rendered.rgba),
+        };
+        let mut cache = tile_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(key, tile);
+        cache.retain_page_window(doc_id, page_idx);
+        cache.current_bytes()
+    } else {
+        tile_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_bytes()
     };
-    tile_cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, tile);
+
+    if pass == RenderPass::PreviewPass1 {
+        let page_pass1_ms = started.elapsed().as_secs_f64() * 1000.0;
+        tracing::info!(
+            target: "gloss_doc::perf",
+            page_pass1_ms,
+            pdf_cache_bytes,
+            page_idx,
+            cache_hit = false,
+            "pdf page pass 1 rendered"
+        );
+    }
 
     Some(DocResponse::PageRendered {
         doc_id,
@@ -794,9 +1237,12 @@ fn handle_render_page(
         height: rendered.height,
         rgba: rendered.rgba,
         cache_hit: false,
+        pass,
+        sub_rect,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_extract_text(
     doc_id: DocumentId,
     page_idx: u32,
@@ -804,7 +1250,9 @@ fn handle_extract_text(
     style: AnnotationStyle,
     mindmap: Option<MindMapInsertSpec>,
     now_ms: i64,
-    open_docs: &HashMap<DocumentId, Box<dyn LoadedPdfDocument>>,
+    engine: &PdfEngine,
+    hot_docs: &Arc<RwLock<HotDocPool>>,
+    open_doc_count: &AtomicUsize,
 ) -> Result<DocResponse, DocError> {
     let valid_rect = NormRect::new(
         selection_rect.x,
@@ -814,7 +1262,7 @@ fn handle_extract_text(
     )
     .map_err(|err| DocError::InvalidNormRect(err.to_string()))?;
 
-    let doc = open_docs.get(&doc_id).ok_or(DocError::DocumentNotLoaded)?;
+    let doc = get_or_reopen_doc(hot_docs, doc_id, engine, open_doc_count)?;
     let chars = doc.extract_chars(page_idx)?;
     let selection = extract_text_selection(&chars, valid_rect).ok_or_else(|| {
         DocError::InvalidNormRect("no characters matched selection rectangle".to_string())
@@ -830,18 +1278,21 @@ fn handle_extract_text(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn crop_page_region_to_blob(
     doc_id: DocumentId,
     page_idx: u32,
     norm_rect: NormRect,
+    engine: &PdfEngine,
     tile_cache: &Arc<Mutex<TileCache>>,
-    open_docs: &HashMap<DocumentId, Box<dyn LoadedPdfDocument>>,
+    hot_docs: &Arc<RwLock<HotDocPool>>,
+    open_doc_count: &AtomicUsize,
     blob_dir: &Path,
 ) -> Result<(NormRect, String), DocError> {
     let valid_rect = NormRect::new(norm_rect.x, norm_rect.y, norm_rect.width, norm_rect.height)
         .map_err(|err| DocError::InvalidNormRect(err.to_string()))?;
 
-    let doc = open_docs.get(&doc_id).ok_or(DocError::DocumentNotLoaded)?;
+    let doc = get_or_reopen_doc(hot_docs, doc_id, engine, open_doc_count)?;
 
     let (width, height, rgba) = {
         let cached = tile_cache
@@ -883,12 +1334,22 @@ fn handle_crop_region(
     note_markdown: String,
     mindmap: Option<MindMapInsertSpec>,
     now_ms: i64,
+    engine: &PdfEngine,
     tile_cache: &Arc<Mutex<TileCache>>,
-    open_docs: &HashMap<DocumentId, Box<dyn LoadedPdfDocument>>,
+    hot_docs: &Arc<RwLock<HotDocPool>>,
+    open_doc_count: &AtomicUsize,
     blob_dir: &Path,
 ) -> Result<DocResponse, DocError> {
-    let (valid_rect, blob_hash) =
-        crop_page_region_to_blob(doc_id, page_idx, norm_rect, tile_cache, open_docs, blob_dir)?;
+    let (valid_rect, blob_hash) = crop_page_region_to_blob(
+        doc_id,
+        page_idx,
+        norm_rect,
+        engine,
+        tile_cache,
+        hot_docs,
+        open_doc_count,
+        blob_dir,
+    )?;
 
     Ok(DocResponse::RegionCropped {
         doc_id,
@@ -909,12 +1370,22 @@ fn handle_recrop_region_anchor(
     anchor_id: AnchorId,
     norm_rect: NormRect,
     now_ms: i64,
+    engine: &PdfEngine,
     tile_cache: &Arc<Mutex<TileCache>>,
-    open_docs: &HashMap<DocumentId, Box<dyn LoadedPdfDocument>>,
+    hot_docs: &Arc<RwLock<HotDocPool>>,
+    open_doc_count: &AtomicUsize,
     blob_dir: &Path,
 ) -> Result<DocResponse, DocError> {
-    let (valid_rect, blob_hash) =
-        crop_page_region_to_blob(doc_id, page_idx, norm_rect, tile_cache, open_docs, blob_dir)?;
+    let (valid_rect, blob_hash) = crop_page_region_to_blob(
+        doc_id,
+        page_idx,
+        norm_rect,
+        engine,
+        tile_cache,
+        hot_docs,
+        open_doc_count,
+        blob_dir,
+    )?;
 
     Ok(DocResponse::RegionAnchorRecropped {
         anchor_id,
@@ -1649,6 +2120,197 @@ mod tests {
         assert_eq!((dec_w2, dec_h2), (raw2.width, raw2.height));
         assert_eq!(dec_rgba2, raw2.rgba);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hot_pool_evicts_lru_backend_beyond_cap_2_and_reopens_transparently() {
+        let dir = temp_test_dir("hot-pool-cap2");
+        let blob_dir = dir.join("blobs");
+        let pool = DocWorkerPool::new(&blob_dir);
+
+        let pdf1 = dir.join("doc1.pdf");
+        let pdf2 = dir.join("doc2.pdf");
+        let pdf3 = dir.join("doc3.pdf");
+        fs::write(&pdf1, create_minimal_test_pdf(&["Doc One Page"])).unwrap();
+        fs::write(&pdf2, create_minimal_test_pdf(&["Doc Two Page"])).unwrap();
+        fs::write(&pdf3, create_minimal_test_pdf(&["Doc Three Page"])).unwrap();
+
+        let id1 = DocumentId::new();
+        let id2 = DocumentId::new();
+        let id3 = DocumentId::new();
+
+        for (id, path) in [(id1, &pdf1), (id2, &pdf2), (id3, &pdf3)] {
+            pool.try_submit(DocRequest::OpenDocument {
+                doc_id: Some(id),
+                path: path.clone(),
+            })
+            .unwrap();
+            assert!(matches!(
+                pool.recv_timeout(Duration::from_secs(2)),
+                Some(DocResponse::DocumentOpened { .. })
+            ));
+        }
+
+        // Opening 3 documents must cap hot parsed backends strictly at MAX_HOT_OPEN_DOCS (= 2).
+        assert_eq!(pool.open_document_count(), MAX_HOT_OPEN_DOCS);
+
+        // Rendering the demoted 1st document must transparently re-mmap on demand and still cap at 2.
+        let gen = pool.current_viewport_gen();
+        pool.try_submit(DocRequest::RenderPagePass {
+            doc_id: id1,
+            page_idx: 0,
+            zoom: 1.0,
+            pass: RenderPass::PreviewPass1,
+            viewport_gen: gen,
+            sub_rect: None,
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+
+        match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+            DocResponse::PageRendered {
+                doc_id,
+                pass,
+                width,
+                height,
+                ..
+            } => {
+                assert_eq!(doc_id, id1);
+                assert_eq!(pass, RenderPass::PreviewPass1);
+                assert!(width > 0 && height > 0);
+                // Pass 1 renders at 0.35x -> 612 * 0.35 ≈ 214px
+                assert!(width < 300, "expected Pass 1 low-res width, got {width}");
+            }
+            other => panic!("expected PageRendered for reopened doc1, got: {other:?}"),
+        }
+        assert_eq!(pool.open_document_count(), MAX_HOT_OPEN_DOCS);
+
+        // High-zoom (> 1.5x) sub-tile render must return cropped viewport tile rather than full page.
+        let sub_rect = NormRect::new(0.25, 0.25, 0.25, 0.25).unwrap();
+        pool.try_submit(DocRequest::RenderPagePass {
+            doc_id: id1,
+            page_idx: 0,
+            zoom: 3.0,
+            pass: RenderPass::HiResPass2,
+            viewport_gen: gen,
+            sub_rect: Some(sub_rect),
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+        match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+            DocResponse::PageRendered {
+                width,
+                height,
+                pass,
+                sub_rect: resp_rect,
+                ..
+            } => {
+                assert_eq!(pass, RenderPass::HiResPass2);
+                assert_eq!(resp_rect, Some(sub_rect));
+                // 612 * 3.0 * 0.25 = 459, 792 * 3.0 * 0.25 = 594 (much smaller than 1836x2376 full page)
+                assert!(
+                    (width as i32 - 459).abs() <= 2,
+                    "unexpected tile width {width}"
+                );
+                assert!(
+                    (height as i32 - 594).abs() <= 2,
+                    "unexpected tile height {height}"
+                );
+            }
+            other => panic!("expected PageRendered for sub-tile, got: {other:?}"),
+        }
+
+        drop(pool);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn viewport_gen_preemptively_cancels_stale_render_tasks() {
+        let dir = temp_test_dir("viewport-gen-preempt");
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mock = BlockingMockBackend {
+            started_tx,
+            release_rx: Mutex::new(Some(release_rx)),
+        };
+        let engine = PdfEngine::with_backend(Box::new(mock), "blocking mock");
+        let pool = DocWorkerPool::with_engine(&dir, DEFAULT_TILE_CACHE_MAX_BYTES, engine);
+
+        let dummy_pdf = dir.join("dummy.pdf");
+        fs::write(&dummy_pdf, create_minimal_test_pdf(&["Viewport gen test"])).unwrap();
+        let doc_id = DocumentId::new();
+
+        // Block dispatcher inside OpenDocument
+        pool.try_submit(DocRequest::OpenDocument {
+            doc_id: Some(doc_id),
+            path: dummy_pdf,
+        })
+        .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let old_gen = pool.current_viewport_gen();
+        // Queue several Pass 1 renders at old_gen while dispatcher is blocked
+        for _ in 0..5 {
+            pool.try_submit(DocRequest::RenderPagePass {
+                doc_id,
+                page_idx: 0,
+                zoom: 1.0,
+                pass: RenderPass::PreviewPass1,
+                viewport_gen: old_gen,
+                sub_rect: None,
+                cancel: CancellationToken::new(),
+            })
+            .unwrap();
+        }
+
+        // Bump viewport_gen: all queued old_gen tasks must be preemptively dropped!
+        let new_gen = pool.bump_viewport_gen();
+        assert_eq!(new_gen, old_gen + 1);
+
+        // Submitting an already-stale task is dropped immediately at try_submit
+        pool.try_submit(DocRequest::RenderPagePass {
+            doc_id,
+            page_idx: 0,
+            zoom: 1.0,
+            pass: RenderPass::PreviewPass1,
+            viewport_gen: old_gen,
+            sub_rect: None,
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+
+        // Queue one fresh render at new_gen
+        pool.try_submit(DocRequest::RenderPagePass {
+            doc_id,
+            page_idx: 0,
+            zoom: 1.0,
+            pass: RenderPass::HiResPass2,
+            viewport_gen: new_gen,
+            sub_rect: None,
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+
+        let _ = release_tx.send(());
+
+        // Expect DocumentOpened, followed ONLY by the single fresh HiResPass2 render
+        assert!(matches!(
+            pool.recv_timeout(Duration::from_secs(2)),
+            Some(DocResponse::DocumentOpened { .. })
+        ));
+        match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+            DocResponse::PageRendered { pass, .. } => {
+                assert_eq!(pass, RenderPass::HiResPass2);
+            }
+            other => panic!("expected single fresh PageRendered, got: {other:?}"),
+        }
+        assert!(
+            pool.recv_timeout(Duration::from_millis(120)).is_none(),
+            "all stale old_gen renders must have been preemptively dropped"
+        );
+
+        drop(pool);
         let _ = fs::remove_dir_all(&dir);
     }
 }

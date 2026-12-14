@@ -79,6 +79,14 @@ impl StorageEngine {
         Ok(enabled != 0)
     }
 
+    /// Returns the active SQLite `cache_size` PRAGMA value (negative values denote KiB).
+    pub fn cache_size_kib(&self) -> Result<i64, StorageError> {
+        let cache_size: i64 = self
+            .conn
+            .query_row("PRAGMA cache_size;", [], |row| row.get(0))?;
+        Ok(cache_size)
+    }
+
     /// Returns the highest applied schema version from `schema_migrations`.
     pub fn schema_version(&self) -> Result<i64, StorageError> {
         let version: i64 = self.conn.query_row(

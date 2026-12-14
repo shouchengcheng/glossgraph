@@ -1433,6 +1433,8 @@ fn e2e_folder_vault_auto_scan_seq_no_multipage_scroll_and_trash_remove() {
     ctrl.handle_intent(UiIntent::SyncVisiblePages {
         active_page_idx: 1,
         render_pages: vec![(0, 1.25), (1, 1.25), (2, 1.25)],
+        hires_ready: true,
+        sub_rects: Vec::new(),
     });
     assert_eq!(ctrl.active_page_idx, 1);
 
@@ -2515,4 +2517,172 @@ fn e2e_optimistic_region_excerpt_zero_rerender_direct_gpu_and_async_flush() {
             image_blob_hash, ..
         } if image_blob_hash == &blob_hash
     ));
+}
+
+#[test]
+fn e2e_two_pass_render_1_page_ram_budget_and_incremental_vault_scan() {
+    use gloss_doc::{RenderPass, PASS1_PREVIEW_SCALE};
+
+    let temp = TempDirGuard::new("two-pass-1page-incremental");
+    let vault_dir = temp.path.join("PerfVault");
+    fs::create_dir_all(&vault_dir).unwrap();
+
+    // Populate vault with 3 PDFs (one 5-page PDF + two 1-page PDFs).
+    let multi_pdf = vault_dir.join("five_pages.pdf");
+    fs::write(
+        &multi_pdf,
+        create_minimal_test_pdf(&["Page 1", "Page 2", "Page 3", "Page 4", "Page 5"]),
+    )
+    .unwrap();
+    fs::write(
+        vault_dir.join("notes_a.pdf"),
+        create_minimal_test_pdf(&["Notes A"]),
+    )
+    .unwrap();
+    fs::write(
+        vault_dir.join("notes_b.pdf"),
+        create_minimal_test_pdf(&["Notes B"]),
+    )
+    .unwrap();
+
+    // 1. Open vault -> incremental ScanVaultMetadata registers all 3 files lazily (page_count == 0,
+    //    meta-* fingerprint, 0 open PDFs in worker pool).
+    let mut ctrl = AppController::open_vault_with_debounce(&vault_dir, 25).unwrap();
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "incremental vault metadata scan registers all 3 files lazily",
+        |c| c.state.snapshot().documents.len() == 3 && !c.has_pending_background_work(),
+    );
+
+    assert_eq!(
+        ctrl.docs.open_document_count(),
+        0,
+        "incremental vault scan must not open PDF files"
+    );
+    for doc in ctrl.state.snapshot().documents.values() {
+        assert_eq!(
+            doc.page_count, 0,
+            "unopened vault docs must remain lazily registered with page_count == 0"
+        );
+        assert!(
+            doc.fingerprint.head_tail_blake3.starts_with("meta-"),
+            "incremental vault scan must use lightweight metadata fingerprint without BLAKE3"
+        );
+    }
+
+    let multi_doc_id = ctrl
+        .state
+        .snapshot()
+        .documents
+        .values()
+        .find(|d| d.relative_path.as_deref() == Some("five_pages.pdf"))
+        .unwrap()
+        .id;
+
+    // 2. Select five_pages.pdf -> opens document and renders initial page 0.
+    ctrl.handle_intent(UiIntent::SelectDocument(multi_doc_id));
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "five_pages.pdf opened with 5 pages",
+        |c| {
+            c.doc_page_sizes_pt
+                .get(&multi_doc_id)
+                .is_some_and(|sizes| sizes.len() == 5)
+                && c.pending_page_texture.is_some()
+        },
+    );
+    assert!(
+        ctrl.cached_page_rgba_len() <= 1,
+        "RAM cache must strictly retain at most 1 page, got {}",
+        ctrl.cached_page_rgba_len()
+    );
+    ctrl.pending_page_textures.clear();
+    ctrl.pending_page_texture = None;
+
+    // 3. Pass 1 fast preview (hires_ready = false) across pages 1..=3.
+    let target_scale = 2.0_f32;
+    let expected_pass1_t =
+        AppController::zoom_to_thousandths((target_scale * PASS1_PREVIEW_SCALE).max(0.25));
+    ctrl.handle_intent(UiIntent::SyncVisiblePages {
+        active_page_idx: 2,
+        render_pages: vec![(1, target_scale), (2, target_scale), (3, target_scale)],
+        hires_ready: false,
+        sub_rects: Vec::new(),
+    });
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "Pass 1 preview renders active page 2",
+        |c| {
+            c.pending_page_texture.as_ref().is_some_and(|t| {
+                t.doc_id == multi_doc_id
+                    && t.page_idx == 2
+                    && t.pass == RenderPass::PreviewPass1
+                    && t.zoom_thousandths == expected_pass1_t
+                    && t.sub_rect.is_none()
+            })
+        },
+    );
+    assert!(
+        ctrl.cached_page_rgba_len() <= 1,
+        "Pass 1 multi-page render must strictly keep <= 1 page in RAM, got {}",
+        ctrl.cached_page_rgba_len()
+    );
+
+    // 4. Pass 2 HiRes with >1.5x localized sub_rect on active page 2.
+    let sub_rect = NormRect::new(0.10, 0.20, 0.60, 0.50).unwrap();
+    ctrl.pending_page_textures.clear();
+    ctrl.pending_page_texture = None;
+    ctrl.handle_intent(UiIntent::SyncVisiblePages {
+        active_page_idx: 2,
+        render_pages: vec![(1, target_scale), (2, target_scale), (3, target_scale)],
+        hires_ready: true,
+        sub_rects: vec![(2, sub_rect)],
+    });
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "Pass 2 HiRes sub-tile renders active page 2",
+        |c| {
+            c.pending_page_texture.as_ref().is_some_and(|t| {
+                t.doc_id == multi_doc_id
+                    && t.page_idx == 2
+                    && t.pass == RenderPass::HiResPass2
+                    && t.zoom_thousandths == 2000
+                    && t.sub_rect == Some(sub_rect)
+            })
+        },
+    );
+    assert!(
+        ctrl.cached_page_rgba_len() <= 1,
+        "Pass 2 multi-page render must strictly keep <= 1 page in RAM, got {}",
+        ctrl.cached_page_rgba_len()
+    );
+
+    // 5. Scroll to page 4 -> RAM cache remains strictly <= 1 page.
+    ctrl.pending_page_textures.clear();
+    ctrl.pending_page_texture = None;
+    ctrl.handle_intent(UiIntent::SyncVisiblePages {
+        active_page_idx: 4,
+        render_pages: vec![(3, 1.0), (4, 1.0)],
+        hires_ready: true,
+        sub_rects: Vec::new(),
+    });
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "Pass 2 HiRes renders scrolled page 4",
+        |c| {
+            c.pending_page_texture.as_ref().is_some_and(|t| {
+                t.doc_id == multi_doc_id && t.page_idx == 4 && t.pass == RenderPass::HiResPass2
+            })
+        },
+    );
+    assert!(
+        ctrl.cached_page_rgba_len() <= 1,
+        "scrolling across pages must strictly retain <= 1 page in RAM, got {}",
+        ctrl.cached_page_rgba_len()
+    );
 }

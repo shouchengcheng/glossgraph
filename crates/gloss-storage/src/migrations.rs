@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, TransactionBehavior};
 use crate::error::StorageError;
 
 /// Current SQLite schema version supported by this build of `gloss-storage`.
-pub const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA_V1_SQL: &str = "
 CREATE TABLE IF NOT EXISTS documents (
@@ -98,7 +98,12 @@ const SCHEMA_V4_SQL: &str = "
 ALTER TABLE documents ADD COLUMN format TEXT NOT NULL DEFAULT 'Pdf';
 ";
 
-/// Configures SQLite connection PRAGMAs (`busy_timeout`, `WAL`, `NORMAL`, `foreign_keys`).
+const SCHEMA_V5_SQL: &str = "
+CREATE INDEX IF NOT EXISTS idx_anchors_doc_page ON anchors(doc_id, page_idx);
+CREATE INDEX IF NOT EXISTS idx_nodes_parent_order ON mindmap_nodes(parent_id, order_index);
+";
+
+/// Configures SQLite connection PRAGMAs (`busy_timeout`, `WAL`, `NORMAL`, `foreign_keys`, `cache_size`).
 pub fn configure_connection(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(
         "
@@ -106,6 +111,7 @@ pub fn configure_connection(conn: &Connection) -> Result<(), StorageError> {
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
+        PRAGMA cache_size = -4000;
         ",
     )?;
     Ok(())
@@ -223,6 +229,15 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         )?;
     }
 
+    if current_version < 5 {
+        tx.execute_batch(SCHEMA_V5_SQL)?;
+        let now_ms = current_timestamp_ms();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+            params![5_i64, now_ms],
+        )?;
+    }
+
     tx.commit()?;
     Ok(())
 }
@@ -256,14 +271,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn in_memory_migrations_create_schema_v4_without_fts5() {
+    fn in_memory_migrations_create_schema_v5_without_fts5() {
         let mut conn = Connection::open_in_memory().unwrap();
         configure_connection(&conn).unwrap();
         run_migrations(&mut conn).unwrap();
 
         let version = read_existing_schema_version(&conn).unwrap();
         assert_eq!(version, Some(CURRENT_SCHEMA_VERSION));
-        assert_eq!(CURRENT_SCHEMA_VERSION, 4);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 5);
+
+        let cache_size: i64 = conn
+            .query_row("PRAGMA cache_size;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cache_size, -4000);
 
         let mut stmt = conn
             .prepare(
@@ -294,6 +314,7 @@ mod tests {
             "idx_card_anchors_anchor",
             "idx_nodes_card",
             "idx_nodes_parent",
+            "idx_nodes_parent_order",
             "idx_links_source",
             "idx_links_target",
         ] {
@@ -333,7 +354,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(count, 4);
+        assert_eq!(count, 5);
 
         conn.execute(
             "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (99, 12345)",
@@ -354,8 +375,21 @@ mod tests {
         assert!(matches!(err_neg, StorageError::InvalidSchemaVersion(-1)));
     }
 
+    fn assert_v5_composite_indexes_present(conn: &Connection) {
+        for index_name in ["idx_anchors_doc_page", "idx_nodes_parent_order"] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![index_name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "missing expected composite index {index_name}");
+        }
+    }
+
     #[test]
-    fn upgrades_v1_database_to_v4_idempotently() {
+    fn upgrades_v1_database_to_v5_idempotently() {
         let mut conn = Connection::open_in_memory().unwrap();
         configure_connection(&conn).unwrap();
         conn.execute_batch(
@@ -370,20 +404,21 @@ mod tests {
         .unwrap();
 
         run_migrations(&mut conn).unwrap();
-        assert_eq!(read_existing_schema_version(&conn).unwrap(), Some(4));
+        assert_eq!(read_existing_schema_version(&conn).unwrap(), Some(5));
+        assert_v5_composite_indexes_present(&conn);
 
-        // Running migrations again on an already-v4 DB is a no-op.
+        // Running migrations again on an already-v5 DB is a no-op.
         run_migrations(&mut conn).unwrap();
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(count, 4);
+        assert_eq!(count, 5);
     }
 
     #[test]
-    fn upgrades_v2_database_to_v4_idempotently() {
+    fn upgrades_v2_database_to_v5_idempotently() {
         let mut conn = Connection::open_in_memory().unwrap();
         configure_connection(&conn).unwrap();
         conn.execute_batch(
@@ -404,7 +439,8 @@ mod tests {
         .unwrap();
 
         run_migrations(&mut conn).unwrap();
-        assert_eq!(read_existing_schema_version(&conn).unwrap(), Some(4));
+        assert_eq!(read_existing_schema_version(&conn).unwrap(), Some(5));
+        assert_v5_composite_indexes_present(&conn);
 
         run_migrations(&mut conn).unwrap();
         let count: i64 = conn
@@ -412,11 +448,11 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(count, 4);
+        assert_eq!(count, 5);
     }
 
     #[test]
-    fn upgrades_v3_database_to_v4_idempotently_and_backfills_format() {
+    fn upgrades_v3_database_to_v5_idempotently_and_backfills_format() {
         let mut conn = Connection::open_in_memory().unwrap();
         configure_connection(&conn).unwrap();
         conn.execute_batch(
@@ -459,7 +495,8 @@ mod tests {
         }
 
         run_migrations(&mut conn).unwrap();
-        assert_eq!(read_existing_schema_version(&conn).unwrap(), Some(4));
+        assert_eq!(read_existing_schema_version(&conn).unwrap(), Some(5));
+        assert_v5_composite_indexes_present(&conn);
 
         for (id, expected) in [
             ("doc-pdf", "Pdf"),
@@ -485,6 +522,44 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(count, 4);
+        assert_eq!(count, 5);
+    }
+
+    #[test]
+    fn upgrades_v4_database_to_v5_idempotently() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);",
+        )
+        .unwrap();
+        conn.execute_batch(SCHEMA_V1_SQL).unwrap();
+        conn.execute_batch(SCHEMA_V2_SQL).unwrap();
+        conn.execute_batch(SCHEMA_V3_SQL).unwrap();
+        conn.execute_batch(SCHEMA_V4_SQL).unwrap();
+        for (version, ts) in [(1_i64, 1000_i64), (2, 2000), (3, 3000), (4, 4000)] {
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![version, ts],
+            )
+            .unwrap();
+        }
+
+        run_migrations(&mut conn).unwrap();
+        assert_eq!(read_existing_schema_version(&conn).unwrap(), Some(5));
+        assert_v5_composite_indexes_present(&conn);
+
+        let cache_size: i64 = conn
+            .query_row("PRAGMA cache_size;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cache_size, -4000);
+
+        run_migrations(&mut conn).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 5);
     }
 }

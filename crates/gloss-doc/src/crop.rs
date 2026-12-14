@@ -14,6 +14,9 @@ use crate::error::DocError;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Default maximum width in pixels for mindmap region-card thumbnails decoded into VRAM.
+pub const MINDMAP_BLOB_MAX_WIDTH: u32 = 480;
+
 /// Raw cropped RGBA bitmap with deterministic `BLAKE3` content hash (no PNG encoding or disk I/O).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawCroppedRgba {
@@ -209,6 +212,40 @@ pub fn load_blob_rgba(blob_dir: &Path, hash: &str) -> Result<(u32, u32, Vec<u8>)
     Ok((decoded.width(), decoded.height(), decoded.into_raw()))
 }
 
+/// Loads `<blob_dir>/<hash>.png` and downsamples it proportionally using a triangle filter
+/// when its width exceeds `max_width` (e.g. [`MINDMAP_BLOB_MAX_WIDTH`] = 480 px).
+///
+/// Images whose width is already `<= max_width` (or when `max_width == 0`) are returned at
+/// their original dimensions without resampling.
+pub fn load_blob_rgba_downsampled(
+    blob_dir: &Path,
+    hash: &str,
+    max_width: u32,
+) -> Result<(u32, u32, Vec<u8>), DocError> {
+    validate_blob_hash(hash)?;
+
+    let blob_path = blob_dir.join(format!("{hash}.png"));
+    let bytes = fs::read(blob_path)?;
+    let decoded = image::load_from_memory_with_format(&bytes, ImageFormat::Png)?.to_rgba8();
+    let orig_w = decoded.width();
+    let orig_h = decoded.height();
+
+    if max_width > 0 && orig_w > max_width {
+        let new_h = ((f64::from(orig_h) * (f64::from(max_width) / f64::from(orig_w)))
+            .round()
+            .max(1.0)) as u32;
+        let resized = image::imageops::resize(
+            &decoded,
+            max_width,
+            new_h,
+            image::imageops::FilterType::Triangle,
+        );
+        Ok((resized.width(), resized.height(), resized.into_raw()))
+    } else {
+        Ok((orig_w, orig_h, decoded.into_raw()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +361,39 @@ mod tests {
         assert!(
             encode_and_persist_png_fast(&raw.rgba, raw.width, raw.height, "../bad", &dir).is_err()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_blob_rgba_downsampled_caps_width_at_480px_preserving_aspect_ratio() {
+        let dir = temp_test_dir("downsample-480");
+        assert_eq!(MINDMAP_BLOB_MAX_WIDTH, 480);
+
+        // 1. Wide 1920x960 (2:1) image -> downsampled to 480x240
+        let wide_w = 1920u32;
+        let wide_h = 960u32;
+        let wide_rgba = vec![128u8; (wide_w * wide_h * 4) as usize];
+        let wide_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        encode_and_persist_png_fast(&wide_rgba, wide_w, wide_h, wide_hash, &dir).unwrap();
+
+        let (dw, dh, drgba) =
+            load_blob_rgba_downsampled(&dir, wide_hash, MINDMAP_BLOB_MAX_WIDTH).unwrap();
+        assert_eq!(dw, 480);
+        assert_eq!(dh, 240);
+        assert_eq!(drgba.len(), (480 * 240 * 4) as usize);
+
+        // 2. Small 200x100 image -> returned untouched without upscaling
+        let small_w = 200u32;
+        let small_h = 100u32;
+        let small_rgba = vec![200u8; (small_w * small_h * 4) as usize];
+        let small_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        encode_and_persist_png_fast(&small_rgba, small_w, small_h, small_hash, &dir).unwrap();
+
+        let (sw, sh, srgba) =
+            load_blob_rgba_downsampled(&dir, small_hash, MINDMAP_BLOB_MAX_WIDTH).unwrap();
+        assert_eq!((sw, sh), (200, 100));
+        assert_eq!(srgba.len(), (200 * 100 * 4) as usize);
 
         let _ = fs::remove_dir_all(&dir);
     }

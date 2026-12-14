@@ -40,8 +40,9 @@ pub use view_model::{
     UiViewModel, WorkspaceFocusPane, WorkspaceLayoutMode, ANCHOR_PULSE_DURATION_SECS,
     DEFAULT_PAGE_SIZE_PT, DEFAULT_SPLIT_RATIO, DIVIDER_DEBOUNCE_MS, DIVIDER_HIT_WIDTH_PT,
     KEY_PREFIX_TIMEOUT_MS, MAX_SPLIT_RATIO, MIN_READER_PAGE_WIDTH_PT, MIN_SPLIT_RATIO,
-    PAGE_VERTICAL_GAP_PT, READER_BOTTOM_PADDING_PT, READER_HORIZONTAL_MARGIN_PT,
-    SPLIT_ANIM_DURATION_MS, VIEWPORT_CLAMP_MARGIN,
+    PAGE_VERTICAL_GAP_PT, PASS2_HIRES_SETTLE_MS, READER_BOTTOM_PADDING_PT,
+    READER_HORIZONTAL_MARGIN_PT, SPLIT_ANIM_DURATION_MS, SUBTILE_ZOOM_THRESHOLD,
+    VIEWPORT_CLAMP_MARGIN,
 };
 
 /// Projects `vm` onto the root `egui::Context` and collects user intents for this frame.
@@ -1040,10 +1041,7 @@ mod tests {
         let mut populated_page_tex = std::collections::HashMap::new();
         populated_page_tex.insert(
             0,
-            PageTextureView {
-                texture_id: egui::TextureId::User(1),
-                size_px: [520, 720],
-            },
+            PageTextureView::new(egui::TextureId::User(1), [520, 720]),
         );
         let populated_page_sizes = [[595.0, 842.0]; 5];
 
@@ -1058,10 +1056,7 @@ mod tests {
             active_doc_page_sizes_pt: &populated_page_sizes,
             fit_to_width: true,
             zoom: 1.0,
-            active_page_texture: Some(PageTextureView {
-                texture_id: egui::TextureId::User(1),
-                size_px: [520, 720],
-            }),
+            active_page_texture: Some(PageTextureView::new(egui::TextureId::User(1), [520, 720])),
             active_page_textures: &populated_page_tex,
             region_preview: Some(RegionPreview {
                 blob_hash: "blobhash_001",

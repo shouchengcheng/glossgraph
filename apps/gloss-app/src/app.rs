@@ -1,12 +1,12 @@
 //! `eframe` + `wgpu` desktop application shell wrapping [`AppController`] and `gloss-ui`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
-use gloss_core::{AnchorPayload, CardId, DocumentId};
+use gloss_core::{AnchorPayload, CardId, DocumentId, NormRect};
 use gloss_ui::{
     apply_theme, install_cjk_fallback_fonts, render_workspace_ui, CardRegionTexture,
     PageTextureView, RegionPreview, TextShaper, UiIntent, UiLocalState,
@@ -14,6 +14,17 @@ use gloss_ui::{
 
 use crate::app_config::{save_app_config, AppConfig};
 use crate::controller::{AppController, AppError};
+
+/// Hard GPU VRAM budget (`16 MB`) for decoded mindmap region-excerpt card textures.
+pub const MINDMAP_TEX_VRAM_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+
+struct CachedBlobTexture {
+    handle: egui::TextureHandle,
+    #[allow(dead_code)]
+    size_px: [u32; 2],
+    bytes: usize,
+    last_used_seq: u64,
+}
 
 enum DialogOutcome {
     OpenVaultFolder(Option<PathBuf>),
@@ -28,8 +39,9 @@ pub struct GlossDesktopApp {
     config_dir: Option<PathBuf>,
     local: UiLocalState,
     shaper: TextShaper,
-    page_textures: HashMap<(DocumentId, u32), (u32, egui::TextureHandle)>,
-    blob_tex_cache: HashMap<String, egui::TextureHandle>,
+    page_textures: HashMap<(DocumentId, u32), (u32, Option<NormRect>, egui::TextureHandle)>,
+    blob_tex_cache: HashMap<String, CachedBlobTexture>,
+    blob_lru_seq: u64,
     card_region_tex_cache: HashMap<CardId, (String, egui::TextureHandle)>,
     dialog_tx: Sender<DialogOutcome>,
     dialog_rx: Receiver<DialogOutcome>,
@@ -84,6 +96,7 @@ impl GlossDesktopApp {
             shaper,
             page_textures: HashMap::new(),
             blob_tex_cache: HashMap::new(),
+            blob_lru_seq: 0,
             card_region_tex_cache: HashMap::new(),
             dialog_tx,
             dialog_rx,
@@ -100,6 +113,12 @@ impl GlossDesktopApp {
     /// Returns mutable access to the underlying [`AppController`].
     pub fn controller_mut(&mut self) -> &mut AppController {
         &mut self.controller
+    }
+
+    /// Returns the total GPU VRAM bytes currently occupied by cached mindmap region textures.
+    #[must_use]
+    pub fn mindmap_tex_bytes(&self) -> usize {
+        self.blob_tex_cache.values().map(|entry| entry.bytes).sum()
     }
 
     /// Switches the active workspace to `new_vault_dir`, flushing current storage, clearing GPU
@@ -297,20 +316,16 @@ impl GlossDesktopApp {
                 let handle = ctx.load_texture(tex_name, image, egui::TextureOptions::LINEAR);
                 self.page_textures.insert(
                     (pending.doc_id, pending.page_idx),
-                    (pending.zoom_thousandths, handle),
+                    (pending.zoom_thousandths, pending.sub_rect, handle),
                 );
             }
         }
 
-        // Keep GPU page texture cache strictly bounded around the active visible window.
+        // Keep GPU page texture cache strictly bounded to a 3-page sliding window (`active ± 1`).
         if let Some(active_doc_id) = self.controller.active_doc_id {
             let active_page = self.controller.active_page_idx;
-            let (mut keep_min, mut keep_max) =
-                (active_page.saturating_sub(2), active_page.saturating_add(2));
-            if let Some((win_min, win_max)) = self.controller.desired_render_page_bounds() {
-                keep_min = keep_min.min(win_min.saturating_sub(1));
-                keep_max = keep_max.max(win_max.saturating_add(1));
-            }
+            let keep_min = active_page.saturating_sub(1);
+            let keep_max = active_page.saturating_add(1);
             self.page_textures.retain(|&(doc_id, page_idx), _| {
                 doc_id == active_doc_id && page_idx >= keep_min && page_idx <= keep_max
             });
@@ -318,29 +333,51 @@ impl GlossDesktopApp {
             self.page_textures.clear();
         }
 
+        let mut uploaded_blobs = false;
         for pending in self.controller.take_pending_region_textures() {
             let tex_name = format!("gloss_region_{}", pending.blob_hash);
             let width = pending.width;
             let height = pending.height;
             let rgba = pending.rgba;
-            self.blob_tex_cache
-                .entry(pending.blob_hash)
-                .or_insert_with(|| {
-                    let t_tex = std::time::Instant::now();
-                    let image = egui::ColorImage::from_rgba_unmultiplied(
-                        [width as usize, height as usize],
-                        &rgba,
-                    );
-                    let handle = ctx.load_texture(tex_name, image, egui::TextureOptions::LINEAR);
-                    tracing::debug!(
-                        target: "gloss_app::perf",
-                        tex_upload_us = t_tex.elapsed().as_micros(),
-                        width,
-                        height,
-                        "uploaded raw RGBA region texture directly to GPU"
-                    );
-                    handle
-                });
+            if !self.blob_tex_cache.contains_key(&pending.blob_hash) {
+                let t_tex = std::time::Instant::now();
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [width as usize, height as usize],
+                    &rgba,
+                );
+                let handle = ctx.load_texture(tex_name, image, egui::TextureOptions::LINEAR);
+                let bytes = (width as usize)
+                    .saturating_mul(height as usize)
+                    .saturating_mul(4);
+                self.blob_lru_seq = self.blob_lru_seq.wrapping_add(1);
+                let seq = self.blob_lru_seq;
+                self.blob_tex_cache.insert(
+                    pending.blob_hash,
+                    CachedBlobTexture {
+                        handle,
+                        size_px: [width, height],
+                        bytes,
+                        last_used_seq: seq,
+                    },
+                );
+                uploaded_blobs = true;
+                tracing::debug!(
+                    target: "gloss_app::perf",
+                    tex_upload_us = t_tex.elapsed().as_micros(),
+                    width,
+                    height,
+                    "uploaded raw RGBA region texture directly to GPU"
+                );
+            }
+        }
+
+        if uploaded_blobs {
+            tracing::info!(
+                target: "gloss_app::perf",
+                mindmap_tex_bytes = self.mindmap_tex_bytes(),
+                pdf_cache_bytes = self.controller.docs.cache_bytes(),
+                "texture memory budget"
+            );
         }
 
         let snapshot = self.controller.state.snapshot();
@@ -362,9 +399,9 @@ impl GlossDesktopApp {
                         .get(&card_id)
                         .is_some_and(|(cached_hash, _)| cached_hash == hash);
                     if !already_matches {
-                        if let Some(handle) = self.blob_tex_cache.get(hash) {
+                        if let Some(entry) = self.blob_tex_cache.get(hash) {
                             self.card_region_tex_cache
-                                .insert(card_id, (hash.to_owned(), handle.clone()));
+                                .insert(card_id, (hash.to_owned(), entry.handle.clone()));
                         } else {
                             self.card_region_tex_cache.remove(&card_id);
                         }
@@ -374,6 +411,82 @@ impl GlossDesktopApp {
                     self.card_region_tex_cache.remove(&card_id);
                 }
             }
+        }
+    }
+
+    /// Immediately releases GPU textures for off-screen mindmap cards and enforces the hard
+    /// [`MINDMAP_TEX_VRAM_BUDGET_BYTES`] (`16 MB`) LRU cap.
+    pub fn evict_offscreen_and_enforce_vram_budget(&mut self, visible_card_ids: &BTreeSet<CardId>) {
+        let active_hashes: HashSet<String> = {
+            let snapshot = self.controller.state.snapshot();
+            let mut hashes = HashSet::new();
+            for card_id in visible_card_ids
+                .iter()
+                .copied()
+                .chain(self.controller.selected_card_id)
+            {
+                let Some(card) = snapshot.cards.get(&card_id) else {
+                    continue;
+                };
+                for aid in card.all_anchor_ids() {
+                    if let Some(anchor) = snapshot.anchors.get(&aid) {
+                        if let AnchorPayload::Region {
+                            image_blob_hash, ..
+                        } = &anchor.payload
+                        {
+                            if !image_blob_hash.is_empty() {
+                                hashes.insert(image_blob_hash.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            hashes
+        };
+
+        for hash in &active_hashes {
+            if let Some(entry) = self.blob_tex_cache.get_mut(hash) {
+                self.blob_lru_seq = self.blob_lru_seq.wrapping_add(1);
+                entry.last_used_seq = self.blob_lru_seq;
+            }
+        }
+
+        let mut evicted_hashes: Vec<String> = self
+            .blob_tex_cache
+            .keys()
+            .filter(|hash| !active_hashes.contains(*hash))
+            .cloned()
+            .collect();
+
+        for hash in &evicted_hashes {
+            self.blob_tex_cache.remove(hash);
+            self.controller.decoded_blob_hashes.remove(hash);
+        }
+
+        while self.mindmap_tex_bytes() > MINDMAP_TEX_VRAM_BUDGET_BYTES {
+            let Some(victim_hash) = self
+                .blob_tex_cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_seq)
+                .map(|(hash, _)| hash.clone())
+            else {
+                break;
+            };
+            self.blob_tex_cache.remove(&victim_hash);
+            self.controller.decoded_blob_hashes.remove(&victim_hash);
+            evicted_hashes.push(victim_hash);
+        }
+
+        if !evicted_hashes.is_empty() {
+            self.card_region_tex_cache
+                .retain(|_, (hash, _)| self.blob_tex_cache.contains_key(hash));
+            tracing::info!(
+                target: "gloss_app::perf",
+                evicted_count = evicted_hashes.len(),
+                mindmap_tex_bytes = self.mindmap_tex_bytes(),
+                pdf_cache_bytes = self.controller.docs.cache_bytes(),
+                "texture memory budget"
+            );
         }
     }
 
@@ -394,6 +507,7 @@ impl GlossDesktopApp {
                 });
             if !still_referenced {
                 self.blob_tex_cache.remove(hash);
+                self.controller.decoded_blob_hashes.remove(hash);
             }
         }
     }
@@ -405,7 +519,6 @@ impl eframe::App for GlossDesktopApp {
 
         self.poll_dialog_results();
         let _bg_changed = self.controller.poll_background_events();
-        self.controller.request_all_card_region_previews();
         self.upload_pending_textures(&ctx);
 
         let active_page_textures: HashMap<u32, PageTextureView> = self
@@ -414,12 +527,16 @@ impl eframe::App for GlossDesktopApp {
             .map(|active_doc_id| {
                 self.page_textures
                     .iter()
-                    .filter_map(|(&(doc_id, page_idx), (_, handle))| {
+                    .filter_map(|(&(doc_id, page_idx), (_, sub_rect, handle))| {
                         if doc_id == active_doc_id {
                             let size = handle.resolution();
                             Some((
                                 page_idx,
-                                PageTextureView::new(handle.id(), [size[0] as u32, size[1] as u32]),
+                                PageTextureView::with_sub_rect(
+                                    handle.id(),
+                                    [size[0] as u32, size[1] as u32],
+                                    *sub_rect,
+                                ),
                             ))
                         } else {
                             None
@@ -528,6 +645,11 @@ impl eframe::App for GlossDesktopApp {
             }
         }
 
+        let visible_cards = self.local.visible_mindmap_card_ids.clone();
+        self.evict_offscreen_and_enforce_vram_budget(&visible_cards);
+        self.controller
+            .queue_missing_card_region_blobs(&visible_cards);
+
         if self.local.split_anim.is_some() {
             ctx.request_repaint();
         } else if self.controller.has_pending_background_work()
@@ -590,6 +712,8 @@ mod tests {
             width: 4,
             height: 4,
             rgba: std::sync::Arc::from(vec![255u8; 4 * 4 * 4]),
+            pass: gloss_doc::RenderPass::HiResPass2,
+            sub_rect: None,
         });
         ctrl.pending_region_textures
             .push(crate::controller::PendingRegionTexture {
@@ -676,6 +800,112 @@ mod tests {
             1,
             "Cmd/Ctrl+Z must undo exactly once, not double-undo"
         );
+
+        app.on_exit();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn mindmap_vram_eviction_enforces_16mb_budget_and_releases_offscreen_textures() {
+        use gloss_core::{Command, DocumentFingerprint, DocumentFormat};
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "gloss-app-vram-budget-{}-{}",
+            std::process::id(),
+            DocumentId::new()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = GlossDesktopApp::new(&cc, &temp_dir).unwrap();
+
+        let doc_id = DocumentId::new();
+        app.controller_mut()
+            .dispatch_command(Command::RegisterDocument {
+                doc_id: Some(doc_id),
+                title: "VRAM Test".to_owned(),
+                file_path: temp_dir.join("vram.pdf").to_string_lossy().into_owned(),
+                relative_path: None,
+                format: DocumentFormat::Pdf,
+                page_count: 1,
+                fingerprint: DocumentFingerprint {
+                    file_size: 1024,
+                    head_tail_blake3: "vram-test-fp".to_owned(),
+                },
+                now_ms: 1,
+            })
+            .unwrap();
+
+        // Create 6 region-excerpt cards each backed by a ~4 MB RGBA texture (1024x1024x4 = 4 MB).
+        // Total = 24 MB > 16 MB hard budget.
+        let mut card_ids = Vec::new();
+        let mut hashes = Vec::new();
+        for idx in 0..6u32 {
+            let hash = format!("{idx:064x}");
+            app.controller_mut()
+                .dispatch_command(Command::CreateRegionExcerpt {
+                    doc_id,
+                    page_idx: 0,
+                    norm_rect: NormRect::new(0.1, 0.1, 0.2, 0.2).unwrap(),
+                    image_blob_hash: hash.clone(),
+                    caption: format!("Region {idx}"),
+                    note_markdown: String::new(),
+                    mindmap: None,
+                    now_ms: 10 + i64::from(idx),
+                })
+                .unwrap();
+            let card_id = app.controller().selected_card_id.unwrap();
+            card_ids.push(card_id);
+            hashes.push(hash.clone());
+            app.controller_mut()
+                .decoded_blob_hashes
+                .insert(hash.clone());
+            app.controller_mut().pending_region_textures.push(
+                crate::controller::PendingRegionTexture {
+                    blob_hash: hash,
+                    width: 1024,
+                    height: 1024,
+                    rgba: std::sync::Arc::from(vec![64u8; 1024 * 1024 * 4]),
+                },
+            );
+        }
+        // Clear selected_card_id so eviction strictly follows visible_card_ids.
+        app.controller_mut().selected_card_id = None;
+
+        // Upload all 6 textures (~24 MB total).
+        app.upload_pending_textures(&ctx);
+        assert_eq!(app.blob_tex_cache.len(), 6);
+        assert_eq!(app.mindmap_tex_bytes(), 6 * 4 * 1024 * 1024);
+
+        // 1. All 6 visible -> LRU eviction enforces strict <= 16 MB VRAM cap (at most 4 textures).
+        let all_visible: BTreeSet<CardId> = card_ids.iter().copied().collect();
+        app.evict_offscreen_and_enforce_vram_budget(&all_visible);
+        assert!(
+            app.mindmap_tex_bytes() <= MINDMAP_TEX_VRAM_BUDGET_BYTES,
+            "mindmap VRAM {} must be <= {} bytes",
+            app.mindmap_tex_bytes(),
+            MINDMAP_TEX_VRAM_BUDGET_BYTES
+        );
+        assert_eq!(app.blob_tex_cache.len(), 4);
+        assert_eq!(app.controller().decoded_blob_hashes.len(), 4);
+
+        // 2. Pan away so only 1 card remains visible -> off-screen textures are released immediately.
+        let remaining_hash = app.blob_tex_cache.keys().next().unwrap().clone();
+        let remaining_idx = hashes.iter().position(|h| h == &remaining_hash).unwrap();
+        let mut single_visible = BTreeSet::new();
+        single_visible.insert(card_ids[remaining_idx]);
+        app.evict_offscreen_and_enforce_vram_budget(&single_visible);
+        assert_eq!(app.blob_tex_cache.len(), 1);
+        assert!(app.blob_tex_cache.contains_key(&remaining_hash));
+        assert_eq!(app.mindmap_tex_bytes(), 4 * 1024 * 1024);
+
+        // 3. Pan completely off-screen (empty visible set) -> 0 bytes resident, decoded_blob_hashes cleared.
+        app.evict_offscreen_and_enforce_vram_budget(&BTreeSet::new());
+        assert_eq!(app.blob_tex_cache.len(), 0);
+        assert_eq!(app.card_region_tex_cache.len(), 0);
+        assert_eq!(app.mindmap_tex_bytes(), 0);
+        assert!(app.controller().decoded_blob_hashes.is_empty());
 
         app.on_exit();
         let _ = std::fs::remove_dir_all(&temp_dir);

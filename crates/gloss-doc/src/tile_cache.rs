@@ -1,12 +1,20 @@
 //! Byte-budgeted LRU tile cache enforcing a hard memory quota on rendered RGBA page bitmaps.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gloss_core::DocumentId;
 use lru::LruCache;
 
-/// Default hard memory ceiling for cached rendered PDF tiles (256 MB).
-pub const DEFAULT_TILE_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Default hard memory ceiling for cached rendered PDF tiles (24 MB).
+pub const DEFAULT_TILE_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+
+/// Default sliding window size (current page ± 1 = 3 pages) retained per active document.
+pub const DEFAULT_SLIDING_WINDOW_PAGES: u32 = 3;
+
+/// Default maximum number of reusable RGBA scratch buffers held by [`ScratchPool`].
+pub const DEFAULT_SCRATCH_POOL_CAPACITY: usize = 4;
+
+const MAX_POOLED_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
 /// Cache lookup key identifying a rendered page tile at a specific quantized zoom level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -146,6 +154,39 @@ impl TileCache {
         self.invalidate_doc(doc_id);
     }
 
+    /// Enforces a 3-page sliding window around `center_page` for `doc_id`, evicting any cached
+    /// tiles belonging to `doc_id` whose `page_idx` lies outside
+    /// `[center_page.saturating_sub(1), center_page.saturating_add(1)]`.
+    pub fn retain_page_window(&mut self, doc_id: DocumentId, center_page: u32) {
+        let half_window = DEFAULT_SLIDING_WINDOW_PAGES / 2;
+        let min_page = center_page.saturating_sub(half_window);
+        let max_page = center_page.saturating_add(half_window);
+        let mut freed = 0usize;
+        self.lru.retain(|key, tile| {
+            if key.doc_id == doc_id && (key.page_idx < min_page || key.page_idx > max_page) {
+                freed = freed.saturating_add(tile.byte_len());
+                false
+            } else {
+                true
+            }
+        });
+        self.current_bytes = self.current_bytes.saturating_sub(freed);
+    }
+
+    /// Evicts all cached tiles belonging to documents other than `active_doc_id`.
+    pub fn evict_other_documents(&mut self, active_doc_id: DocumentId) {
+        let mut freed = 0usize;
+        self.lru.retain(|key, tile| {
+            if key.doc_id != active_doc_id {
+                freed = freed.saturating_add(tile.byte_len());
+                false
+            } else {
+                true
+            }
+        });
+        self.current_bytes = self.current_bytes.saturating_sub(freed);
+    }
+
     /// Clears all entries from the cache.
     pub fn clear(&mut self) {
         self.lru.clear();
@@ -174,6 +215,87 @@ impl TileCache {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.lru.is_empty()
+    }
+}
+
+/// Lightweight reusable pool of temporary RGBA `Vec<u8>` buffers to reduce allocator churn
+/// and heap fragmentation during rapid page rasterization and cropping.
+#[derive(Debug)]
+pub struct ScratchPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+    max_buffers: usize,
+}
+
+impl Default for ScratchPool {
+    fn default() -> Self {
+        Self::new(DEFAULT_SCRATCH_POOL_CAPACITY)
+    }
+}
+
+impl ScratchPool {
+    /// Creates a new scratch pool retaining at most `max_buffers` cleared `Vec<u8>` buffers.
+    #[must_use]
+    pub fn new(max_buffers: usize) -> Self {
+        Self {
+            buffers: Mutex::new(Vec::with_capacity(max_buffers)),
+            max_buffers,
+        }
+    }
+
+    /// Checks out a cleared `Vec<u8>` with at least `min_capacity` bytes reserved.
+    #[must_use]
+    pub fn checkout(&self, min_capacity: usize) -> Vec<u8> {
+        let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        let chosen = guard
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.capacity() >= min_capacity)
+            .min_by_key(|(_, b)| b.capacity())
+            .map(|(idx, _)| idx)
+            .or_else(|| {
+                guard
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, b)| b.capacity())
+                    .map(|(idx, _)| idx)
+            });
+
+        if let Some(idx) = chosen {
+            let mut buf = guard.swap_remove(idx);
+            buf.clear();
+            if buf.capacity() < min_capacity {
+                buf.reserve(min_capacity - buf.capacity());
+            }
+            buf
+        } else {
+            Vec::with_capacity(min_capacity)
+        }
+    }
+
+    /// Returns a buffer to the pool for reuse if the pool is below capacity and the buffer is
+    /// within the safety size bound (`<= 16 MB`).
+    pub fn checkin(&self, mut buf: Vec<u8>) {
+        buf.clear();
+        if buf.capacity() == 0 || buf.capacity() > MAX_POOLED_BUFFER_BYTES || self.max_buffers == 0
+        {
+            return;
+        }
+        let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < self.max_buffers {
+            guard.push(buf);
+        }
+    }
+
+    /// Returns the number of buffers currently pooled and ready for reuse.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Returns `true` if no buffers are currently pooled.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -318,5 +440,90 @@ mod tests {
         assert!(cache.get(&k_high).is_some());
         assert!(cache.get(&k_other_page).is_some());
         assert!(cache.get(&k_other_doc).is_some());
+    }
+
+    #[test]
+    fn tile_cache_enforces_24mb_budget_and_3_page_sliding_window() {
+        assert_eq!(DEFAULT_TILE_CACHE_MAX_BYTES, 24 * 1024 * 1024);
+        assert_eq!(DEFAULT_SLIDING_WINDOW_PAGES, 3);
+
+        let mut cache = TileCache::with_default_limit();
+        assert_eq!(cache.max_bytes(), 24 * 1024 * 1024);
+
+        let doc_a = DocumentId::new();
+        let doc_b = DocumentId::new();
+
+        // Insert 7 pages of 4 MB each (= 28 MB > 24 MB): LRU budget must cap at <= 24 MB.
+        let tile_4mb = 4 * 1024 * 1024;
+        for page_idx in 0..7u32 {
+            let key = TileKey {
+                doc_id: doc_a,
+                page_idx,
+                zoom_thousandths: 1000,
+            };
+            assert!(cache.insert(key, make_tile(tile_4mb, page_idx as u8)));
+            assert!(
+                cache.current_bytes() <= DEFAULT_TILE_CACHE_MAX_BYTES,
+                "cache bytes {} exceeded 24MB hard limit",
+                cache.current_bytes()
+            );
+        }
+        assert_eq!(cache.current_bytes(), 24 * 1024 * 1024);
+        assert_eq!(cache.len(), 6);
+        assert!(cache
+            .get(&TileKey {
+                doc_id: doc_a,
+                page_idx: 0,
+                zoom_thousandths: 1000
+            })
+            .is_none());
+
+        // Enforce 3-page sliding window centered on page 4 -> retains only pages [3, 4, 5].
+        cache.retain_page_window(doc_a, 4);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.current_bytes(), 3 * tile_4mb);
+        for page_idx in 0..7u32 {
+            let key = TileKey {
+                doc_id: doc_a,
+                page_idx,
+                zoom_thousandths: 1000,
+            };
+            if (3..=5).contains(&page_idx) {
+                assert!(
+                    cache.get(&key).is_some(),
+                    "page {page_idx} must remain in window [3..=5]"
+                );
+            } else {
+                assert!(
+                    cache.get(&key).is_none(),
+                    "page {page_idx} must be evicted outside window [3..=5]"
+                );
+            }
+        }
+
+        // Insert a tile for doc_b, then evict_other_documents(doc_b) drops doc_a tiles.
+        let key_b = TileKey {
+            doc_id: doc_b,
+            page_idx: 0,
+            zoom_thousandths: 1000,
+        };
+        assert!(cache.insert(key_b, make_tile(1024, 7)));
+        cache.evict_other_documents(doc_b);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.current_bytes(), 1024);
+        assert!(cache.get(&key_b).is_some());
+
+        // ScratchPool reuses buffers up to cap 4.
+        let pool = ScratchPool::default();
+        assert!(pool.is_empty());
+        for _ in 0..6 {
+            let buf = Vec::with_capacity(4096);
+            pool.checkin(buf);
+        }
+        assert_eq!(pool.len(), DEFAULT_SCRATCH_POOL_CAPACITY);
+        let reused = pool.checkout(2048);
+        assert!(reused.capacity() >= 4096);
+        assert!(reused.is_empty());
+        assert_eq!(pool.len(), DEFAULT_SCRATCH_POOL_CAPACITY - 1);
     }
 }

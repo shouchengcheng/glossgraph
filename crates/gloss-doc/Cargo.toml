@@ -12,6 +12,8 @@ crossbeam-channel = { workspace = true }
 hayro = { workspace = true }
 image = { workspace = true }
 lru = { workspace = true }
+memmap2 = { workspace = true }
 pulldown-cmark = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 zip = { workspace = true }

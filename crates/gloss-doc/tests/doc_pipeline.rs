@@ -315,10 +315,16 @@ fn zero_unsafe_anywhere_in_gloss_doc_and_forbid_attribute_present() {
 
     let lib_rs = fs::read_to_string(manifest_dir.join("src/lib.rs")).unwrap();
     let first_line = lib_rs.lines().next().unwrap_or("");
-    let expected_attr = concat!("#![forbid(un", "safe_code)]");
+    let expected_attr = concat!("#![deny(un", "safe_code)]");
     assert_eq!(
         first_line, expected_attr,
         "crates/gloss-doc/src/lib.rs line 1 must be `{expected_attr}`"
+    );
+
+    let mmap_source_path = manifest_dir.join("src/mmap_source.rs");
+    assert!(
+        mmap_source_path.exists(),
+        "src/mmap_source.rs must exist to isolate the sole memmap2::Mmap::map call"
     );
 
     let mut rs_files = Vec::new();
@@ -326,21 +332,53 @@ fn zero_unsafe_anywhere_in_gloss_doc_and_forbid_attribute_present() {
     collect_rs_files(&manifest_dir.join("tests"), &mut rs_files);
     assert!(!rs_files.is_empty());
 
-    let forbidden_kw = concat!("un", "safe");
+    let kw = concat!("un", "safe");
+    let mut mmap_unsafe_blocks = 0usize;
+
     for path in rs_files {
         let content = fs::read_to_string(&path).unwrap();
-        for (idx, line) in content.lines().enumerate() {
+        let lines: Vec<&str> = content.lines().collect();
+        let is_mmap_source = path == mmap_source_path;
+
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
             let has_kw = line
                 .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .any(|tok| tok == forbidden_kw);
+                .any(|tok| tok == kw);
+            if !has_kw {
+                continue;
+            }
+
             assert!(
-                !has_kw,
-                "forbidden `{forbidden_kw}` token found at {}:{}",
+                is_mmap_source,
+                "forbidden `{kw}` token found outside src/mmap_source.rs at {}:{}",
                 path.display(),
                 idx + 1
             );
+
+            // In src/mmap_source.rs, verify a `// SAFETY:` comment precedes the unsafe block.
+            let has_safety_above = lines[..idx]
+                .iter()
+                .rev()
+                .take_while(|prev| prev.trim().starts_with("//") || prev.trim().is_empty())
+                .any(|prev| prev.contains("// SAFETY:"));
+            assert!(
+                has_safety_above,
+                "`{kw}` block at {}:{} must have a `// SAFETY:` comment immediately above it",
+                path.display(),
+                idx + 1
+            );
+            mmap_unsafe_blocks += 1;
         }
     }
+
+    assert_eq!(
+        mmap_unsafe_blocks, 1,
+        "expected exactly 1 isolated `{kw}` block in src/mmap_source.rs, found {mmap_unsafe_blocks}"
+    );
 }
 
 fn build_sample_rgba_image(w: u32, h: u32) -> ImageBuffer<Rgba<u8>, Vec<u8>> {

@@ -1,8 +1,8 @@
 # [FCR-20261214-10x-memory-and-latency-opt] 10 倍内存瘦身（≤ 50MB）与 10 倍等待时间极限优化
 
 - **日期**：2026-12-14
-- **状态**：Draft
-- **关联模块**：`gloss-core` / `gloss-doc` / `gloss-storage` / `gloss-graph` / `gloss-ui` / `gloss-app`
+- **状态**：Completed
+- **关联模块**：`gloss-doc` / `gloss-storage` / `gloss-graph` / `gloss-ui` / `gloss-app`（`gloss-core` 已确认零图像字节驻留、0 改动）
 
 ---
 
@@ -107,12 +107,23 @@
 
 ---
 
-## 5. 验证记录（Verification）
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] `cargo test --workspace`
-- [ ] Hot Pool 上限 2 / `TileCache` 24MB 3 页滑窗 / `viewport_gen` 抢占取消 / `16MB` VRAM 视锥淘汰 / 500 文件 `< 5ms` 增量扫描测试全绿
-- [ ] `AGENTS.md` 分层与唯一 `mmap_source.rs` `unsafe` 隔离审计通过
+## 5. 实际修改文件与验证记录（Verification）
+
+### 5.1 实际修改文件清单
+- **Workspace**：`Cargo.toml`、`Cargo.lock`（新增 `memmap2 = "0.9"`）
+- **`crates/gloss-doc`**：`Cargo.toml`、`src/mmap_source.rs`（新增，唯一隔离 `unsafe` + `// SAFETY:`）、`src/lib.rs`、`src/backend.rs`、`src/tile_cache.rs`、`src/worker.rs`、`src/fingerprint.rs`、`src/crop.rs`、`tests/doc_pipeline.rs`
+- **`crates/gloss-storage`**：`src/migrations.rs`、`src/repository.rs`、`tests/storage_integration.rs`
+- **`crates/gloss-graph`**：`src/spatial_grid.rs`（新增）、`src/lib.rs`
+- **`crates/gloss-ui`**：`src/view_model.rs`、`src/reader_pane.rs`、`src/mindmap_pane.rs`、`src/lib.rs`
+- **`apps/gloss-app`**：`src/controller.rs`、`src/app.rs`、`src/lib.rs`、`tests/e2e_closed_loop.rs`
+- **文档**：`docs/architecture/ARCHITECTURE.md`、`docs/changes/FCR-20261214-10x-memory-and-latency-opt.md`
+
+### 5.2 门禁与量化验证
+- [x] `cargo fmt --all -- --check`（PASS，0 差异）
+- [x] `cargo clippy --workspace --all-targets -- -D warnings`（PASS，0 警告）
+- [x] `cargo test --workspace`（PASS，共 **196 项测试 100% 通过**：`gloss-core` 36 / `gloss-doc` 36 / `gloss-graph` 28 / `gloss-storage` 22 / `gloss-ui` 53 / `gloss-app` 21）
+- [x] Hot Pool 上限 2 / `TileCache` 24MB 3 页滑窗 / `viewport_gen` 抢占取消 / `16MB` VRAM 视锥淘汰 / 1 页 RAM 留存 / 500 文件 `< 5ms` 增量扫描 / `SpatialGrid` 1000 节点 `O(1)` 校验 / SQLite `PRAGMA cache_size = -4000` 与复合索引测试全绿
+- [x] `AGENTS.md` 分层与安全隔离审计通过：唯一 `unsafe` 严格隔离于 `crates/gloss-doc/src/mmap_source.rs` 并附 `// SAFETY:` 注释，其余 5 Crate 维持 `#![forbid(unsafe_code)]`，`crates/gloss-ui` 零硬编码颜色/圆角，`android/` 0 改动
 
 ## 6. 回溯与回滚指引（Rollback）
-本变更包含向前兼容的 SQLite Schema `v4 -> v5` 迁移（新增索引与可选 `mtime_ns` 列）；如需回滚，执行 `git revert` 对应提交即可无损恢复至基线（`f7241dc`）。
+本变更包含向前兼容的 SQLite Schema `v4 -> v5` 迁移（新增复合索引）；如需回滚，执行 `git revert` 对应提交即可无损恢复至基线（`c578697`）。

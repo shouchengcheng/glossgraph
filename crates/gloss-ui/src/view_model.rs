@@ -38,6 +38,12 @@ pub const SPLIT_ANIM_DURATION_MS: u64 = 220;
 /// Timeout duration (in milliseconds) before an incomplete Emacs key prefix auto-cancels.
 pub const KEY_PREFIX_TIMEOUT_MS: u64 = 2000;
 
+/// Settle duration (in milliseconds) after reader viewport changes before dispatching Pass 2 HiRes.
+pub const PASS2_HIRES_SETTLE_MS: u64 = 60;
+
+/// Zoom threshold above which reader pages request localized viewport sub-tile rasterization.
+pub const SUBTILE_ZOOM_THRESHOLD: f32 = 1.5;
+
 /// Workspace tri-state layout mode between split view and single-pane focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkspaceLayoutMode {
@@ -466,19 +472,35 @@ pub enum ReaderToolMode {
 }
 
 /// Read-only GPU texture metadata for the active PDF page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PageTextureView {
     pub texture_id: egui::TextureId,
     pub size_px: [u32; 2],
+    pub sub_rect: Option<NormRect>,
 }
 
 impl PageTextureView {
-    /// Creates a [`PageTextureView`] from an egui texture ID and pixel dimensions.
+    /// Creates a [`PageTextureView`] covering the full page from an egui texture ID and pixel dimensions.
     #[must_use]
     pub const fn new(texture_id: egui::TextureId, size_px: [u32; 2]) -> Self {
         Self {
             texture_id,
             size_px,
+            sub_rect: None,
+        }
+    }
+
+    /// Creates a [`PageTextureView`] covering an optional normalized page sub-rectangle.
+    #[must_use]
+    pub const fn with_sub_rect(
+        texture_id: egui::TextureId,
+        size_px: [u32; 2],
+        sub_rect: Option<NormRect>,
+    ) -> Self {
+        Self {
+            texture_id,
+            size_px,
+            sub_rect,
         }
     }
 }
@@ -633,6 +655,8 @@ pub enum UiIntent {
     SyncVisiblePages {
         active_page_idx: u32,
         render_pages: Vec<(u32, f32)>,
+        hires_ready: bool,
+        sub_rects: Vec<(u32, NormRect)>,
     },
     CropRegionExcerpt {
         doc_id: DocumentId,
@@ -897,6 +921,11 @@ pub struct UiLocalState {
     pub divider_render_pending: bool,
     pub selected_anchor_id: Option<AnchorId>,
     pub reader_pointer_down_pos: Option<egui::Pos2>,
+    pub reader_last_viewport_change_at: Option<Instant>,
+    pub reader_last_scroll_y: f32,
+    pub reader_hires_dispatched: bool,
+    pub mindmap_spatial_grid: gloss_graph::SpatialGrid,
+    pub visible_mindmap_card_ids: BTreeSet<CardId>,
 }
 
 /// Deduplication signature `(doc_id, center_page, [(page_idx, quantized_scale)])` for visible-page sync.
@@ -988,6 +1017,11 @@ impl Default for UiLocalState {
             divider_render_pending: false,
             selected_anchor_id: None,
             reader_pointer_down_pos: None,
+            reader_last_viewport_change_at: None,
+            reader_last_scroll_y: 0.0,
+            reader_hires_dispatched: false,
+            mindmap_spatial_grid: gloss_graph::SpatialGrid::default(),
+            visible_mindmap_card_ids: BTreeSet::new(),
         }
     }
 }

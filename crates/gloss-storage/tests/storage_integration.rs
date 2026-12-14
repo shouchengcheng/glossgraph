@@ -59,13 +59,27 @@ fn temp_file_db_configures_wal_foreign_keys_and_creates_parent_dirs() {
     let engine = StorageEngine::open(&db_path).unwrap();
     assert_eq!(engine.journal_mode().unwrap(), "wal");
     assert!(engine.foreign_keys_enabled().unwrap());
+    assert_eq!(engine.cache_size_kib().unwrap(), -4000);
     assert_eq!(engine.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 4);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 5);
+
+    let inspect_conn = rusqlite::Connection::open(&db_path).unwrap();
+    for index_name in ["idx_anchors_doc_page", "idx_nodes_parent_order"] {
+        let exists: i64 = inspect_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                rusqlite::params![index_name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1, "missing expected composite index {index_name}");
+    }
 
     let mem = StorageEngine::open_in_memory().unwrap();
     assert_eq!(mem.journal_mode().unwrap(), "memory");
     assert!(mem.foreign_keys_enabled().unwrap());
-    assert_eq!(mem.schema_version().unwrap(), 4);
+    assert_eq!(mem.cache_size_kib().unwrap(), -4000);
+    assert_eq!(mem.schema_version().unwrap(), 5);
 }
 
 #[test]
@@ -110,7 +124,7 @@ fn reopening_existing_db_preserves_data_and_idempotent_migrations() {
     let reopened = StorageEngine::open(&db_path).unwrap();
     assert_eq!(reopened.journal_mode().unwrap(), "wal");
     assert!(reopened.foreign_keys_enabled().unwrap());
-    assert_eq!(reopened.schema_version().unwrap(), 4);
+    assert_eq!(reopened.schema_version().unwrap(), 5);
 
     let loaded = reopened.load_snapshot().unwrap();
     assert_eq!(&loaded, state.snapshot());
@@ -967,9 +981,9 @@ fn upgrades_v1_sqlite_file_on_disk_to_v2_preserving_all_rows() {
         .unwrap();
     }
 
-    // Open with StorageEngine: should seamlessly migrate v1 -> v2 -> v3 -> v4 in place.
+    // Open with StorageEngine: should seamlessly migrate v1 -> v2 -> v3 -> v4 -> v5 in place.
     let engine = StorageEngine::open(&db_path).unwrap();
-    assert_eq!(engine.schema_version().unwrap(), 4);
+    assert_eq!(engine.schema_version().unwrap(), 5);
     assert_eq!(engine.journal_mode().unwrap(), "wal");
     assert!(engine.foreign_keys_enabled().unwrap());
 
@@ -1005,9 +1019,9 @@ fn upgrades_v1_sqlite_file_on_disk_to_v2_preserving_all_rows() {
 
     drop(engine);
 
-    // Reopening the upgraded v4 DB is idempotent.
+    // Reopening the upgraded v5 DB is idempotent.
     let reopened = StorageEngine::open(&db_path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 4);
+    assert_eq!(reopened.schema_version().unwrap(), 5);
     assert_eq!(reopened.load_snapshot().unwrap(), snap);
 }
 
@@ -1800,9 +1814,9 @@ fn upgrades_v2_sqlite_file_on_disk_to_v3_backfilling_seq_no_and_custom_title() {
         .unwrap();
     }
 
-    // Reopen with StorageEngine -> migrates v2 -> v3 -> v4 in place.
+    // Reopen with StorageEngine -> migrates v2 -> v3 -> v4 -> v5 in place.
     let mut engine = StorageEngine::open(&db_path).unwrap();
-    assert_eq!(engine.schema_version().unwrap(), 4);
+    assert_eq!(engine.schema_version().unwrap(), 5);
 
     let snap = engine.load_snapshot().unwrap();
     assert_eq!(snap.next_card_seq_no, 3);
@@ -1826,7 +1840,7 @@ fn upgrades_v2_sqlite_file_on_disk_to_v3_backfilling_seq_no_and_custom_title() {
     drop(engine);
 
     let mut reopened = StorageEngine::open(&db_path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 4);
+    assert_eq!(reopened.schema_version().unwrap(), 5);
     let reloaded_snap = reopened.load_snapshot().unwrap();
     assert_eq!(reloaded_snap.cards.len(), 1);
     assert!(!reloaded_snap.cards.contains_key(&card2_id));
@@ -2247,9 +2261,9 @@ fn upgrades_v3_sqlite_file_on_disk_to_v4_preserving_and_backfilling_format() {
         .unwrap();
     }
 
-    // Open with StorageEngine: should seamlessly migrate v3 -> v4 and backfill format from file_path.
+    // Open with StorageEngine: should seamlessly migrate v3 -> v4 -> v5 and backfill format from file_path.
     let mut engine = StorageEngine::open(&db_path).unwrap();
-    assert_eq!(engine.schema_version().unwrap(), 4);
+    assert_eq!(engine.schema_version().unwrap(), 5);
     assert_eq!(engine.journal_mode().unwrap(), "wal");
     assert!(engine.foreign_keys_enabled().unwrap());
 
@@ -2312,7 +2326,7 @@ fn upgrades_v3_sqlite_file_on_disk_to_v4_preserving_and_backfilling_format() {
 
     // Reopen to verify idempotency and exact persistence of all 5 DocumentFormat variants.
     let reopened = StorageEngine::open(&db_path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 4);
+    assert_eq!(reopened.schema_version().unwrap(), 5);
     let reloaded = reopened.load_snapshot().unwrap();
     assert_eq!(&reloaded, state.snapshot());
     for (doc_id, expected_format) in registered_ids {

@@ -1095,8 +1095,10 @@ dependencies = [
  "hayro",
  "image",
  "lru",
+ "memmap2",
  "pulldown-cmark",
  "thiserror 2.0.21",
+ "tracing",
  "zip",
 ]
 
