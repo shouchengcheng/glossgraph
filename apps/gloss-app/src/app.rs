@@ -18,6 +18,18 @@ use crate::controller::{AppController, AppError};
 /// Hard GPU VRAM budget (`16 MB`) for decoded mindmap region-excerpt card textures.
 pub const MINDMAP_TEX_VRAM_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
+/// Hard GPU VRAM budget (`48 MB`) for cached PDF page textures.
+pub const PDF_PAGE_TEX_VRAM_BUDGET_BYTES: usize = 48 * 1024 * 1024;
+
+struct CachedPageTexture {
+    #[allow(dead_code)]
+    zoom_thousandths: u32,
+    sub_rect: Option<NormRect>,
+    handle: egui::TextureHandle,
+    bytes: usize,
+    last_used_seq: u64,
+}
+
 struct CachedBlobTexture {
     handle: egui::TextureHandle,
     #[allow(dead_code)]
@@ -36,10 +48,12 @@ enum DialogOutcome {
 /// and non-blocking native file dialogs.
 pub struct GlossDesktopApp {
     controller: AppController,
+    egui_ctx: egui::Context,
     config_dir: Option<PathBuf>,
     local: UiLocalState,
     shaper: TextShaper,
-    page_textures: HashMap<(DocumentId, u32), (u32, Option<NormRect>, egui::TextureHandle)>,
+    page_textures: HashMap<(DocumentId, u32), CachedPageTexture>,
+    page_tex_lru_seq: u64,
     blob_tex_cache: HashMap<String, CachedBlobTexture>,
     blob_lru_seq: u64,
     card_region_tex_cache: HashMap<CardId, (String, egui::TextureHandle)>,
@@ -87,14 +101,19 @@ impl GlossDesktopApp {
         apply_theme(&cc.egui_ctx);
         let _ = install_cjk_fallback_fonts(&cc.egui_ctx, &mut shaper);
 
+        let wake_ctx = cc.egui_ctx.clone();
+        controller.set_wake_callback(std::sync::Arc::new(move || wake_ctx.request_repaint()));
+
         let (dialog_tx, dialog_rx) = mpsc::channel();
 
         Self {
             controller,
+            egui_ctx: cc.egui_ctx.clone(),
             config_dir,
             local: UiLocalState::new(),
             shaper,
             page_textures: HashMap::new(),
+            page_tex_lru_seq: 0,
             blob_tex_cache: HashMap::new(),
             blob_lru_seq: 0,
             card_region_tex_cache: HashMap::new(),
@@ -113,6 +132,12 @@ impl GlossDesktopApp {
     /// Returns mutable access to the underlying [`AppController`].
     pub fn controller_mut(&mut self) -> &mut AppController {
         &mut self.controller
+    }
+
+    /// Returns the total GPU VRAM bytes currently occupied by cached PDF page textures.
+    #[must_use]
+    pub fn page_tex_bytes(&self) -> usize {
+        self.page_textures.values().map(|entry| entry.bytes).sum()
     }
 
     /// Returns the total GPU VRAM bytes currently occupied by cached mindmap region textures.
@@ -139,6 +164,10 @@ impl GlossDesktopApp {
                         });
                 }
 
+                let wake_ctx = self.egui_ctx.clone();
+                next_controller
+                    .set_wake_callback(std::sync::Arc::new(move || wake_ctx.request_repaint()));
+
                 let name = next_controller
                     .vault_dir_name()
                     .unwrap_or("工作文件夹")
@@ -147,6 +176,7 @@ impl GlossDesktopApp {
 
                 self.controller = next_controller;
                 self.page_textures.clear();
+                self.page_tex_lru_seq = 0;
                 self.blob_tex_cache.clear();
                 self.card_region_tex_cache.clear();
                 self.local = UiLocalState::new();
@@ -314,24 +344,25 @@ impl GlossDesktopApp {
                     pending.doc_id, pending.page_idx, pending.zoom_thousandths
                 );
                 let handle = ctx.load_texture(tex_name, image, egui::TextureOptions::LINEAR);
+                let bytes = (pending.width as usize)
+                    .saturating_mul(pending.height as usize)
+                    .saturating_mul(4);
+                self.page_tex_lru_seq = self.page_tex_lru_seq.wrapping_add(1);
+                let seq = self.page_tex_lru_seq;
                 self.page_textures.insert(
                     (pending.doc_id, pending.page_idx),
-                    (pending.zoom_thousandths, pending.sub_rect, handle),
+                    CachedPageTexture {
+                        zoom_thousandths: pending.zoom_thousandths,
+                        sub_rect: pending.sub_rect,
+                        handle,
+                        bytes,
+                        last_used_seq: seq,
+                    },
                 );
             }
         }
 
-        // Keep GPU page texture cache strictly bounded to a 3-page sliding window (`active ± 1`).
-        if let Some(active_doc_id) = self.controller.active_doc_id {
-            let active_page = self.controller.active_page_idx;
-            let keep_min = active_page.saturating_sub(1);
-            let keep_max = active_page.saturating_add(1);
-            self.page_textures.retain(|&(doc_id, page_idx), _| {
-                doc_id == active_doc_id && page_idx >= keep_min && page_idx <= keep_max
-            });
-        } else {
-            self.page_textures.clear();
-        }
+        self.evict_page_textures_within_budget();
 
         let mut uploaded_blobs = false;
         for pending in self.controller.take_pending_region_textures() {
@@ -411,6 +442,79 @@ impl GlossDesktopApp {
                     self.card_region_tex_cache.remove(&card_id);
                 }
             }
+        }
+    }
+
+    /// Enforces the [`PDF_PAGE_TEX_VRAM_BUDGET_BYTES`] (`48 MB`) Pin-Visible GPU LRU cap and
+    /// notifies [`AppController::on_page_texture_evicted`] for every evicted page so revisit
+    /// scheduling never deadlocks.
+    pub fn evict_page_textures_within_budget(&mut self) {
+        let Some(active_doc_id) = self.controller.active_doc_id else {
+            let all_keys: Vec<(DocumentId, u32)> = self.page_textures.keys().copied().collect();
+            for (doc_id, page_idx) in all_keys {
+                self.page_textures.remove(&(doc_id, page_idx));
+                self.controller.on_page_texture_evicted(doc_id, page_idx);
+            }
+            return;
+        };
+
+        let raw_vis = self.controller.visible_page_range();
+        let vis_min = raw_vis.0.min(raw_vis.1);
+        let vis_max = raw_vis.0.max(raw_vis.1);
+        let raw_win = self.controller.window_page_range();
+        let win_min = raw_win.0.min(raw_win.1);
+        let win_max = raw_win.0.max(raw_win.1);
+
+        for (&(d, p), entry) in &mut self.page_textures {
+            if d == active_doc_id && p >= vis_min && p <= vis_max {
+                self.page_tex_lru_seq = self.page_tex_lru_seq.wrapping_add(1);
+                entry.last_used_seq = self.page_tex_lru_seq;
+            }
+        }
+
+        let other_doc_keys: Vec<(DocumentId, u32)> = self
+            .page_textures
+            .keys()
+            .copied()
+            .filter(|&(d, _)| d != active_doc_id)
+            .collect();
+        for (doc_id, page_idx) in other_doc_keys {
+            self.page_textures.remove(&(doc_id, page_idx));
+            self.controller.on_page_texture_evicted(doc_id, page_idx);
+        }
+
+        while self.page_tex_bytes() > PDF_PAGE_TEX_VRAM_BUDGET_BYTES {
+            let victim = self
+                .page_textures
+                .iter()
+                .filter(|(&(d, p), _)| !(d == active_doc_id && p >= vis_min && p <= vis_max))
+                .max_by_key(|(&(_d, p), entry)| {
+                    let outside_window = p < win_min || p > win_max;
+                    if outside_window {
+                        (1u8, 0u32, std::cmp::Reverse(entry.last_used_seq), p)
+                    } else {
+                        let dist_from_vis = if p < vis_min {
+                            vis_min - p
+                        } else {
+                            p.saturating_sub(vis_max)
+                        };
+                        (
+                            0u8,
+                            dist_from_vis,
+                            std::cmp::Reverse(entry.last_used_seq),
+                            p,
+                        )
+                    }
+                })
+                .map(|(&key, _)| key);
+
+            let Some(victim_key) = victim else {
+                // Only pinned visible pages remain; never self-evict visible pages.
+                break;
+            };
+            self.page_textures.remove(&victim_key);
+            self.controller
+                .on_page_texture_evicted(victim_key.0, victim_key.1);
         }
     }
 
@@ -527,15 +631,15 @@ impl eframe::App for GlossDesktopApp {
             .map(|active_doc_id| {
                 self.page_textures
                     .iter()
-                    .filter_map(|(&(doc_id, page_idx), (_, sub_rect, handle))| {
+                    .filter_map(|(&(doc_id, page_idx), cached)| {
                         if doc_id == active_doc_id {
-                            let size = handle.resolution();
+                            let size = cached.handle.resolution();
                             Some((
                                 page_idx,
                                 PageTextureView::with_sub_rect(
-                                    handle.id(),
+                                    cached.handle.id(),
                                     [size[0] as u32, size[1] as u32],
-                                    *sub_rect,
+                                    cached.sub_rect,
                                 ),
                             ))
                         } else {
@@ -906,6 +1010,230 @@ mod tests {
         assert_eq!(app.card_region_tex_cache.len(), 0);
         assert_eq!(app.mindmap_tex_bytes(), 0);
         assert!(app.controller().decoded_blob_hashes.is_empty());
+
+        app.on_exit();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn page_textures_48mb_lru_pins_visible_pages_and_syncs_eviction_to_controller() {
+        use gloss_doc::{create_minimal_test_pdf, RenderPass};
+        use gloss_ui::{PageRenderPlanItem, ReaderRenderPriority};
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "gloss-app-page-vram-48mb-{}-{}",
+            std::process::id(),
+            DocumentId::new()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let data_dir = temp_dir.join("data");
+        let pdf_path = temp_dir.join("ten_pages.pdf");
+        let labels: Vec<String> = (1..=10).map(|i| format!("Page {i}")).collect();
+        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        std::fs::write(&pdf_path, create_minimal_test_pdf(&label_refs)).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = GlossDesktopApp::new(&cc, &data_dir).unwrap();
+
+        app.controller_mut().open_pdf_path(&pdf_path);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = app.controller_mut().poll_background_events();
+            if app.controller().state.snapshot().documents.len() == 1
+                && app.controller().pending_page_texture.is_some()
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let doc_id = app.controller().active_doc_id.unwrap();
+        app.controller_mut().pending_page_texture.take();
+        app.controller_mut().pending_page_textures.clear();
+
+        // Render real pages 0..=7 across two SyncVisiblePages passes so `rendered_page_scales`
+        // tracks all 8 pages genuinely.
+        let plan_low: Vec<PageRenderPlanItem> = (0..=4)
+            .map(|p| PageRenderPlanItem {
+                page_idx: p,
+                scale: 1.0,
+                priority: ReaderRenderPriority::P0Visible,
+                want_hires: true,
+            })
+            .collect();
+        app.controller_mut()
+            .handle_intent(UiIntent::SyncVisiblePages {
+                active_page_idx: 2,
+                visible_range: (0, 4),
+                window_range: (0, 4),
+                render_pages: (0..=4).map(|p| (p, 1.0)).collect(),
+                render_plan: plan_low,
+                hires_ready: true,
+                sub_rects: Vec::new(),
+            });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = app.controller_mut().poll_background_events();
+            if !app.controller().has_pending_background_work()
+                && (0..=4).all(|p| app.controller().has_rendered_page_record(doc_id, p))
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let plan_high: Vec<PageRenderPlanItem> = (4..=9)
+            .map(|p| PageRenderPlanItem {
+                page_idx: p,
+                scale: 1.0,
+                priority: if p == 5 || p == 6 {
+                    ReaderRenderPriority::P0Visible
+                } else {
+                    ReaderRenderPriority::P1NearPrefetch
+                },
+                want_hires: true,
+            })
+            .collect();
+        app.controller_mut()
+            .handle_intent(UiIntent::SyncVisiblePages {
+                active_page_idx: 5,
+                visible_range: (5, 6),
+                window_range: (4, 9),
+                render_pages: (4..=9).map(|p| (p, 1.0)).collect(),
+                render_plan: plan_high,
+                hires_ready: true,
+                sub_rects: Vec::new(),
+            });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = app.controller_mut().poll_background_events();
+            if !app.controller().has_pending_background_work()
+                && (4..=7).all(|p| app.controller().has_rendered_page_record(doc_id, p))
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        app.controller_mut().pending_page_texture.take();
+        app.controller_mut().pending_page_textures.clear();
+
+        // Inject 8 page textures of 8 MB each (2048x1024x4 = 8 MB -> 64 MB total > 48 MB).
+        // Visible range is (5, 6), window range is (4, 9), so pages 0..=3 are outside window.
+        let big_rgba: std::sync::Arc<[u8]> = std::sync::Arc::from(vec![200u8; 2048 * 1024 * 4]);
+        for p in 0..=7u32 {
+            app.controller_mut().pending_page_textures.push(
+                crate::controller::PendingTextureUpdate {
+                    doc_id,
+                    page_idx: p,
+                    zoom_thousandths: 1000,
+                    width: 2048,
+                    height: 1024,
+                    rgba: std::sync::Arc::clone(&big_rgba),
+                    pass: RenderPass::HiResPass2,
+                    sub_rect: None,
+                },
+            );
+        }
+        app.upload_pending_textures(&ctx);
+
+        assert!(
+            app.page_tex_bytes() <= PDF_PAGE_TEX_VRAM_BUDGET_BYTES,
+            "page texture VRAM {} must be <= {}",
+            app.page_tex_bytes(),
+            PDF_PAGE_TEX_VRAM_BUDGET_BYTES
+        );
+        // Visible pages 5 and 6 MUST remain pinned.
+        assert!(app.page_textures.contains_key(&(doc_id, 5)));
+        assert!(app.page_textures.contains_key(&(doc_id, 6)));
+        assert!(app.controller().has_rendered_page_record(doc_id, 5));
+        assert!(app.controller().has_rendered_page_record(doc_id, 6));
+
+        // At least 2 outside-window pages (0, 1) must be evicted AND synchronized with controller.
+        let evicted_pages: Vec<u32> = (0..=7u32)
+            .filter(|&p| !app.page_textures.contains_key(&(doc_id, p)))
+            .collect();
+        assert_eq!(evicted_pages, vec![0, 1]);
+        for p in &evicted_pages {
+            assert!(
+                !app.controller().has_rendered_page_record(doc_id, *p),
+                "evicted page {p} must be cleared from controller.rendered_page_scales"
+            );
+        }
+
+        // Revisiting evicted page 0 must re-submit and complete rendering cleanly (zero deadlock).
+        app.controller_mut()
+            .handle_intent(UiIntent::SyncVisiblePages {
+                active_page_idx: 0,
+                visible_range: (0, 0),
+                window_range: (0, 2),
+                render_pages: vec![(0, 1.0)],
+                render_plan: vec![PageRenderPlanItem {
+                    page_idx: 0,
+                    scale: 1.0,
+                    priority: ReaderRenderPriority::P0Visible,
+                    want_hires: true,
+                }],
+                hires_ready: true,
+                sub_rects: Vec::new(),
+            });
+        assert!(app.controller().inflight_page_renders_len() > 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = app.controller_mut().poll_background_events();
+            if !app.controller().has_pending_background_work()
+                && app.controller().has_rendered_page_record(doc_id, 0)
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Extreme Pin-Visible test: even if ONLY pinned visible pages exist and exceed 48 MB
+        // (7 visible pages * 8 MB = 56 MB > 48 MB), visible pages MUST NEVER self-evict.
+        let vis_7_plan: Vec<PageRenderPlanItem> = (0..=6)
+            .map(|p| PageRenderPlanItem {
+                page_idx: p,
+                scale: 1.0,
+                priority: ReaderRenderPriority::P0Visible,
+                want_hires: true,
+            })
+            .collect();
+        app.controller_mut()
+            .handle_intent(UiIntent::SyncVisiblePages {
+                active_page_idx: 3,
+                visible_range: (0, 6),
+                window_range: (0, 6),
+                render_pages: (0..=6).map(|p| (p, 1.0)).collect(),
+                render_plan: vis_7_plan,
+                hires_ready: true,
+                sub_rects: Vec::new(),
+            });
+        app.controller_mut().pending_page_textures.clear();
+        for p in 0..=6u32 {
+            app.controller_mut().pending_page_textures.push(
+                crate::controller::PendingTextureUpdate {
+                    doc_id,
+                    page_idx: p,
+                    zoom_thousandths: 1000,
+                    width: 2048,
+                    height: 1024,
+                    rgba: std::sync::Arc::clone(&big_rgba),
+                    pass: RenderPass::HiResPass2,
+                    sub_rect: None,
+                },
+            );
+        }
+        app.upload_pending_textures(&ctx);
+        for p in 0..=6u32 {
+            assert!(
+                app.page_textures.contains_key(&(doc_id, p)),
+                "pinned visible page {p} must NEVER self-evict even when visible pages exceed 48 MB"
+            );
+        }
 
         app.on_exit();
         let _ = std::fs::remove_dir_all(&temp_dir);

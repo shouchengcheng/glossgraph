@@ -14,9 +14,9 @@ use gloss_core::{
     DocumentId, DomainEvent, MindMapInsertSpec, MindMapNodeId, NormRect, WorkspaceState,
 };
 use gloss_doc::{
-    compute_file_fingerprint, load_blob_rgba_downsampled, CancellationToken, DocError, DocRequest,
-    DocResponse, DocWorkerPool, ImportOutcome, PageMetrics, RenderPass, MINDMAP_BLOB_MAX_WIDTH,
-    PASS1_PREVIEW_SCALE,
+    compute_file_fingerprint, load_blob_rgba_downsampled, ActiveRenderWindow, CancellationToken,
+    DocError, DocRequest, DocResponse, DocWorkerPool, ImportOutcome, PageMetrics, RenderPass,
+    RenderPriority, MINDMAP_BLOB_MAX_WIDTH, PASS1_PREVIEW_SCALE, PREFETCH_P2_PREVIEW_SCALE,
 };
 use gloss_graph::{
     compute_forest_layout_with_sizes, suggest_child_position_with_sizes, ForestIndex, LayoutConfig,
@@ -24,8 +24,8 @@ use gloss_graph::{
 };
 use gloss_storage::{StorageEngine, StorageError, StorageWriterHandle, DEFAULT_DEBOUNCE_MS};
 use gloss_ui::{
-    compute_mindmap_node_total_size, CardRegionTexture, PageTextureView, RegionPreview, UiIntent,
-    UiViewModel,
+    compute_mindmap_node_total_size, CardRegionTexture, PageRenderPlanItem, PageTextureView,
+    ReaderRenderPriority, RegionPreview, UiIntent, UiViewModel,
 };
 
 /// Unified error type returned by [`AppController`] and [`crate::GlossDesktopApp`].
@@ -103,6 +103,27 @@ pub struct PendingRegionTexture {
     pub width: u32,
     pub height: u32,
     pub rgba: Arc<[u8]>,
+}
+
+const DOC_MIN_ZOOM: f32 = 0.1;
+
+#[derive(Debug, Clone)]
+struct InflightPageRender {
+    doc_id: DocumentId,
+    base_scale_t: u32,
+    zoom_thousandths: u32,
+    pass: RenderPass,
+    sub_rect: Option<NormRect>,
+    submit_vp_gen: u64,
+    cancel: CancellationToken,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RenderedPageRecord {
+    base_scale_t: u32,
+    zoom_thousandths: u32,
+    pass: RenderPass,
+    sub_rect: Option<NormRect>,
 }
 
 type BlobLoadResult = (String, Result<(u32, u32, Vec<u8>), String>);
@@ -196,11 +217,16 @@ pub struct AppController {
     pub doc_path_exists: HashMap<DocumentId, bool>,
     loaded_doc_ids: HashSet<DocumentId>,
     last_requested_render_key: Option<(DocumentId, u32, u32)>,
-    inflight_page_renders: HashMap<u32, (u32, RenderPass, Option<NormRect>, CancellationToken)>,
+    visible_page_range: (u32, u32),
+    window_page_range: (u32, u32),
+    desired_render_plan: Vec<PageRenderPlanItem>,
+    inflight_page_renders: HashMap<u32, InflightPageRender>,
     desired_render_pages: HashMap<u32, (u32, f32)>,
-    desired_render_hires: bool,
     desired_render_sub_rects: HashMap<u32, NormRect>,
-    rendered_page_scales: HashMap<(DocumentId, u32), (u32, RenderPass, Option<NormRect>)>,
+    rendered_page_scales: HashMap<(DocumentId, u32), RenderedPageRecord>,
+    page_render_errors: HashMap<(DocumentId, u32), String>,
+    active_page_errors: HashMap<u32, String>,
+    render_cancel_retries: HashMap<(DocumentId, u32), u8>,
     cached_page_rgba: HashMap<(DocumentId, u32), CachedPageRgba>,
     vault_file_meta_cache: HashMap<String, (u64, i64)>,
     doc_open_started_at: HashMap<DocumentId, Instant>,
@@ -323,11 +349,16 @@ impl AppController {
             doc_path_exists,
             loaded_doc_ids: HashSet::new(),
             last_requested_render_key: None,
+            visible_page_range: (0, 0),
+            window_page_range: (0, 0),
+            desired_render_plan: Vec::new(),
             inflight_page_renders: HashMap::new(),
             desired_render_pages: HashMap::new(),
-            desired_render_hires: true,
             desired_render_sub_rects: HashMap::new(),
             rendered_page_scales: HashMap::new(),
+            page_render_errors: HashMap::new(),
+            active_page_errors: HashMap::new(),
+            render_cancel_retries: HashMap::new(),
             cached_page_rgba: HashMap::new(),
             vault_file_meta_cache: HashMap::new(),
             doc_open_started_at: HashMap::new(),
@@ -356,6 +387,10 @@ impl AppController {
             controller.ensure_doc_in_tabs(first_doc.id);
             controller.active_doc_id = Some(first_doc.id);
             controller.active_page_idx = 0;
+            let max_page = first_doc.page_count.saturating_sub(1);
+            controller.visible_page_range = (0, 0);
+            controller.window_page_range = (0, 5u32.min(max_page));
+            controller.sync_active_render_window(first_doc.id);
             controller.ensure_doc_open(first_doc.id);
         }
 
@@ -372,6 +407,70 @@ impl AppController {
     #[must_use]
     pub fn vault_dir_path(&self) -> Option<&str> {
         self.vault_dir_path.as_deref()
+    }
+
+    /// Registers the UI repaint wake callback invoked whenever a background worker emits a response.
+    pub fn set_wake_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.docs.set_wake_callback(Some(cb));
+    }
+
+    /// Returns the inclusive `(visible_min, visible_max)` page range currently displayed.
+    #[must_use]
+    pub fn visible_page_range(&self) -> (u32, u32) {
+        self.visible_page_range
+    }
+
+    /// Returns the inclusive `(window_min, window_max)` lookahead render window for the active document.
+    #[must_use]
+    pub fn window_page_range(&self) -> (u32, u32) {
+        self.window_page_range
+    }
+
+    /// Returns the number of per-page render jobs currently tracked as in-flight.
+    #[must_use]
+    pub fn inflight_page_renders_len(&self) -> usize {
+        self.inflight_page_renders.len()
+    }
+
+    /// Returns per-page render errors for the currently active document.
+    #[must_use]
+    pub fn active_page_errors(&self) -> &HashMap<u32, String> {
+        &self.active_page_errors
+    }
+
+    /// Returns `true` when `(doc_id, page_idx)` currently has a cached rendered-page record.
+    #[must_use]
+    pub fn has_rendered_page_record(&self, doc_id: DocumentId, page_idx: u32) -> bool {
+        self.rendered_page_scales.contains_key(&(doc_id, page_idx))
+    }
+
+    /// Synchronizes GPU texture eviction back to controller state so revisiting an evicted page
+    /// cleanly re-submits rasterization without deadlocking on `rendered_page_scales`.
+    pub fn on_page_texture_evicted(&mut self, doc_id: DocumentId, page_idx: u32) {
+        self.rendered_page_scales.remove(&(doc_id, page_idx));
+        self.pending_page_textures
+            .retain(|t| !(t.doc_id == doc_id && t.page_idx == page_idx));
+        if self
+            .pending_page_texture
+            .as_ref()
+            .is_some_and(|t| t.doc_id == doc_id && t.page_idx == page_idx)
+        {
+            self.pending_page_texture = None;
+        }
+        if !(self.active_doc_id == Some(doc_id) && page_idx == self.active_page_idx) {
+            self.cached_page_rgba.remove(&(doc_id, page_idx));
+        }
+    }
+
+    fn sync_active_page_errors(&mut self) {
+        self.active_page_errors.clear();
+        if let Some(active_doc_id) = self.active_doc_id {
+            for (&(doc_id, page_idx), err) in &self.page_render_errors {
+                if doc_id == active_doc_id {
+                    self.active_page_errors.insert(page_idx, err.clone());
+                }
+            }
+        }
     }
 
     /// Returns the inclusive `(min_page, max_page)` bounds of the currently requested continuous-scroll window.
@@ -407,6 +506,20 @@ impl AppController {
             1.0
         };
         (clamped * 1000.0).round().max(1.0) as u32
+    }
+
+    fn expected_pass_zoom_thousandths(base_zoom: f32, pass: RenderPass) -> u32 {
+        let base = if base_zoom.is_finite() {
+            base_zoom
+        } else {
+            1.0
+        };
+        let effective = match pass {
+            RenderPass::PreviewPass1 => (base * PASS1_PREVIEW_SCALE).max(DOC_MIN_ZOOM),
+            RenderPass::PrefetchPreview => (base * PREFETCH_P2_PREVIEW_SCALE).max(DOC_MIN_ZOOM),
+            RenderPass::HiResPass2 => base.max(DOC_MIN_ZOOM),
+        };
+        Self::zoom_to_thousandths(effective)
     }
 
     /// Returns the clamped physical render scale used for background page rasterization.
@@ -479,6 +592,8 @@ impl AppController {
                     self.doc_page_metrics.remove(doc_id);
                     self.doc_page_sizes_pt.remove(doc_id);
                     self.rendered_page_scales.retain(|&(d, _), _| d != *doc_id);
+                    self.page_render_errors.retain(|&(d, _), _| d != *doc_id);
+                    self.render_cancel_retries.retain(|&(d, _), _| d != *doc_id);
                     self.cached_page_rgba.retain(|&(d, _), _| d != *doc_id);
                     self.loaded_doc_ids.remove(doc_id);
                     self.open_requested_doc_ids.remove(doc_id);
@@ -494,6 +609,8 @@ impl AppController {
                         .try_submit(DocRequest::CloseDocument { doc_id: *doc_id });
                     if self.active_doc_id == Some(*doc_id) {
                         active_doc_removed = true;
+                    } else {
+                        self.sync_active_page_errors();
                     }
                 }
                 DomainEvent::AnchorCreated(anchor) => {
@@ -539,11 +656,17 @@ impl AppController {
                     if self.active_doc_id != Some(*doc_id) {
                         self.cancel_all_page_renders();
                         self.desired_render_pages.clear();
+                        self.desired_render_plan.clear();
+                        self.desired_render_sub_rects.clear();
                         self.pending_page_textures.clear();
                         self.pending_page_texture = None;
                     }
                     self.active_doc_id = Some(*doc_id);
                     self.active_page_idx = *page_idx;
+                    self.visible_page_range = (*page_idx, *page_idx);
+                    self.window_page_range = (*page_idx, *page_idx);
+                    self.page_render_errors.remove(&(*doc_id, *page_idx));
+                    self.sync_active_page_errors();
                     self.focused_anchor_id = Some(*anchor_id);
                     self.scroll_to_target = Some((*page_idx, focus_rect.map(|r| r.y)));
                     if let Some(card) = self.state.card_for_anchor(*anchor_id) {
@@ -565,8 +688,12 @@ impl AppController {
         if active_doc_removed {
             self.cancel_all_page_renders();
             self.desired_render_pages.clear();
+            self.desired_render_plan.clear();
+            self.desired_render_sub_rects.clear();
             self.waiting_active_page_render = false;
             self.active_page_idx = 0;
+            self.visible_page_range = (0, 0);
+            self.window_page_range = (0, 0);
             self.focused_anchor_id = None;
             self.scroll_to_target = None;
             self.pending_page_texture = None;
@@ -577,9 +704,12 @@ impl AppController {
                 .copied()
                 .or_else(|| self.state.snapshot().documents.keys().next().copied());
             self.active_doc_id = next_doc_id;
+            self.sync_active_page_errors();
             if let Some(next_id) = next_doc_id {
                 self.ensure_doc_in_tabs(next_id);
                 self.request_active_page_render_or_open(next_id);
+            } else {
+                self.docs.set_active_render_window(None);
             }
         }
 
@@ -676,6 +806,10 @@ impl AppController {
                 if self.active_doc_id == Some(doc_id) {
                     self.cancel_all_page_renders();
                     self.desired_render_pages.clear();
+                    self.desired_render_plan.clear();
+                    self.desired_render_sub_rects.clear();
+                    self.visible_page_range = (0, 0);
+                    self.window_page_range = (0, 0);
                     self.waiting_active_page_render = false;
                 }
 
@@ -686,6 +820,8 @@ impl AppController {
                 self.doc_page_metrics.remove(&doc_id);
                 self.doc_page_sizes_pt.remove(&doc_id);
                 self.rendered_page_scales.retain(|&(d, _), _| d != doc_id);
+                self.page_render_errors.retain(|&(d, _), _| d != doc_id);
+                self.render_cancel_retries.retain(|&(d, _), _| d != doc_id);
                 self.cached_page_rgba.retain(|&(d, _), _| d != doc_id);
                 self.pending_page_textures.retain(|t| t.doc_id != doc_id);
                 if self
@@ -714,9 +850,14 @@ impl AppController {
                     self.focused_anchor_id = None;
                     self.scroll_to_target = None;
                     self.pending_page_texture = None;
+                    self.sync_active_page_errors();
                     if let Some(next_id) = next_doc_id {
                         self.request_active_page_render_or_open(next_id);
+                    } else {
+                        self.docs.set_active_render_window(None);
                     }
+                } else {
+                    self.sync_active_page_errors();
                 }
             }
             UiIntent::SetPage(page_idx) => {
@@ -733,6 +874,8 @@ impl AppController {
                 self.scroll_to_target = Some((clamped, None));
                 if self.active_page_idx != clamped {
                     self.active_page_idx = clamped;
+                    self.page_render_errors.remove(&(doc_id, clamped));
+                    self.sync_active_page_errors();
                     if let Some(aid) = self.focused_anchor_id {
                         let keep_focus = self
                             .state
@@ -763,6 +906,8 @@ impl AppController {
                     self.render_scale =
                         (self.effective_render_scale() * (clamped / prev_zoom)).clamp(0.25, 6.0);
                     if let Some(doc_id) = self.active_doc_id {
+                        self.page_render_errors.retain(|&(d, _), _| d != doc_id);
+                        self.sync_active_page_errors();
                         self.request_active_page_render_or_open(doc_id);
                     }
                 }
@@ -774,6 +919,8 @@ impl AppController {
                         self.render_scale = self.zoom.clamp(0.25, 6.0);
                     }
                     if let Some(doc_id) = self.active_doc_id {
+                        self.page_render_errors.retain(|&(d, _), _| d != doc_id);
+                        self.sync_active_page_errors();
                         self.request_active_page_render_or_open(doc_id);
                     }
                 }
@@ -794,17 +941,23 @@ impl AppController {
                 self.render_scale = clamped;
                 if needs_render {
                     if let Some(doc_id) = self.active_doc_id {
+                        self.page_render_errors.retain(|&(d, _), _| d != doc_id);
+                        self.sync_active_page_errors();
                         self.request_active_page_render_or_open(doc_id);
                     }
                 }
             }
             UiIntent::SyncVisiblePages {
                 active_page_idx,
+                visible_range,
+                window_range,
                 render_pages,
+                render_plan,
                 hires_ready,
                 sub_rects,
             } => {
                 let Some(doc_id) = self.active_doc_id else {
+                    self.docs.set_active_render_window(None);
                     return Ok(());
                 };
                 let Some(doc) = self.state.snapshot().documents.get(&doc_id) else {
@@ -813,73 +966,132 @@ impl AppController {
                 if doc.page_count == 0 {
                     return Ok(());
                 }
-                let clamped_active = active_page_idx.min(doc.page_count - 1);
+                let max_page = doc.page_count - 1;
+                let clamped_active = active_page_idx.min(max_page);
                 self.active_page_idx = clamped_active;
 
-                let mut next_desired: HashMap<u32, (u32, f32)> =
-                    HashMap::with_capacity(render_pages.len());
-                for (page_idx, raw_scale) in render_pages {
-                    if page_idx >= doc.page_count {
-                        continue;
-                    }
-                    let clamped_scale = if raw_scale.is_finite() {
-                        raw_scale.clamp(0.25, 6.0)
+                let vis_lo = visible_range.0.min(visible_range.1).min(max_page);
+                let vis_hi = visible_range.0.max(visible_range.1).min(max_page);
+                let win_lo = window_range.0.min(window_range.1).min(max_page).min(vis_lo);
+                let win_hi = window_range.0.max(window_range.1).min(max_page).max(vis_hi);
+                self.visible_page_range = (vis_lo, vis_hi);
+                self.window_page_range = (win_lo, win_hi);
+
+                let mut plan: Vec<PageRenderPlanItem> = if !render_plan.is_empty() {
+                    let mut filtered: Vec<PageRenderPlanItem> = render_plan
+                        .into_iter()
+                        .filter(|item| item.page_idx <= max_page)
+                        .collect();
+                    filtered.sort_by_key(|item| item.priority);
+                    filtered
+                } else {
+                    let mut synthesized: Vec<PageRenderPlanItem> = render_pages
+                        .iter()
+                        .filter(|&&(page_idx, _)| page_idx <= max_page)
+                        .map(|&(page_idx, scale)| PageRenderPlanItem {
+                            page_idx,
+                            scale,
+                            priority: if page_idx == clamped_active {
+                                ReaderRenderPriority::P0Visible
+                            } else {
+                                ReaderRenderPriority::P1NearPrefetch
+                            },
+                            want_hires: hires_ready,
+                        })
+                        .collect();
+                    synthesized.sort_by_key(|item| {
+                        (
+                            item.priority,
+                            item.page_idx.abs_diff(clamped_active),
+                            item.page_idx,
+                        )
+                    });
+                    synthesized
+                };
+
+                for item in &mut plan {
+                    item.scale = if item.scale.is_finite() {
+                        item.scale.clamp(0.25, 6.0)
                     } else {
                         1.0
                     };
-                    let scale_t = Self::zoom_to_thousandths(clamped_scale);
-                    next_desired.insert(page_idx, (scale_t, clamped_scale));
-                    if page_idx == clamped_active {
-                        self.render_scale = clamped_scale;
+                }
+
+                let mut next_desired: HashMap<u32, (u32, f32)> = HashMap::with_capacity(plan.len());
+                for item in &plan {
+                    let scale_t = Self::zoom_to_thousandths(item.scale);
+                    next_desired.insert(item.page_idx, (scale_t, item.scale));
+                    if item.page_idx == clamped_active {
+                        self.render_scale = item.scale;
                     }
                 }
+
                 let mut next_sub_rects: HashMap<u32, NormRect> =
                     HashMap::with_capacity(sub_rects.len());
                 for (page_idx, rect) in sub_rects {
-                    if page_idx < doc.page_count {
+                    if page_idx <= max_page {
                         next_sub_rects.insert(page_idx, rect);
                     }
                 }
                 self.desired_render_pages = next_desired;
-                self.desired_render_hires = hires_ready;
                 self.desired_render_sub_rects = next_sub_rects;
+                self.desired_render_plan = plan;
+                self.render_cancel_retries.retain(|&(d, _), _| d != doc_id);
 
-                let vp_gen = if !hires_ready {
-                    self.docs.bump_viewport_gen()
-                } else {
-                    self.docs.current_viewport_gen()
-                };
+                // Sync ActiveRenderWindow without bumping viewport_gen on scroll.
+                self.sync_active_render_window(doc_id);
+                let vp_gen = self.docs.current_viewport_gen();
 
-                // Cancel in-flight renders for pages outside the requested window or with stale pass/scale/sub_rect.
+                let desired_plan_map: HashMap<u32, PageRenderPlanItem> = self
+                    .desired_render_plan
+                    .iter()
+                    .map(|&item| (item.page_idx, item))
+                    .collect();
+
+                // Cancel ONLY stale/out-of-window/upgraded inflight renders; never cancel an
+                // equal-or-higher pass already in flight for the same base_scale_t and sub_rect.
                 let stale_pages: Vec<u32> = self
                     .inflight_page_renders
                     .iter()
-                    .filter(|(page_idx, (scale_t, pass, sub_rect, _))| {
-                        let Some(&(want_hires_t, want_hires_scale)) =
-                            self.desired_render_pages.get(page_idx)
-                        else {
+                    .filter(|&(&page_idx, entry)| {
+                        if entry.doc_id != doc_id || page_idx < win_lo || page_idx > win_hi {
+                            return true;
+                        }
+                        let Some(item) = desired_plan_map.get(&page_idx) else {
                             return true;
                         };
-                        if hires_ready {
-                            let want_sub = self.desired_render_sub_rects.get(page_idx).copied();
-                            *pass != RenderPass::HiResPass2
-                                || *scale_t != want_hires_t
-                                || *sub_rect != want_sub
+                        let hires_scale_t = Self::zoom_to_thousandths(item.scale);
+                        if entry.base_scale_t != hires_scale_t {
+                            return true;
+                        }
+                        let desired_sub_rect =
+                            self.desired_render_sub_rects.get(&page_idx).copied();
+                        let target_pass = if item.want_hires {
+                            RenderPass::HiResPass2
+                        } else if item.priority == ReaderRenderPriority::P2FarPrefetch {
+                            RenderPass::PrefetchPreview
                         } else {
-                            let pass1_t = Self::zoom_to_thousandths(
-                                (want_hires_scale * PASS1_PREVIEW_SCALE).max(0.25),
-                            );
-                            *pass != RenderPass::PreviewPass1
-                                || *scale_t != pass1_t
-                                || sub_rect.is_some()
+                            RenderPass::PreviewPass1
+                        };
+                        if target_pass == RenderPass::HiResPass2 {
+                            entry.sub_rect != desired_sub_rect
+                                || target_pass.quality_rank() > entry.pass.quality_rank()
+                        } else if entry.pass == RenderPass::HiResPass2 {
+                            entry.sub_rect != desired_sub_rect
+                        } else {
+                            entry.sub_rect.is_some()
+                                || target_pass.quality_rank() > entry.pass.quality_rank()
                         }
                     })
                     .map(|(&page_idx, _)| page_idx)
                     .collect();
                 for page_idx in stale_pages {
-                    if let Some((_, _, _, token)) = self.inflight_page_renders.remove(&page_idx) {
-                        token.cancel();
+                    if let Some(entry) = self.inflight_page_renders.remove(&page_idx) {
+                        entry.cancel.cancel();
                     }
+                }
+                if !self.inflight_page_renders.contains_key(&clamped_active) {
+                    self.waiting_active_page_render = false;
                 }
 
                 self.prune_cached_page_rgba();
@@ -1551,13 +1763,18 @@ impl AppController {
                         self.loaded_doc_ids.insert(existing_id);
                         self.doc_page_metrics.insert(existing_id, page_metrics);
                         self.doc_page_sizes_pt.insert(existing_id, page_sizes_pt);
+                        self.page_render_errors
+                            .retain(|&(d, _), _| d != existing_id);
                         if is_pending_import && self.active_doc_id != Some(existing_id) {
                             self.ensure_doc_in_tabs(existing_id);
                             self.cancel_all_page_renders();
                             self.desired_render_pages.clear();
+                            self.desired_render_plan.clear();
                             self.desired_render_sub_rects.clear();
                             self.active_doc_id = Some(existing_id);
                             self.active_page_idx = 0;
+                            self.visible_page_range = (0, 0);
+                            self.window_page_range = (0, 0);
                             self.focused_anchor_id = None;
                             self.scroll_to_target = None;
                             self.pending_page_texture = None;
@@ -1566,6 +1783,8 @@ impl AppController {
                             self.ensure_doc_in_tabs(existing_id);
                             self.active_doc_id = Some(existing_id);
                             self.active_page_idx = 0;
+                            self.visible_page_range = (0, 0);
+                            self.window_page_range = (0, 0);
                         }
                         if let Some(started_at) = self.pending_open_started_at.remove(&path) {
                             self.doc_open_started_at
@@ -1573,6 +1792,7 @@ impl AppController {
                                 .or_insert(started_at);
                         }
                         if self.active_doc_id == Some(existing_id) {
+                            self.sync_active_page_errors();
                             self.ensure_doc_in_tabs(existing_id);
                             let max_page = self
                                 .state
@@ -1581,7 +1801,8 @@ impl AppController {
                                 .get(&existing_id)
                                 .map_or(0, |d| d.page_count.saturating_sub(1));
                             self.active_page_idx = self.active_page_idx.min(max_page);
-                            if !self.desired_render_pages.is_empty() {
+                            if !self.desired_render_plan.is_empty() {
+                                self.sync_active_render_window(existing_id);
                                 let vp_gen = self.docs.current_viewport_gen();
                                 self.submit_desired_page_renders(existing_id, vp_gen);
                             } else {
@@ -1617,6 +1838,7 @@ impl AppController {
                                     self.loaded_doc_ids.insert(new_doc_id);
                                     self.doc_page_metrics.insert(new_doc_id, page_metrics);
                                     self.doc_page_sizes_pt.insert(new_doc_id, page_sizes_pt);
+                                    self.page_render_errors.retain(|&(d, _), _| d != new_doc_id);
                                     if is_pending_import
                                         || !was_vault_discovered
                                         || self.active_doc_id.is_none()
@@ -1624,9 +1846,13 @@ impl AppController {
                                         self.ensure_doc_in_tabs(new_doc_id);
                                         self.cancel_all_page_renders();
                                         self.desired_render_pages.clear();
+                                        self.desired_render_plan.clear();
                                         self.desired_render_sub_rects.clear();
                                         self.active_doc_id = Some(new_doc_id);
                                         self.active_page_idx = 0;
+                                        self.visible_page_range = (0, 0);
+                                        self.window_page_range = (0, 0);
+                                        self.sync_active_page_errors();
                                         self.focused_anchor_id = None;
                                         self.scroll_to_target = None;
                                         self.pending_page_texture = None;
@@ -1668,82 +1894,217 @@ impl AppController {
                             "document first paint"
                         );
                     }
-                    if self.active_doc_id == Some(doc_id) {
-                        let matches_inflight = self
-                            .inflight_page_renders
-                            .get(&page_idx)
-                            .is_some_and(|(t, p, sr, _)| {
-                                *t == zoom_thousandths && *p == pass && *sr == sub_rect
-                            });
-                        let matches_desired = self.desired_render_pages.get(&page_idx).is_some_and(
-                            |&(want_t, want_scale)| match pass {
-                                RenderPass::HiResPass2 => {
-                                    want_t == zoom_thousandths
-                                        && self.desired_render_sub_rects.get(&page_idx).copied()
-                                            == sub_rect
-                                }
-                                RenderPass::PreviewPass1 => {
-                                    Self::zoom_to_thousandths(
-                                        (want_scale * PASS1_PREVIEW_SCALE).max(0.25),
-                                    ) == zoom_thousandths
-                                        && sub_rect.is_none()
-                                }
-                            },
-                        );
-                        let matches_active = self.active_page_idx == page_idx
-                            && ((pass == RenderPass::HiResPass2
-                                && zoom_thousandths == self.render_scale_thousandths())
-                                || (pass == RenderPass::PreviewPass1
-                                    && zoom_thousandths
-                                        == Self::zoom_to_thousandths(
-                                            (self.effective_render_scale() * PASS1_PREVIEW_SCALE)
-                                                .max(0.25),
-                                        )));
 
-                        if matches_inflight {
-                            self.inflight_page_renders.remove(&page_idx);
+                    let mut matched_inflight_base_scale_t: Option<u32> = None;
+                    let matches_inflight =
+                        self.inflight_page_renders
+                            .get(&page_idx)
+                            .is_some_and(|entry| {
+                                entry.doc_id == doc_id
+                                    && entry.zoom_thousandths == zoom_thousandths
+                                    && entry.pass == pass
+                                    && entry.sub_rect == sub_rect
+                            });
+                    if matches_inflight {
+                        if let Some(entry) = self.inflight_page_renders.remove(&page_idx) {
+                            matched_inflight_base_scale_t = Some(entry.base_scale_t);
                         }
-                        let already_hires_same_scale = pass == RenderPass::PreviewPass1
-                            && self
-                                .rendered_page_scales
-                                .get(&(doc_id, page_idx))
-                                .is_some_and(|&(rt, rp, _)| {
-                                    rp == RenderPass::HiResPass2
-                                        && self
-                                            .desired_render_pages
-                                            .get(&page_idx)
-                                            .is_some_and(|&(wt, _)| wt == rt)
+                    }
+                    if self.active_doc_id == Some(doc_id)
+                        && page_idx == self.active_page_idx
+                        && !self.inflight_page_renders.contains_key(&page_idx)
+                    {
+                        self.waiting_active_page_render = false;
+                    }
+                    if self
+                        .page_render_errors
+                        .remove(&(doc_id, page_idx))
+                        .is_some()
+                    {
+                        self.sync_active_page_errors();
+                    }
+                    self.render_cancel_retries.remove(&(doc_id, page_idx));
+
+                    if self.active_doc_id == Some(doc_id) {
+                        let desired_item = self
+                            .desired_render_plan
+                            .iter()
+                            .find(|item| item.page_idx == page_idx)
+                            .copied();
+                        let desired_sub = self.desired_render_sub_rects.get(&page_idx).copied();
+                        let sub_ok = match pass {
+                            RenderPass::HiResPass2 => desired_sub == sub_rect,
+                            RenderPass::PreviewPass1 | RenderPass::PrefetchPreview => {
+                                sub_rect.is_none()
+                            }
+                        };
+                        let matches_desired = desired_item.is_some_and(|item| {
+                            Self::expected_pass_zoom_thousandths(item.scale, pass)
+                                == zoom_thousandths
+                                && sub_ok
+                        }) || self
+                            .desired_render_pages
+                            .get(&page_idx)
+                            .is_some_and(|&(_, want_scale)| {
+                                Self::expected_pass_zoom_thousandths(want_scale, pass)
+                                    == zoom_thousandths
+                                    && sub_ok
+                            });
+                        let in_window = self.window_page_range.0 <= self.window_page_range.1
+                            && page_idx >= self.window_page_range.0
+                            && page_idx <= self.window_page_range.1
+                            && self.desired_render_plan.is_empty()
+                            && Self::expected_pass_zoom_thousandths(
+                                self.effective_render_scale(),
+                                pass,
+                            ) == zoom_thousandths
+                            && sub_ok;
+                        let matches_active = self.active_page_idx == page_idx
+                            && Self::expected_pass_zoom_thousandths(
+                                self.effective_render_scale(),
+                                pass,
+                            ) == zoom_thousandths
+                            && sub_ok;
+
+                        if matches_inflight || matches_desired || in_window || matches_active {
+                            let resolved_base_scale_t = matched_inflight_base_scale_t
+                                .or_else(|| {
+                                    desired_item.map(|item| Self::zoom_to_thousandths(item.scale))
+                                })
+                                .or_else(|| {
+                                    self.desired_render_pages.get(&page_idx).map(|&(wt, _)| wt)
+                                })
+                                .unwrap_or_else(|| {
+                                    if pass == RenderPass::HiResPass2 {
+                                        zoom_thousandths
+                                    } else {
+                                        self.render_scale_thousandths()
+                                    }
                                 });
 
-                        if !already_hires_same_scale
-                            && (matches_inflight || matches_desired || matches_active)
-                        {
-                            self.rendered_page_scales
-                                .insert((doc_id, page_idx), (zoom_thousandths, pass, sub_rect));
-                            if sub_rect.is_none() && page_idx == self.active_page_idx {
-                                self.cached_page_rgba
-                                    .insert((doc_id, page_idx), (width, height, Arc::clone(&rgba)));
-                            }
-                            self.prune_cached_page_rgba();
-                            let update = PendingTextureUpdate {
-                                doc_id,
-                                page_idx,
-                                zoom_thousandths,
-                                width,
-                                height,
-                                rgba,
-                                pass,
-                                sub_rect,
-                            };
-                            self.pending_page_textures.retain(|item| {
-                                !(item.doc_id == doc_id && item.page_idx == page_idx)
-                            });
-                            self.pending_page_textures.push(update.clone());
-                            if page_idx == self.active_page_idx {
-                                self.waiting_active_page_render = false;
-                                self.pending_page_texture = Some(update);
+                            let would_downgrade_existing = self
+                                .rendered_page_scales
+                                .get(&(doc_id, page_idx))
+                                .is_some_and(|rec| {
+                                    rec.base_scale_t == resolved_base_scale_t
+                                        && rec.sub_rect == desired_sub
+                                        && rec.pass.quality_rank() > pass.quality_rank()
+                                });
+
+                            if !would_downgrade_existing {
+                                self.rendered_page_scales.insert(
+                                    (doc_id, page_idx),
+                                    RenderedPageRecord {
+                                        base_scale_t: resolved_base_scale_t,
+                                        zoom_thousandths,
+                                        pass,
+                                        sub_rect,
+                                    },
+                                );
+                                if sub_rect.is_none() && page_idx == self.active_page_idx {
+                                    self.cached_page_rgba.insert(
+                                        (doc_id, page_idx),
+                                        (width, height, Arc::clone(&rgba)),
+                                    );
+                                }
+                                self.prune_cached_page_rgba();
+                                let update = PendingTextureUpdate {
+                                    doc_id,
+                                    page_idx,
+                                    zoom_thousandths,
+                                    width,
+                                    height,
+                                    rgba,
+                                    pass,
+                                    sub_rect,
+                                };
+                                self.pending_page_textures.retain(|item| {
+                                    !(item.doc_id == doc_id && item.page_idx == page_idx)
+                                });
+                                self.pending_page_textures.push(update.clone());
+                                if page_idx == self.active_page_idx {
+                                    self.waiting_active_page_render =
+                                        self.inflight_page_renders.contains_key(&page_idx);
+                                    self.pending_page_texture = Some(update);
+                                }
                             }
                         }
+                    }
+                }
+                DocResponse::PageRenderCancelled {
+                    doc_id,
+                    page_idx,
+                    zoom_thousandths,
+                    pass,
+                    sub_rect,
+                } => {
+                    let mut retry_unexpected_cancel = false;
+                    let matches_inflight =
+                        self.inflight_page_renders
+                            .get(&page_idx)
+                            .is_some_and(|entry| {
+                                entry.doc_id == doc_id
+                                    && entry.zoom_thousandths == zoom_thousandths
+                                    && entry.pass == pass
+                                    && entry.sub_rect == sub_rect
+                            });
+                    if matches_inflight {
+                        if let Some(entry) = self.inflight_page_renders.remove(&page_idx) {
+                            if !entry.cancel.is_cancelled()
+                                && entry.submit_vp_gen == self.docs.current_viewport_gen()
+                                && self.active_doc_id == Some(doc_id)
+                                && self.loaded_doc_ids.contains(&doc_id)
+                                && page_idx >= self.window_page_range.0
+                                && page_idx <= self.window_page_range.1
+                                && !self.page_render_errors.contains_key(&(doc_id, page_idx))
+                            {
+                                let count = self
+                                    .render_cancel_retries
+                                    .entry((doc_id, page_idx))
+                                    .or_insert(0);
+                                if *count < 8 {
+                                    *count = count.saturating_add(1);
+                                    retry_unexpected_cancel = true;
+                                }
+                            }
+                        }
+                    }
+                    if retry_unexpected_cancel {
+                        self.pending_render_retry = true;
+                    }
+                    if self.active_doc_id == Some(doc_id)
+                        && page_idx == self.active_page_idx
+                        && !self.inflight_page_renders.contains_key(&page_idx)
+                    {
+                        self.waiting_active_page_render = false;
+                    }
+                }
+                DocResponse::PageRenderFailed {
+                    doc_id,
+                    page_idx,
+                    zoom_thousandths: _,
+                    pass: _,
+                    sub_rect: _,
+                    error,
+                } => {
+                    if self
+                        .inflight_page_renders
+                        .get(&page_idx)
+                        .is_some_and(|entry| entry.doc_id == doc_id)
+                    {
+                        self.inflight_page_renders.remove(&page_idx);
+                    }
+                    self.render_cancel_retries.remove(&(doc_id, page_idx));
+                    if self.active_doc_id == Some(doc_id) && page_idx == self.active_page_idx {
+                        self.waiting_active_page_render = false;
+                    }
+                    if self.state.snapshot().documents.contains_key(&doc_id)
+                        || self.active_doc_id == Some(doc_id)
+                    {
+                        self.page_render_errors
+                            .insert((doc_id, page_idx), error.clone());
+                        self.sync_active_page_errors();
+                        self.set_status(format!("第 {} 页渲染失败：{error}", page_idx + 1), false);
                     }
                 }
                 DocResponse::TextExtracted { .. } => {
@@ -2249,6 +2610,11 @@ impl AppController {
                         self.waiting_active_page_render = false;
                         if let Some(page_idx) = parse_failed_render_page_idx(&context) {
                             self.inflight_page_renders.remove(&page_idx);
+                            if let Some(doc_id) = self.active_doc_id {
+                                self.page_render_errors
+                                    .insert((doc_id, page_idx), error.clone());
+                                self.sync_active_page_errors();
+                            }
                         } else {
                             self.inflight_page_renders.clear();
                         }
@@ -2320,7 +2686,7 @@ impl AppController {
         if self.pending_render_retry {
             self.pending_render_retry = false;
             if let Some(doc_id) = self.active_doc_id {
-                if !self.desired_render_pages.is_empty() {
+                if !self.desired_render_plan.is_empty() {
                     let vp_gen = self.docs.current_viewport_gen();
                     self.submit_desired_page_renders(doc_id, vp_gen);
                 } else {
@@ -2426,6 +2792,7 @@ impl AppController {
             zoom: self.zoom,
             active_page_texture: page_tex,
             active_page_textures,
+            active_page_errors: Some(&self.active_page_errors),
             region_preview: region_tex,
             card_region_textures,
             doc_path_exists: &self.doc_path_exists,
@@ -2445,6 +2812,31 @@ impl AppController {
         }
     }
 
+    fn doc_max_page_idx(&self, doc_id: DocumentId) -> u32 {
+        let count = self
+            .state
+            .snapshot()
+            .documents
+            .get(&doc_id)
+            .map_or(0, |d| d.page_count)
+            .max(
+                self.doc_page_metrics
+                    .get(&doc_id)
+                    .map_or(0, |m| m.len() as u32),
+            );
+        count.saturating_sub(1)
+    }
+
+    fn sync_active_render_window(&mut self, doc_id: DocumentId) {
+        self.docs.set_active_render_window(Some(ActiveRenderWindow {
+            doc_id,
+            visible_min: self.visible_page_range.0,
+            visible_max: self.visible_page_range.1,
+            window_min: self.window_page_range.0,
+            window_max: self.window_page_range.1,
+        }));
+    }
+
     fn ensure_doc_in_tabs(&mut self, doc_id: DocumentId) {
         if !self.open_doc_tabs.contains(&doc_id) {
             self.open_doc_tabs.push(doc_id);
@@ -2456,8 +2848,16 @@ impl AppController {
         if self.active_doc_id != Some(doc_id) {
             self.cancel_all_page_renders();
             self.desired_render_pages.clear();
+            self.desired_render_plan.clear();
+            self.desired_render_sub_rects.clear();
+            self.page_render_errors.retain(|&(d, _), _| d != doc_id);
             self.active_doc_id = Some(doc_id);
             self.active_page_idx = 0;
+            let max_page = self.doc_max_page_idx(doc_id);
+            self.visible_page_range = (0, 0);
+            self.window_page_range = (0, 5u32.min(max_page));
+            self.sync_active_page_errors();
+            self.sync_active_render_window(doc_id);
             self.focused_anchor_id = None;
             self.scroll_to_target = None;
             self.pending_page_texture = None;
@@ -2505,81 +2905,117 @@ impl AppController {
         if let Some(prev) = self.active_render_cancel.take() {
             prev.cancel();
         }
-        for (_, (_, _, _, token)) in self.inflight_page_renders.drain() {
-            token.cancel();
+        for (_, entry) in self.inflight_page_renders.drain() {
+            entry.cancel.cancel();
         }
+        self.waiting_active_page_render = false;
     }
 
     fn submit_desired_page_renders(&mut self, doc_id: DocumentId, vp_gen: u64) {
         if !self.loaded_doc_ids.contains(&doc_id) {
             return;
         }
-        let active_page = self.active_page_idx;
-        let mut pages: Vec<(u32, u32, f32)> = self
-            .desired_render_pages
-            .iter()
-            .map(|(&page_idx, &(scale_t, scale))| (page_idx, scale_t, scale))
-            .collect();
-        pages.sort_unstable_by_key(|&(page_idx, _, _)| (page_idx.abs_diff(active_page), page_idx));
+        let plan = self.desired_render_plan.clone();
+        for item in plan {
+            let page_idx = item.page_idx;
+            let hires_scale = if item.scale.is_finite() {
+                item.scale.clamp(0.25, 6.0)
+            } else {
+                1.0
+            };
+            let hires_scale_t = Self::zoom_to_thousandths(hires_scale);
+            let desired_sub_rect = self.desired_render_sub_rects.get(&page_idx).copied();
 
-        for (page_idx, hires_scale_t, hires_scale) in pages {
-            let (submit_zoom, target_scale_t, pass, sub_rect) = if self.desired_render_hires {
-                let sub_rect_for_page = self.desired_render_sub_rects.get(&page_idx).copied();
+            let (target_pass, submit_zoom, target_zoom_t, target_sub_rect) = if item.want_hires {
                 (
+                    RenderPass::HiResPass2,
                     hires_scale,
                     hires_scale_t,
-                    RenderPass::HiResPass2,
-                    sub_rect_for_page,
+                    desired_sub_rect,
+                )
+            } else if item.priority == ReaderRenderPriority::P2FarPrefetch {
+                (
+                    RenderPass::PrefetchPreview,
+                    hires_scale,
+                    Self::expected_pass_zoom_thousandths(hires_scale, RenderPass::PrefetchPreview),
+                    None,
                 )
             } else {
-                // Skip Pass 1 preview if this page already has a HiRes texture at this scale.
-                let already_hires = self
-                    .rendered_page_scales
-                    .get(&(doc_id, page_idx))
-                    .is_some_and(|&(rt, rp, _)| {
-                        rp == RenderPass::HiResPass2 && rt == hires_scale_t
-                    });
-                if already_hires {
-                    continue;
-                }
-                let pass1_scale_t =
-                    Self::zoom_to_thousandths((hires_scale * PASS1_PREVIEW_SCALE).max(0.25));
-                (hires_scale, pass1_scale_t, RenderPass::PreviewPass1, None)
+                (
+                    RenderPass::PreviewPass1,
+                    hires_scale,
+                    Self::expected_pass_zoom_thousandths(hires_scale, RenderPass::PreviewPass1),
+                    None,
+                )
             };
+
+            if self.page_render_errors.contains_key(&(doc_id, page_idx)) {
+                continue;
+            }
 
             if self
                 .rendered_page_scales
                 .get(&(doc_id, page_idx))
-                .is_some_and(|&(rt, rp, rsr)| rt == target_scale_t && rp == pass && rsr == sub_rect)
+                .is_some_and(|rec| {
+                    rec.base_scale_t == hires_scale_t
+                        && ((rec.pass == RenderPass::HiResPass2
+                            && rec.sub_rect == desired_sub_rect)
+                            || (rec.sub_rect == target_sub_rect
+                                && rec.pass.quality_rank() >= target_pass.quality_rank()))
+                })
             {
                 continue;
             }
             if self
                 .inflight_page_renders
                 .get(&page_idx)
-                .is_some_and(|&(t, p, sr, _)| t == target_scale_t && p == pass && sr == sub_rect)
+                .is_some_and(|entry| {
+                    entry.doc_id == doc_id
+                        && entry.base_scale_t == hires_scale_t
+                        && ((entry.pass == RenderPass::HiResPass2
+                            && entry.sub_rect == desired_sub_rect)
+                            || (entry.sub_rect == target_sub_rect
+                                && entry.pass.quality_rank() >= target_pass.quality_rank()))
+                })
             {
                 continue;
             }
-            if let Some((_, _, _, old_token)) = self.inflight_page_renders.remove(&page_idx) {
-                old_token.cancel();
+            if let Some(old_entry) = self.inflight_page_renders.remove(&page_idx) {
+                old_entry.cancel.cancel();
             }
+
+            let doc_priority = match item.priority {
+                ReaderRenderPriority::P0Visible => RenderPriority::P0Visible,
+                ReaderRenderPriority::P1NearPrefetch => RenderPriority::P1NearPrefetch,
+                ReaderRenderPriority::P2FarPrefetch => RenderPriority::P2FarPrefetch,
+            };
             let cancel = CancellationToken::new();
             match self.docs.try_submit(DocRequest::RenderPagePass {
                 doc_id,
                 page_idx,
                 zoom: submit_zoom,
-                pass,
+                pass: target_pass,
+                priority: doc_priority,
                 viewport_gen: vp_gen,
-                sub_rect,
+                sub_rect: target_sub_rect,
                 cancel: cancel.clone(),
             }) {
                 Ok(()) => {
-                    self.inflight_page_renders
-                        .insert(page_idx, (target_scale_t, pass, sub_rect, cancel.clone()));
+                    self.inflight_page_renders.insert(
+                        page_idx,
+                        InflightPageRender {
+                            doc_id,
+                            base_scale_t: hires_scale_t,
+                            zoom_thousandths: target_zoom_t,
+                            pass: target_pass,
+                            sub_rect: target_sub_rect,
+                            submit_vp_gen: vp_gen,
+                            cancel: cancel.clone(),
+                        },
+                    );
                     if page_idx == self.active_page_idx {
                         self.active_render_cancel = Some(cancel);
-                        self.last_requested_render_key = Some((doc_id, page_idx, target_scale_t));
+                        self.last_requested_render_key = Some((doc_id, page_idx, target_zoom_t));
                         self.waiting_active_page_render = true;
                     }
                 }
@@ -2596,19 +3032,41 @@ impl AppController {
 
     fn request_active_page_render(&mut self) {
         let Some(doc_id) = self.active_doc_id else {
+            self.docs.set_active_render_window(None);
             return;
         };
         if !self.loaded_doc_ids.contains(&doc_id) {
             return;
         }
 
+        let max_page = self.doc_max_page_idx(doc_id);
+        let active = self.active_page_idx.min(max_page);
+        self.active_page_idx = active;
+        if self.desired_render_plan.is_empty()
+            || active < self.visible_page_range.0
+            || active > self.visible_page_range.1
+        {
+            self.visible_page_range = (active, active);
+            self.window_page_range = (
+                active.saturating_sub(1),
+                active.saturating_add(5).min(max_page),
+            );
+        } else {
+            let win_min = self.window_page_range.0.min(active.saturating_sub(1));
+            let win_max = self
+                .window_page_range
+                .1
+                .max(active.saturating_add(5).min(max_page))
+                .min(max_page);
+            self.window_page_range = (win_min, win_max);
+        }
+        self.sync_active_render_window(doc_id);
+
         if let Some(prev) = self.active_render_cancel.take() {
             prev.cancel();
         }
-        if let Some((_, _, _, prev_inflight)) =
-            self.inflight_page_renders.remove(&self.active_page_idx)
-        {
-            prev_inflight.cancel();
+        if let Some(prev_inflight) = self.inflight_page_renders.remove(&active) {
+            prev_inflight.cancel.cancel();
         }
         let cancel = CancellationToken::new();
         self.active_render_cancel = Some(cancel.clone());
@@ -2618,20 +3076,28 @@ impl AppController {
 
         match self.docs.try_submit(DocRequest::RenderPagePass {
             doc_id,
-            page_idx: self.active_page_idx,
+            page_idx: active,
             zoom: scale,
             pass: RenderPass::HiResPass2,
+            priority: RenderPriority::P0Visible,
             viewport_gen: vp_gen,
             sub_rect: None,
             cancel: cancel.clone(),
         }) {
             Ok(()) => {
                 self.inflight_page_renders.insert(
-                    self.active_page_idx,
-                    (scale_thousandths, RenderPass::HiResPass2, None, cancel),
+                    active,
+                    InflightPageRender {
+                        doc_id,
+                        base_scale_t: scale_thousandths,
+                        zoom_thousandths: scale_thousandths,
+                        pass: RenderPass::HiResPass2,
+                        sub_rect: None,
+                        submit_vp_gen: vp_gen,
+                        cancel,
+                    },
                 );
-                self.last_requested_render_key =
-                    Some((doc_id, self.active_page_idx, scale_thousandths));
+                self.last_requested_render_key = Some((doc_id, active, scale_thousandths));
                 self.waiting_active_page_render = true;
                 self.pending_render_retry = false;
             }
@@ -3200,6 +3666,133 @@ trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n109\n%%EOF\n";
             ctrl.view_model(None, &empty_page_tex, None, &empty_region_tex)
                 .fit_to_width
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn small_zoom_preview_pass_matches_worker_min_zoom_and_clears_inflight() {
+        let dir = std::env::temp_dir().join(format!(
+            "gloss-ctrl-small-zoom-{}-{}",
+            std::process::id(),
+            DocumentId::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("small_zoom.pdf");
+        std::fs::write(&pdf_path, create_minimal_test_pdf(&["Page 1", "Page 2"])).unwrap();
+
+        let mut ctrl = AppController::open_with_debounce(dir.join("data"), 20).unwrap();
+        ctrl.open_pdf_path(&pdf_path);
+        wait_for(&mut ctrl, "small_zoom open", |c| {
+            c.state.snapshot().documents.len() == 1 && c.pending_page_texture.is_some()
+        });
+        ctrl.pending_page_texture.take();
+        ctrl.pending_page_textures.clear();
+
+        // Base scale 0.50 -> PreviewPass1 effective zoom is (0.50 * 0.35).max(0.1) = 0.175 (175),
+        // which is < 0.25 and must match worker.rs exactly so inflight clears deterministically.
+        ctrl.handle_intent(UiIntent::SyncVisiblePages {
+            active_page_idx: 1,
+            visible_range: (1, 1),
+            window_range: (0, 1),
+            render_pages: vec![(0, 0.5), (1, 0.5)],
+            render_plan: vec![
+                PageRenderPlanItem {
+                    page_idx: 1,
+                    scale: 0.5,
+                    priority: ReaderRenderPriority::P0Visible,
+                    want_hires: false,
+                },
+                PageRenderPlanItem {
+                    page_idx: 0,
+                    scale: 0.5,
+                    priority: ReaderRenderPriority::P2FarPrefetch,
+                    want_hires: false,
+                },
+            ],
+            hires_ready: false,
+            sub_rects: Vec::new(),
+        });
+
+        wait_for(&mut ctrl, "small zoom preview clears inflight", |c| {
+            !c.has_pending_background_work()
+                && c.inflight_page_renders_len() == 0
+                && c.pending_page_texture
+                    .as_ref()
+                    .is_some_and(|t| t.page_idx == 1 && t.zoom_thousandths == 175)
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inflight_clears_on_page_render_failed_and_cancelled() {
+        let dir = std::env::temp_dir().join(format!(
+            "gloss-ctrl-cancel-fail-{}-{}",
+            std::process::id(),
+            DocumentId::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("two_pages.pdf");
+        std::fs::write(&pdf_path, create_minimal_test_pdf(&["Page 1", "Page 2"])).unwrap();
+
+        let mut ctrl = AppController::open_with_debounce(dir.join("data"), 20).unwrap();
+        ctrl.open_pdf_path(&pdf_path);
+        wait_for(&mut ctrl, "open two_pages.pdf", |c| {
+            c.state.snapshot().documents.len() == 1 && c.pending_page_texture.is_some()
+        });
+        let doc_id = ctrl.active_doc_id.unwrap();
+        ctrl.pending_page_texture.take();
+        ctrl.pending_page_textures.clear();
+
+        // 1. Out-of-bounds page via stale metadata -> worker emits PageRenderFailed, clearing inflight.
+        ctrl.dispatch_command(Command::UpdateDocumentMetadata {
+            doc_id,
+            page_count: 5,
+        })
+        .unwrap();
+        ctrl.handle_intent(UiIntent::SetPage(4));
+        assert_eq!(ctrl.inflight_page_renders_len(), 1);
+        wait_for(&mut ctrl, "out-of-bounds PageRenderFailed", |c| {
+            !c.has_pending_background_work() && c.active_page_errors().contains_key(&4)
+        });
+        assert_eq!(ctrl.inflight_page_renders_len(), 0);
+        assert!(!ctrl.has_pending_background_work());
+        assert!(ctrl
+            .status_message
+            .as_deref()
+            .is_some_and(|s| s.contains("第 5 页渲染失败")));
+
+        // 2. Bumping viewport_gen cancels queued pass tasks via PageRenderCancelled and clears inflight.
+        ctrl.handle_intent(UiIntent::SetZoom(1.5));
+        ctrl.handle_intent(UiIntent::SyncVisiblePages {
+            active_page_idx: 0,
+            visible_range: (0, 1),
+            window_range: (0, 1),
+            render_pages: vec![(0, 1.5), (1, 1.5)],
+            render_plan: vec![
+                PageRenderPlanItem {
+                    page_idx: 0,
+                    scale: 1.5,
+                    priority: ReaderRenderPriority::P0Visible,
+                    want_hires: true,
+                },
+                PageRenderPlanItem {
+                    page_idx: 1,
+                    scale: 1.5,
+                    priority: ReaderRenderPriority::P0Visible,
+                    want_hires: true,
+                },
+            ],
+            hires_ready: true,
+            sub_rects: Vec::new(),
+        });
+        assert!(ctrl.inflight_page_renders_len() > 0);
+        ctrl.docs.bump_viewport_gen();
+        wait_for(&mut ctrl, "cancelled jobs clear inflight", |c| {
+            !c.has_pending_background_work() && c.inflight_page_renders_len() == 0
+        });
+        assert_eq!(ctrl.inflight_page_renders_len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

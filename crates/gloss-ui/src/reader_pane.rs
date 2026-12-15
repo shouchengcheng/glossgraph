@@ -6,13 +6,14 @@ use gloss_core::{Anchor, AnchorId, AnchorPayload, AnnotationColor, NormRect};
 
 use crate::theme;
 use crate::view_model::{
-    anchor_pulse_intensity, apply_region_move_delta, apply_region_resize_handle, clamp_to_viewport,
-    compute_continuous_doc_layout, compute_visible_page_window, norm_rect_to_screen,
-    position_popover_outside_rect, screen_rect_to_norm, ActiveRegionMove, ActiveRegionResize,
-    AnchorPulse, ContinuousDocLayout, PendingReaderSelection, ReaderToolMode, RegionResizeHandle,
-    UiIntent, UiLocalState, UiViewModel, DEFAULT_PAGE_SIZE_PT, DIVIDER_DEBOUNCE_MS,
-    PAGE_VERTICAL_GAP_PT, PASS2_HIRES_SETTLE_MS, READER_HORIZONTAL_MARGIN_PT,
-    REGION_MOVE_COMMIT_THRESHOLD_PT, SUBTILE_ZOOM_THRESHOLD, VIEWPORT_CLAMP_MARGIN,
+    anchor_pulse_intensity, apply_region_move_delta, apply_region_resize_handle,
+    build_direction_prefetch_plan, clamp_to_viewport, compute_continuous_doc_layout,
+    compute_visible_page_window, norm_rect_to_screen, position_popover_outside_rect,
+    screen_rect_to_norm, ActiveRegionMove, ActiveRegionResize, AnchorPulse, ContinuousDocLayout,
+    PendingReaderSelection, ReaderToolMode, RegionResizeHandle, ScrollDirection, UiIntent,
+    UiLocalState, UiViewModel, DEFAULT_PAGE_SIZE_PT, DIVIDER_DEBOUNCE_MS, PAGE_VERTICAL_GAP_PT,
+    PASS2_HIRES_SETTLE_MS, READER_HORIZONTAL_MARGIN_PT, REGION_MOVE_COMMIT_THRESHOLD_PT,
+    SUBTILE_ZOOM_THRESHOLD, VIEWPORT_CLAMP_MARGIN,
 };
 
 const MIN_DRAG_PIXELS: f32 = 4.0;
@@ -598,26 +599,73 @@ fn maybe_sync_visible_pages(
         return;
     }
 
-    let prefetch_start = first_vis.saturating_sub(1);
-    let prefetch_end = (last_vis + 1).min(page_count.saturating_sub(1));
-    let mut render_pages = Vec::with_capacity((prefetch_end - prefetch_start + 1) as usize);
-    let mut quantized = Vec::with_capacity((prefetch_end - prefetch_start + 1) as usize);
-    for page_idx in prefetch_start..=prefetch_end {
-        if let Some(slot) = doc_layout.pages.get(page_idx as usize) {
-            render_pages.push((page_idx, slot.render_scale));
-            quantized.push((page_idx, (slot.render_scale * 100.0).round() as u32));
+    if local
+        .last_synced_visible_pages
+        .as_ref()
+        .is_some_and(|sig| sig.0 == doc_id)
+    {
+        if (scroll_y - local.reader_last_scroll_y).abs() >= 2.0 {
+            local.reader_scroll_direction = if scroll_y > local.reader_last_scroll_y {
+                ScrollDirection::Down
+            } else {
+                ScrollDirection::Up
+            };
+            local.reader_last_scroll_y = scroll_y;
         }
+    } else {
+        local.reader_last_scroll_y = scroll_y;
+        local.reader_scroll_direction = ScrollDirection::Down;
     }
 
-    let signature = (doc_id, center_page, quantized);
+    let page_scales: Vec<f32> = doc_layout
+        .pages
+        .iter()
+        .map(|slot| slot.render_scale)
+        .collect();
+    let (window_min, window_max, render_plan_pass1) = build_direction_prefetch_plan(
+        first_vis,
+        last_vis,
+        page_count,
+        local.reader_scroll_direction,
+        &page_scales,
+        false,
+    );
+    let render_pages: Vec<(u32, f32)> = render_plan_pass1
+        .iter()
+        .map(|item| (item.page_idx, item.scale))
+        .collect();
+    let quantized: Vec<(u32, u32)> = render_plan_pass1
+        .iter()
+        .map(|item| (item.page_idx, (item.scale * 100.0).round() as u32))
+        .collect();
+    let mut quantized_sub_rects: Vec<(u32, i32, i32, i32, i32)> = sub_rects
+        .iter()
+        .map(|&(page_idx, sr)| {
+            (
+                page_idx,
+                (sr.x * 1000.0).round() as i32,
+                (sr.y * 1000.0).round() as i32,
+                (sr.width * 1000.0).round() as i32,
+                (sr.height * 1000.0).round() as i32,
+            )
+        })
+        .collect();
+    quantized_sub_rects.sort_unstable();
+
+    let signature = (
+        doc_id,
+        first_vis,
+        last_vis,
+        center_page,
+        local.reader_scroll_direction,
+        quantized,
+        quantized_sub_rects,
+    );
     let signature_changed = local.last_synced_visible_pages.as_ref() != Some(&signature);
-    let scroll_changed = local.last_synced_visible_pages.is_some()
-        && (scroll_y - local.reader_last_scroll_y).abs() > 1.0;
     let now = Instant::now();
 
-    if signature_changed || scroll_changed {
+    if signature_changed {
         local.last_synced_visible_pages = Some(signature);
-        local.reader_last_scroll_y = scroll_y;
         local.reader_last_viewport_change_at = Some(now);
         local.reader_hires_dispatched = false;
         if let Some(center_slot) = doc_layout.pages.get(center_page as usize) {
@@ -625,7 +673,10 @@ fn maybe_sync_visible_pages(
         }
         intents.push(UiIntent::SyncVisiblePages {
             active_page_idx: center_page,
+            visible_range: (first_vis, last_vis),
+            window_range: (window_min, window_max),
             render_pages,
+            render_plan: render_plan_pass1,
             hires_ready: false,
             sub_rects,
         });
@@ -634,10 +685,21 @@ fn maybe_sync_visible_pages(
         if let Some(changed_at) = local.reader_last_viewport_change_at {
             let elapsed_ms = now.saturating_duration_since(changed_at).as_millis() as u64;
             if elapsed_ms >= PASS2_HIRES_SETTLE_MS {
+                let (window_min_h, window_max_h, render_plan_hires) = build_direction_prefetch_plan(
+                    first_vis,
+                    last_vis,
+                    page_count,
+                    local.reader_scroll_direction,
+                    &page_scales,
+                    true,
+                );
                 local.reader_hires_dispatched = true;
                 intents.push(UiIntent::SyncVisiblePages {
                     active_page_idx: center_page,
+                    visible_range: (first_vis, last_vis),
+                    window_range: (window_min_h, window_max_h),
                     render_pages,
+                    render_plan: render_plan_hires,
                     hires_ready: true,
                     sub_rects,
                 });
@@ -678,6 +740,7 @@ pub fn render_reader_pane(
         local.last_synced_visible_pages = None;
         local.reader_last_viewport_change_at = None;
         local.reader_last_scroll_y = 0.0;
+        local.reader_scroll_direction = ScrollDirection::Down;
         local.reader_hires_dispatched = false;
         let center_ui_rect = pane_rect;
         ui.painter()
@@ -932,6 +995,28 @@ pub fn render_reader_pane(
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                         theme::PAPER_BG,
                     );
+                } else if let Some(err_msg) = vm
+                    .active_page_errors
+                    .and_then(|errors| errors.get(&page_idx))
+                {
+                    painter.rect_stroke(
+                        canvas_rect,
+                        theme::radius_sm_f32(),
+                        egui::Stroke::new(1.0, theme::STATUS_DANGER),
+                        egui::StrokeKind::Inside,
+                    );
+                    let err_text = format!("第 {} 页渲染失败：{err_msg}", page_idx + 1);
+                    let max_wrap_w = (canvas_rect.width() - 2.0 * theme::SPACE_LG).max(40.0);
+                    let mut job = egui::text::LayoutJob::simple(
+                        err_text,
+                        egui::FontId::proportional(theme::FONT_SUBHEAD),
+                        theme::STATUS_DANGER,
+                        max_wrap_w,
+                    );
+                    job.halign = egui::Align::Center;
+                    let galley = painter.layout_job(job);
+                    let text_pos = canvas_rect.center() - galley.rect.center().to_vec2();
+                    painter.galley(text_pos, galley, theme::STATUS_DANGER);
                 } else {
                     painter.rect_stroke(
                         canvas_rect,
@@ -1651,6 +1736,7 @@ mod tests {
             zoom: 1.0,
             active_page_texture: None,
             active_page_textures: &empty_page_tex,
+            active_page_errors: None,
             region_preview: None,
             card_region_textures: &empty_region_tex,
             doc_path_exists: &empty_doc_exists,
@@ -1813,6 +1899,7 @@ mod tests {
             zoom: 1.0,
             active_page_texture: None,
             active_page_textures: &empty_page_tex,
+            active_page_errors: None,
             region_preview: None,
             card_region_textures: &empty_region_tex,
             doc_path_exists: &empty_doc_exists,
@@ -1971,6 +2058,7 @@ mod tests {
             zoom: 2.0, // > SUBTILE_ZOOM_THRESHOLD (1.5)
             active_page_texture: None,
             active_page_textures: &empty_page_tex,
+            active_page_errors: None,
             region_preview: None,
             card_region_textures: &empty_region_tex,
             doc_path_exists: &empty_doc_exists,
@@ -2179,6 +2267,7 @@ mod tests {
             zoom: 1.0,
             active_page_texture: None,
             active_page_textures: &empty_page_tex,
+            active_page_errors: None,
             region_preview: None,
             card_region_textures: &empty_region_tex,
             doc_path_exists: &empty_doc_exists,
@@ -2388,6 +2477,7 @@ mod tests {
             zoom: 1.0,
             active_page_texture: None,
             active_page_textures: &empty_page_tex,
+            active_page_errors: None,
             region_preview: None,
             card_region_textures: &empty_region_tex,
             doc_path_exists: &empty_doc_exists,
@@ -2533,6 +2623,7 @@ mod tests {
             zoom: 1.0,
             active_page_texture: None,
             active_page_textures: &empty_page_tex,
+            active_page_errors: None,
             region_preview: None,
             card_region_textures: &empty_region_tex,
             doc_path_exists: &empty_doc_exists,
@@ -2666,6 +2757,7 @@ mod tests {
             zoom: 1.0,
             active_page_texture: None,
             active_page_textures: &empty_page_tex,
+            active_page_errors: None,
             region_preview: None,
             card_region_textures: &empty_region_tex,
             doc_path_exists: &empty_doc_exists,
@@ -2829,6 +2921,7 @@ mod tests {
             zoom: 1.0,
             active_page_texture: None,
             active_page_textures: &empty_page_tex,
+            active_page_errors: None,
             region_preview: None,
             card_region_textures: &empty_region_tex,
             doc_path_exists: &empty_doc_exists,
@@ -3060,5 +3153,338 @@ mod tests {
         assert!(recrops[0].x > orig_rect.x);
         assert!(recrops[0].y > orig_rect.y);
         assert!(local.pending_reader_selection.is_none());
+    }
+
+    #[test]
+    fn reader_micro_scroll_within_same_pages_does_not_reset_hires_dispatch() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let mut state = WorkspaceState::new();
+        let doc_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "微滚动防抖测试".to_owned(),
+                file_path: "/tmp/micro_scroll.pdf".to_owned(),
+                relative_path: Some("micro_scroll.pdf".to_owned()),
+                format: DocumentFormat::Pdf,
+                page_count: 8,
+                fingerprint: DocumentFingerprint {
+                    file_size: 512,
+                    head_tail_blake3: "micro_scroll_hash".to_owned(),
+                },
+                now_ms: 1,
+            })
+            .unwrap();
+        let doc_id = match &doc_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let page_sizes = [[595.0, 842.0]; 8];
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
+            active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &page_sizes,
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            active_page_errors: None,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(600.0, 500.0),
+        ));
+        let hover_pos = egui::pos2(300.0, 250.0);
+        let mut local = UiLocalState::new();
+
+        let run_wheel = |time_secs: f64, wheel_y: Option<f32>, local: &mut UiLocalState| {
+            let mut events = vec![egui::Event::PointerMoved(hover_pos)];
+            if let Some(dy) = wheel_y {
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, dy),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Start,
+                    source: egui::MouseWheelSource::Trackpad,
+                });
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, dy),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Trackpad,
+                });
+            }
+            let mut intents = Vec::new();
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect,
+                    time: Some(time_secs),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    render_reader_pane(ui, &vm, local, &mut intents);
+                },
+            );
+            out.drop_without_applying_deltas();
+            intents
+        };
+
+        // Frame 1: Initial render emits Pass 1 with Down direction & window (0, 5)
+        let f1_intents = run_wheel(0.10, None, &mut local);
+        let pass1 = f1_intents
+            .iter()
+            .find_map(|i| match i {
+                UiIntent::SyncVisiblePages {
+                    visible_range,
+                    window_range,
+                    hires_ready,
+                    ..
+                } => Some((*visible_range, *window_range, *hires_ready)),
+                _ => None,
+            })
+            .expect("frame 1 must emit Pass 1 SyncVisiblePages");
+        assert_eq!(pass1, ((0, 0), (0, 5), false));
+        assert!(!local.reader_hires_dispatched);
+        assert_eq!(local.reader_scroll_direction, ScrollDirection::Down);
+
+        // Frame 2 + Frame 3: Micro-scroll down within page 0 before 60ms settle -> must NOT reset Pass 1 timer
+        let f2_intents = run_wheel(0.11, Some(-15.0), &mut local);
+        assert!(
+            !f2_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::SyncVisiblePages { .. })),
+            "frame 2 must not re-emit Pass 1"
+        );
+        let f3_intents = run_wheel(0.12, None, &mut local);
+        assert!(
+            local.reader_last_scroll_y >= 10.0,
+            "expected ScrollArea to scroll down within page 0, got {}",
+            local.reader_last_scroll_y
+        );
+        assert!(
+            !f3_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::SyncVisiblePages { .. })),
+            "micro-scroll within same visible pages must NOT re-emit Pass 1: {f3_intents:?}"
+        );
+        assert!(!local.reader_hires_dispatched);
+
+        // Frame 4: Advance past PASS2_HIRES_SETTLE_MS while scrolling slightly further down -> Pass 2 fires cleanly
+        std::thread::sleep(Duration::from_millis(PASS2_HIRES_SETTLE_MS + 10));
+        let f4_intents = run_wheel(0.20, Some(-12.0), &mut local);
+        let pass2_hires = f4_intents
+            .iter()
+            .find_map(|i| match i {
+                UiIntent::SyncVisiblePages { hires_ready, .. } => Some(*hires_ready),
+                _ => None,
+            })
+            .expect("settled frame must emit Pass 2 HiRes");
+        assert!(pass2_hires);
+        assert!(local.reader_hires_dispatched);
+
+        // Frame 5: ScrollArea now reflects the extra -12.0 scroll within page 0 -> must NOT reset hires_dispatched
+        let prev_scroll = local.reader_last_scroll_y;
+        let f5_intents = run_wheel(0.22, None, &mut local);
+        assert!(local.reader_last_scroll_y > prev_scroll);
+        assert!(local.reader_hires_dispatched);
+        assert!(
+            !f5_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::SyncVisiblePages { .. })),
+            "same-page micro-scroll after Pass 2 must NOT reset hires dispatch: {f5_intents:?}"
+        );
+
+        // Frame 6 + Frame 7: Tiny 1px upward jitter (< 2.0px threshold) must NOT flip direction or reset hires_dispatched
+        let _ = run_wheel(0.25, Some(1.0), &mut local);
+        let f7_intents = run_wheel(0.27, None, &mut local);
+        assert_eq!(local.reader_scroll_direction, ScrollDirection::Down);
+        assert!(local.reader_hires_dispatched);
+        assert!(!f7_intents
+            .iter()
+            .any(|i| matches!(i, UiIntent::SyncVisiblePages { .. })));
+
+        // Frame 8 + Frame 9: Real upward scroll (>= 2.0px) flips direction to Up and updates prefetch signature
+        let _ = run_wheel(0.30, Some(15.0), &mut local);
+        let f9_intents = run_wheel(0.32, None, &mut local);
+        assert_eq!(local.reader_scroll_direction, ScrollDirection::Up);
+        assert!(
+            f9_intents.iter().any(|i| matches!(
+                i,
+                UiIntent::SyncVisiblePages {
+                    hires_ready: false,
+                    ..
+                }
+            )),
+            "direction reversal must trigger updated prefetch plan sync: {f9_intents:?}"
+        );
+    }
+
+    #[test]
+    fn reader_renders_explicit_page_error_instead_of_infinite_loading() {
+        fn collect_texts_and_strokes(
+            shape: &egui::Shape,
+            texts: &mut Vec<(String, egui::Color32)>,
+            strokes: &mut Vec<egui::Color32>,
+        ) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let color = t
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map_or(t.fallback_color, |s| s.format.color);
+                    texts.push((t.galley.text().to_owned(), color));
+                }
+                egui::Shape::Rect(r) => {
+                    if r.stroke.width > 0.0 {
+                        strokes.push(r.stroke.color);
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts_and_strokes(s, texts, strokes);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let mut state = WorkspaceState::new();
+        let doc_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "渲染失败提示测试".to_owned(),
+                file_path: "/tmp/err_page.pdf".to_owned(),
+                relative_path: Some("err_page.pdf".to_owned()),
+                format: DocumentFormat::Pdf,
+                page_count: 2,
+                fingerprint: DocumentFingerprint {
+                    file_size: 256,
+                    head_tail_blake3: "err_page_hash".to_owned(),
+                },
+                now_ms: 1,
+            })
+            .unwrap();
+        let doc_id = match &doc_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let mut page_errors = std::collections::HashMap::new();
+        page_errors.insert(0, "PDF 解析超时".to_owned());
+        // Short page aspect ratio so both page 0 (errored) and page 1 (loading) are visible
+        let page_sizes = [[595.0, 200.0]; 2];
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
+            active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 200.0]),
+            active_doc_page_sizes_pt: &page_sizes,
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            active_page_errors: Some(&page_errors),
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: None,
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let mut local = UiLocalState::new();
+        let mut intents = Vec::new();
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(600.0, 700.0),
+                )),
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| {
+                render_reader_pane(ui, &vm, &mut local, &mut intents);
+            },
+        );
+        let mut texts = Vec::new();
+        let mut strokes = Vec::new();
+        for clipped in &out.shapes {
+            collect_texts_and_strokes(&clipped.shape, &mut texts, &mut strokes);
+        }
+        out.drop_without_applying_deltas();
+
+        assert!(
+            texts
+                .iter()
+                .any(|(t, c)| t == "第 1 页渲染失败：PDF 解析超时" && *c == theme::STATUS_DANGER),
+            "errored page 0 must render explicit Simplified Chinese error in STATUS_DANGER, got: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|(t, _)| t == "第 1 页（正在渲染…）"),
+            "errored page 0 must not show infinite loading placeholder"
+        );
+        assert!(
+            strokes.contains(&theme::STATUS_DANGER),
+            "errored page 0 must render border stroke using theme::STATUS_DANGER"
+        );
+        assert!(
+            texts.iter().any(|(t, c)| t == "第 2 页（正在渲染…）" && *c == theme::PAPER_TEXT_MUTED),
+            "non-errored page 1 without texture must still show loading placeholder, got: {texts:?}"
+        );
     }
 }

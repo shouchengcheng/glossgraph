@@ -463,6 +463,110 @@ pub fn compute_visible_page_window(
     }
 }
 
+/// Vertical scroll direction of the continuous document reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ScrollDirection {
+    #[default]
+    Down,
+    Up,
+}
+
+/// UI-side priority tier for visible and lookahead document page rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum ReaderRenderPriority {
+    #[default]
+    P0Visible = 0,
+    P1NearPrefetch = 1,
+    P2FarPrefetch = 2,
+}
+
+/// Per-page scheduling entry emitted inside [`UiIntent::SyncVisiblePages`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageRenderPlanItem {
+    pub page_idx: u32,
+    pub scale: f32,
+    pub priority: ReaderRenderPriority,
+    pub want_hires: bool,
+}
+
+/// Computes asymmetric direction-aware prefetch window `(window_min, window_max, plan)`:
+/// - `ScrollDirection::Down` -> `[-1, +5]` around `[first_vis, last_vis]`
+/// - `ScrollDirection::Up`   -> `[-5, +1]` around `[first_vis, last_vis]`
+/// - Visible pages (`[first_vis, last_vis]`) -> `P0Visible` (`want_hires = visible_hires_ready`)
+/// - Ahead `1..=2` pages -> `P1NearPrefetch` (`want_hires = true` for immediate crisp scroll)
+/// - Ahead `3..=5` pages + trailing `1` page -> `P2FarPrefetch` (`want_hires = false` lightweight preview)
+#[must_use]
+pub fn build_direction_prefetch_plan(
+    first_vis: u32,
+    last_vis: u32,
+    page_count: u32,
+    direction: ScrollDirection,
+    page_scales: &[f32],
+    visible_hires_ready: bool,
+) -> (u32, u32, Vec<PageRenderPlanItem>) {
+    if page_count == 0 {
+        return (0, 0, Vec::new());
+    }
+
+    let max_idx = page_count - 1;
+    let vis_first = first_vis.min(max_idx);
+    let vis_last = last_vis.min(max_idx).max(vis_first);
+
+    let (window_min, window_max) = match direction {
+        ScrollDirection::Down => (
+            vis_first.saturating_sub(1),
+            vis_last.saturating_add(5).min(max_idx),
+        ),
+        ScrollDirection::Up => (
+            vis_first.saturating_sub(5),
+            vis_last.saturating_add(1).min(max_idx),
+        ),
+    };
+
+    let mut plan = Vec::with_capacity((window_max - window_min + 1) as usize);
+    for page_idx in window_min..=window_max {
+        let scale = page_scales
+            .get(page_idx as usize)
+            .copied()
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0);
+
+        let (priority, want_hires) = if page_idx >= vis_first && page_idx <= vis_last {
+            (ReaderRenderPriority::P0Visible, visible_hires_ready)
+        } else {
+            let is_ahead_near = match direction {
+                ScrollDirection::Down => page_idx > vis_last && page_idx - vis_last <= 2,
+                ScrollDirection::Up => page_idx < vis_first && vis_first - page_idx <= 2,
+            };
+            if is_ahead_near {
+                (ReaderRenderPriority::P1NearPrefetch, true)
+            } else {
+                (ReaderRenderPriority::P2FarPrefetch, false)
+            }
+        };
+
+        plan.push(PageRenderPlanItem {
+            page_idx,
+            scale,
+            priority,
+            want_hires,
+        });
+    }
+
+    plan.sort_by_key(|item| {
+        let dist_to_visible = if item.page_idx >= vis_first && item.page_idx <= vis_last {
+            0
+        } else {
+            vis_first
+                .saturating_sub(item.page_idx)
+                .max(item.page_idx.saturating_sub(vis_last))
+        };
+        (item.priority, dist_to_visible, item.page_idx)
+    });
+
+    (window_min, window_max, plan)
+}
+
 /// Active pointer tool mode in the PDF reader pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ReaderToolMode {
@@ -616,6 +720,7 @@ pub struct UiViewModel<'a> {
     pub zoom: f32,
     pub active_page_texture: Option<PageTextureView>,
     pub active_page_textures: &'a HashMap<u32, PageTextureView>,
+    pub active_page_errors: Option<&'a HashMap<u32, String>>,
     pub region_preview: Option<RegionPreview<'a>>,
     pub card_region_textures: &'a HashMap<CardId, CardRegionTexture>,
     pub doc_path_exists: &'a HashMap<DocumentId, bool>,
@@ -654,7 +759,10 @@ pub enum UiIntent {
     },
     SyncVisiblePages {
         active_page_idx: u32,
+        visible_range: (u32, u32),
+        window_range: (u32, u32),
         render_pages: Vec<(u32, f32)>,
+        render_plan: Vec<PageRenderPlanItem>,
         hires_ready: bool,
         sub_rects: Vec<(u32, NormRect)>,
     },
@@ -939,13 +1047,22 @@ pub struct UiLocalState {
     pub reader_pointer_down_pos: Option<egui::Pos2>,
     pub reader_last_viewport_change_at: Option<Instant>,
     pub reader_last_scroll_y: f32,
+    pub reader_scroll_direction: ScrollDirection,
     pub reader_hires_dispatched: bool,
     pub mindmap_spatial_grid: gloss_graph::SpatialGrid,
     pub visible_mindmap_card_ids: BTreeSet<CardId>,
 }
 
-/// Deduplication signature `(doc_id, center_page, [(page_idx, quantized_scale)])` for visible-page sync.
-pub type SyncedVisiblePagesSignature = (DocumentId, u32, Vec<(u32, u32)>);
+/// Deduplication signature `(doc_id, first_vis, last_vis, center_page, direction, [(page_idx, quantized_scale)], [(page_idx, x, y, w, h)])` for visible-page sync.
+pub type SyncedVisiblePagesSignature = (
+    DocumentId,
+    u32,
+    u32,
+    u32,
+    ScrollDirection,
+    Vec<(u32, u32)>,
+    Vec<(u32, i32, i32, i32, i32)>,
+);
 
 impl Default for UiLocalState {
     fn default() -> Self {
@@ -1037,6 +1154,7 @@ impl Default for UiLocalState {
             reader_pointer_down_pos: None,
             reader_last_viewport_change_at: None,
             reader_last_scroll_y: 0.0,
+            reader_scroll_direction: ScrollDirection::Down,
             reader_hires_dispatched: false,
             mindmap_spatial_grid: gloss_graph::SpatialGrid::default(),
             visible_mindmap_card_ids: BTreeSet::new(),
@@ -1965,6 +2083,7 @@ mod tests {
             zoom: 1.0,
             active_page_texture: None,
             active_page_textures: &empty_page_tex,
+            active_page_errors: None,
             region_preview: None,
             card_region_textures: &empty_region_tex,
             doc_path_exists: &empty_doc_exists,
@@ -2404,6 +2523,97 @@ mod tests {
         assert!(
             h_expanded > h_collapsed,
             "expanded multi-line note box must be taller than collapsed badge"
+        );
+    }
+
+    #[test]
+    fn build_direction_prefetch_plan_down_and_up_asymmetric_windows_and_priorities() {
+        assert_eq!(
+            build_direction_prefetch_plan(0, 0, 0, ScrollDirection::Down, &[], false),
+            (0, 0, Vec::new())
+        );
+
+        let scales: Vec<f32> = (0..15).map(|i| 1.0 + i as f32 * 0.1).collect();
+
+        // Downward scroll: [-1, +5] around [5, 6] -> window [4, 11]
+        let (min_d, max_d, plan_down_p1) =
+            build_direction_prefetch_plan(5, 6, 20, ScrollDirection::Down, &scales, false);
+        assert_eq!((min_d, max_d), (4, 11));
+        assert_eq!(
+            plan_down_p1
+                .iter()
+                .map(|i| (i.page_idx, i.priority, i.want_hires))
+                .collect::<Vec<_>>(),
+            vec![
+                (5, ReaderRenderPriority::P0Visible, false),
+                (6, ReaderRenderPriority::P0Visible, false),
+                (7, ReaderRenderPriority::P1NearPrefetch, true),
+                (8, ReaderRenderPriority::P1NearPrefetch, true),
+                (4, ReaderRenderPriority::P2FarPrefetch, false),
+                (9, ReaderRenderPriority::P2FarPrefetch, false),
+                (10, ReaderRenderPriority::P2FarPrefetch, false),
+                (11, ReaderRenderPriority::P2FarPrefetch, false),
+            ]
+        );
+        // Scale falls back safely to 1.0 when `page_scales` is shorter than `page_count` (page 11 vs 15? no, test 16..19 too)
+        let (_min_tail, _max_tail, plan_tail) =
+            build_direction_prefetch_plan(14, 14, 18, ScrollDirection::Down, &scales, true);
+        let p14 = plan_tail.iter().find(|i| i.page_idx == 14).unwrap();
+        let p16 = plan_tail.iter().find(|i| i.page_idx == 16).unwrap();
+        assert!((p14.scale - (1.0 + 14.0 * 0.1)).abs() < 1e-5);
+        assert!(p14.want_hires);
+        assert_eq!(p16.scale, 1.0);
+        assert_eq!(p16.priority, ReaderRenderPriority::P1NearPrefetch);
+        assert!(p16.want_hires);
+
+        // Downward Pass 2 with visible_hires_ready = true promotes P0Visible want_hires to true
+        let (_, _, plan_down_p2) =
+            build_direction_prefetch_plan(5, 6, 20, ScrollDirection::Down, &scales, true);
+        assert!(plan_down_p2
+            .iter()
+            .filter(|i| i.priority == ReaderRenderPriority::P0Visible)
+            .all(|i| i.want_hires));
+        assert!(plan_down_p2
+            .iter()
+            .filter(|i| i.priority == ReaderRenderPriority::P2FarPrefetch)
+            .all(|i| !i.want_hires));
+
+        // Upward scroll: [-5, +1] around [6, 7] -> window [1, 8]
+        let (min_u, max_u, plan_up) =
+            build_direction_prefetch_plan(6, 7, 20, ScrollDirection::Up, &scales, false);
+        assert_eq!((min_u, max_u), (1, 8));
+        assert_eq!(
+            plan_up
+                .iter()
+                .map(|i| (i.page_idx, i.priority, i.want_hires))
+                .collect::<Vec<_>>(),
+            vec![
+                (6, ReaderRenderPriority::P0Visible, false),
+                (7, ReaderRenderPriority::P0Visible, false),
+                (5, ReaderRenderPriority::P1NearPrefetch, true),
+                (4, ReaderRenderPriority::P1NearPrefetch, true),
+                (8, ReaderRenderPriority::P2FarPrefetch, false),
+                (3, ReaderRenderPriority::P2FarPrefetch, false),
+                (2, ReaderRenderPriority::P2FarPrefetch, false),
+                (1, ReaderRenderPriority::P2FarPrefetch, false),
+            ]
+        );
+
+        // Clamping against page_count - 1
+        let (min_c, max_c, plan_clamped) =
+            build_direction_prefetch_plan(10, 12, 4, ScrollDirection::Up, &scales, true);
+        assert_eq!((min_c, max_c), (0, 3));
+        assert_eq!(
+            plan_clamped
+                .iter()
+                .map(|i| (i.page_idx, i.priority, i.want_hires))
+                .collect::<Vec<_>>(),
+            vec![
+                (3, ReaderRenderPriority::P0Visible, true),
+                (2, ReaderRenderPriority::P1NearPrefetch, true),
+                (1, ReaderRenderPriority::P1NearPrefetch, true),
+                (0, ReaderRenderPriority::P2FarPrefetch, false),
+            ]
         );
     }
 }

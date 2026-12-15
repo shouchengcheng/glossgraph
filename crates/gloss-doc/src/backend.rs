@@ -36,20 +36,37 @@ pub(crate) const MAX_ZOOM: f32 = 8.0;
 /// Scale multiplier for fast Pass 1 preview frames (`0.35x`).
 pub const PASS1_PREVIEW_SCALE: f32 = 0.35;
 
+/// Scale multiplier for lightweight P2 lookahead prefetch preview frames (`0.5x`).
+pub const PREFETCH_P2_PREVIEW_SCALE: f32 = 0.5;
+
 /// Zoom threshold above which partial viewport sub-tile rasterization is enforced (`> 1.5x`).
 pub const SUBTILE_ZOOM_THRESHOLD: f32 = 1.5;
 
 /// Hard upper bound on simultaneously hot parsed document backends retained in RAM.
 pub const MAX_HOT_OPEN_DOCS: usize = 2;
 
-/// Two-pass progressive rendering stage for a page request.
+/// Progressive rendering stage for a page request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RenderPass {
     /// Fast low-resolution preview frame (`0.35x`) for instant first paint during scroll/turn.
     PreviewPass1,
-    /// Full-resolution (or viewport sub-tile) crisp frame rendered after viewport settles.
+    /// Lightweight lookahead prefetch preview frame (`0.5x`) for P2 far-ahead pages (`3..=5`).
+    PrefetchPreview,
+    /// Full-resolution (or viewport sub-tile) crisp frame rendered after viewport settles or for P1 near-ahead.
     #[default]
     HiResPass2,
+}
+
+impl RenderPass {
+    /// Returns the monotonic quality rank (`PreviewPass1 < PrefetchPreview < HiResPass2`).
+    #[must_use]
+    pub const fn quality_rank(self) -> u8 {
+        match self {
+            Self::PreviewPass1 => 1,
+            Self::PrefetchPreview => 2,
+            Self::HiResPass2 => 3,
+        }
+    }
 }
 
 /// Active PDF rendering and text extraction backend kind.

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use gloss_core::{
 
 use crate::backend::{
     BackendKind, LoadedPdfDocument, PageMetrics, PdfEngine, RenderPass, MAX_HOT_OPEN_DOCS,
-    MIN_ZOOM, PASS1_PREVIEW_SCALE,
+    MIN_ZOOM, PASS1_PREVIEW_SCALE, PREFETCH_P2_PREVIEW_SCALE,
 };
 use crate::coords::{extract_text_selection, TextSelectionResult};
 use crate::crop::{crop_rgba_raw, encode_and_persist_png_fast};
@@ -30,6 +30,9 @@ use crate::tile_cache::{
 
 /// Bounded request queue capacity (`cap = 16`) providing backpressure during rapid scrolling.
 pub const RENDER_QUEUE_CAPACITY: usize = 16;
+
+/// Bounded priority render queue capacity (`cap = 32`) shared by rasterizer threads.
+pub const PRIORITY_RENDER_QUEUE_CAPACITY: usize = 32;
 
 /// Bounded queue capacity for the dedicated background PNG blob persistence worker.
 pub const BLOB_PERSIST_QUEUE_CAPACITY: usize = 256;
@@ -61,6 +64,36 @@ impl CancellationToken {
     }
 }
 
+/// Scheduling priority tier for page rasterization jobs (`P0Visible < P1NearPrefetch < P2FarPrefetch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum RenderPriority {
+    /// Highest priority: currently visible viewport pages.
+    #[default]
+    P0Visible = 0,
+    /// Near lookahead (`1..=2` pages ahead in scroll direction): rendered in high-res ahead of scroll.
+    P1NearPrefetch = 1,
+    /// Far lookahead (`3..=5` pages ahead or trailing `1` page): lightweight `0.5x` preview.
+    P2FarPrefetch = 2,
+}
+
+/// Active viewport and lookahead window controlling cache pinning, priority distance, and staleness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveRenderWindow {
+    pub doc_id: DocumentId,
+    pub visible_min: u32,
+    pub visible_max: u32,
+    pub window_min: u32,
+    pub window_max: u32,
+}
+
+impl ActiveRenderWindow {
+    /// Returns `true` if `(doc_id, page_idx)` lies within `[window_min, window_max]` for the active document.
+    #[must_use]
+    pub fn contains(&self, doc_id: DocumentId, page_idx: u32) -> bool {
+        self.doc_id == doc_id && page_idx >= self.window_min && page_idx <= self.window_max
+    }
+}
+
 /// Asynchronous requests submitted to [`DocWorkerPool`].
 #[derive(Debug, Clone)]
 pub enum DocRequest {
@@ -79,6 +112,7 @@ pub enum DocRequest {
         page_idx: u32,
         zoom: f32,
         pass: RenderPass,
+        priority: RenderPriority,
         viewport_gen: u64,
         sub_rect: Option<NormRect>,
         cancel: CancellationToken,
@@ -151,6 +185,21 @@ pub enum DocResponse {
         pass: RenderPass,
         sub_rect: Option<NormRect>,
     },
+    PageRenderCancelled {
+        doc_id: DocumentId,
+        page_idx: u32,
+        zoom_thousandths: u32,
+        pass: RenderPass,
+        sub_rect: Option<NormRect>,
+    },
+    PageRenderFailed {
+        doc_id: DocumentId,
+        page_idx: u32,
+        zoom_thousandths: u32,
+        pass: RenderPass,
+        sub_rect: Option<NormRect>,
+        error: String,
+    },
     TextExtracted {
         doc_id: DocumentId,
         page_idx: u32,
@@ -199,6 +248,8 @@ pub enum DocResponse {
     },
 }
 
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 struct WorkerEnvelope {
     req: DocRequest,
     epoch: u64,
@@ -208,11 +259,221 @@ struct RenderJob {
     doc_id: DocumentId,
     page_idx: u32,
     zoom: f32,
+    zoom_thousandths: u32,
+    base_zoom_thousandths: u32,
     pass: RenderPass,
+    priority: RenderPriority,
+    from_pass_api: bool,
     req_viewport_gen: Option<u64>,
     sub_rect: Option<NormRect>,
     cancel: CancellationToken,
     epoch: u64,
+    submit_seq: u64,
+}
+
+fn distance_from_visible(page_idx: u32, active_window: Option<ActiveRenderWindow>) -> u32 {
+    let Some(win) = active_window else {
+        return 0;
+    };
+    let vis_min = win.visible_min.min(win.visible_max);
+    let vis_max = win.visible_min.max(win.visible_max);
+    if page_idx >= vis_min && page_idx <= vis_max {
+        0
+    } else {
+        page_idx.abs_diff(vis_min).min(page_idx.abs_diff(vis_max))
+    }
+}
+
+fn job_sort_key(
+    job: &RenderJob,
+    active_window: Option<ActiveRenderWindow>,
+) -> (RenderPriority, u32, u64) {
+    (
+        job.priority,
+        distance_from_visible(job.page_idx, active_window),
+        job.submit_seq,
+    )
+}
+
+struct PriorityQueueInner {
+    jobs: Vec<RenderJob>,
+    closed: bool,
+    next_seq: u64,
+}
+
+struct PriorityRenderQueue {
+    inner: Mutex<PriorityQueueInner>,
+    condvar: Condvar,
+    capacity: usize,
+    active_window: Arc<RwLock<Option<ActiveRenderWindow>>>,
+}
+
+impl PriorityRenderQueue {
+    fn new(capacity: usize, active_window: Arc<RwLock<Option<ActiveRenderWindow>>>) -> Self {
+        Self {
+            inner: Mutex::new(PriorityQueueInner {
+                jobs: Vec::with_capacity(capacity),
+                closed: false,
+                next_seq: 0,
+            }),
+            condvar: Condvar::new(),
+            capacity: capacity.max(1),
+            active_window,
+        }
+    }
+
+    fn push(&self, mut job: RenderJob) -> Vec<RenderJob> {
+        let mut cancelled_jobs = Vec::new();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            cancelled_jobs.push(job);
+            return cancelled_jobs;
+        }
+
+        let active_window = *self.active_window.read().unwrap_or_else(|e| e.into_inner());
+
+        job.submit_seq = inner.next_seq;
+        inner.next_seq = inner.next_seq.wrapping_add(1);
+
+        if job.from_pass_api {
+            if let Some(existing_idx) = inner.jobs.iter().position(|existing| {
+                existing.from_pass_api
+                    && existing.doc_id == job.doc_id
+                    && existing.page_idx == job.page_idx
+            }) {
+                let existing = &inner.jobs[existing_idx];
+                let scale_or_rect_changed = job.base_zoom_thousandths
+                    != existing.base_zoom_thousandths
+                    || job.sub_rect != existing.sub_rect;
+                let should_replace = job.priority < existing.priority
+                    || (job.priority == existing.priority
+                        && (job.pass.quality_rank() > existing.pass.quality_rank()
+                            || scale_or_rect_changed));
+                if should_replace {
+                    let old = std::mem::replace(&mut inner.jobs[existing_idx], job);
+                    cancelled_jobs.push(old);
+                    self.condvar.notify_one();
+                } else {
+                    cancelled_jobs.push(job);
+                }
+                return cancelled_jobs;
+            }
+        }
+
+        if inner.jobs.len() >= self.capacity {
+            let mut idx = 0;
+            while idx < inner.jobs.len() {
+                let j = &inner.jobs[idx];
+                let stale_or_outside = j.from_pass_api
+                    && (j.cancel.is_cancelled()
+                        || active_window.is_some_and(|win| !win.contains(j.doc_id, j.page_idx)));
+                if stale_or_outside {
+                    cancelled_jobs.push(inner.jobs.swap_remove(idx));
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+
+        if inner.jobs.len() >= self.capacity {
+            if let Some((worst_idx, _)) = inner
+                .jobs
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, j)| job_sort_key(j, active_window))
+            {
+                let worst = &inner.jobs[worst_idx];
+                let incoming_dist = distance_from_visible(job.page_idx, active_window);
+                let worst_dist = distance_from_visible(worst.page_idx, active_window);
+                let incoming_beats_worst = job.priority < worst.priority
+                    || (job.priority == worst.priority && incoming_dist < worst_dist);
+                if incoming_beats_worst {
+                    let evicted = std::mem::replace(&mut inner.jobs[worst_idx], job);
+                    cancelled_jobs.push(evicted);
+                    self.condvar.notify_one();
+                } else {
+                    cancelled_jobs.push(job);
+                }
+                return cancelled_jobs;
+            }
+        }
+
+        inner.jobs.push(job);
+        self.condvar.notify_one();
+        cancelled_jobs
+    }
+
+    fn pop(&self) -> Option<RenderJob> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if !inner.jobs.is_empty() {
+                let active_window = *self.active_window.read().unwrap_or_else(|e| e.into_inner());
+                if let Some((best_idx, _)) = inner
+                    .jobs
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, job)| job_sort_key(job, active_window))
+                {
+                    return Some(inner.jobs.swap_remove(best_idx));
+                }
+            }
+            if inner.closed {
+                return None;
+            }
+            inner = self.condvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn prune_outside_window(&self, win: ActiveRenderWindow) -> Vec<RenderJob> {
+        let mut pruned = Vec::new();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idx = 0;
+        while idx < inner.jobs.len() {
+            let j = &inner.jobs[idx];
+            if j.from_pass_api && (!win.contains(j.doc_id, j.page_idx) || j.cancel.is_cancelled()) {
+                pruned.push(inner.jobs.swap_remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        pruned
+    }
+
+    fn prune_doc(&self, doc_id: DocumentId) -> Vec<RenderJob> {
+        let mut pruned = Vec::new();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idx = 0;
+        while idx < inner.jobs.len() {
+            if inner.jobs[idx].doc_id == doc_id {
+                pruned.push(inner.jobs.swap_remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        pruned
+    }
+
+    fn prune_stale_viewport_gen(&self, min_valid_gen: u64) -> Vec<RenderJob> {
+        let mut pruned = Vec::new();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idx = 0;
+        while idx < inner.jobs.len() {
+            let j = &inner.jobs[idx];
+            if j.from_pass_api && j.req_viewport_gen.is_some_and(|g| g < min_valid_gen) {
+                pruned.push(inner.jobs.swap_remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        pruned
+    }
+
+    fn close(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed = true;
+        inner.jobs.clear();
+        self.condvar.notify_all();
+    }
 }
 
 struct HotDocEntry {
@@ -353,17 +614,52 @@ fn bump_doc_epoch(doc_epochs: &Mutex<HashMap<DocumentId, u64>>, doc_id: Document
     *entry
 }
 
-/// Background document worker pool with bounded queue (`cap = 16`), hot parse pool (`cap = 2`),
-/// `2–4` parallel rasterizer threads, `viewport_gen` preemption, 24 MB LRU tile cache,
-/// and dedicated async PNG blob persistence worker.
+fn send_response(
+    resp_tx: &Sender<DocResponse>,
+    wake_cb: &RwLock<Option<WakeCallback>>,
+    resp: DocResponse,
+) -> bool {
+    if resp_tx.send(resp).is_err() {
+        return false;
+    }
+    let cb_opt = wake_cb.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(cb) = cb_opt {
+        cb();
+    }
+    true
+}
+
+fn cancelled_response_for_job(job: &RenderJob) -> Option<DocResponse> {
+    if job.from_pass_api {
+        Some(DocResponse::PageRenderCancelled {
+            doc_id: job.doc_id,
+            page_idx: job.page_idx,
+            zoom_thousandths: job.zoom_thousandths,
+            pass: job.pass,
+            sub_rect: job.sub_rect,
+        })
+    } else {
+        None
+    }
+}
+
+/// Background document worker pool with bounded request queue (`cap = 16`), bounded priority render
+/// queue (`cap = 32`, `P0Visible > P1NearPrefetch > P2FarPrefetch`), hot parse pool (`cap = 2`),
+/// `2–4` parallel rasterizer threads, active-window & `viewport_gen` cancellation, 48 MB Pin-Visible
+/// LRU tile cache, wake callbacks, and dedicated async PNG blob persistence worker.
 pub struct DocWorkerPool {
     req_tx: Option<Sender<WorkerEnvelope>>,
+    resp_tx: Sender<DocResponse>,
     resp_rx: Receiver<DocResponse>,
     blob_tx: Option<Sender<BlobPersistMsg>>,
     tile_cache: Arc<Mutex<TileCache>>,
     scratch_pool: Arc<ScratchPool>,
+    hot_docs: Arc<RwLock<HotDocPool>>,
     doc_epochs: Arc<Mutex<HashMap<DocumentId, u64>>>,
     viewport_gen: Arc<AtomicU64>,
+    active_window: Arc<RwLock<Option<ActiveRenderWindow>>>,
+    wake_callback: Arc<RwLock<Option<WakeCallback>>>,
+    priority_queue: Arc<PriorityRenderQueue>,
     open_doc_count: Arc<AtomicUsize>,
     backend_kind: BackendKind,
     backend_status: String,
@@ -386,7 +682,7 @@ impl std::fmt::Debug for DocWorkerPool {
 }
 
 impl DocWorkerPool {
-    /// Spawns a document worker pool storing region crop PNGs in `blob_dir` with a 24 MB tile cache.
+    /// Spawns a document worker pool storing region crop PNGs in `blob_dir` with a 48 MB tile cache.
     #[must_use]
     pub fn new(blob_dir: impl Into<PathBuf>) -> Self {
         Self::with_max_cache_bytes(blob_dir, DEFAULT_TILE_CACHE_MAX_BYTES)
@@ -414,10 +710,15 @@ impl DocWorkerPool {
         let hot_docs = Arc::new(RwLock::new(HotDocPool::new(MAX_HOT_OPEN_DOCS)));
         let doc_epochs = Arc::new(Mutex::new(HashMap::new()));
         let viewport_gen = Arc::new(AtomicU64::new(0));
+        let active_window = Arc::new(RwLock::new(None));
+        let wake_callback = Arc::new(RwLock::new(None));
+        let priority_queue = Arc::new(PriorityRenderQueue::new(
+            PRIORITY_RENDER_QUEUE_CAPACITY,
+            Arc::clone(&active_window),
+        ));
         let open_doc_count = Arc::new(AtomicUsize::new(0));
 
         let (req_tx, req_rx) = bounded::<WorkerEnvelope>(RENDER_QUEUE_CAPACITY);
-        let (render_tx, render_rx) = bounded::<RenderJob>(RENDER_QUEUE_CAPACITY);
         let (resp_tx, resp_rx) = unbounded::<DocResponse>();
         let (blob_tx, blob_rx) = bounded::<BlobPersistMsg>(BLOB_PERSIST_QUEUE_CAPACITY);
         let persist_blob_dir = blob_dir.clone();
@@ -427,25 +728,29 @@ impl DocWorkerPool {
             .unwrap_or(2);
         let mut raster_handles = Vec::with_capacity(raster_thread_count);
         for idx in 0..raster_thread_count {
-            let r_rx = render_rx.clone();
+            let r_queue = Arc::clone(&priority_queue);
             let r_resp_tx = resp_tx.clone();
+            let r_wake_cb = Arc::clone(&wake_callback);
             let r_engine = Arc::clone(&engine);
             let r_tile_cache = Arc::clone(&tile_cache);
             let r_hot_docs = Arc::clone(&hot_docs);
             let r_doc_epochs = Arc::clone(&doc_epochs);
             let r_viewport_gen = Arc::clone(&viewport_gen);
+            let r_active_window = Arc::clone(&active_window);
             let r_open_count = Arc::clone(&open_doc_count);
             let handle = thread::Builder::new()
                 .name(format!("gloss-doc-raster-{idx}"))
                 .spawn(move || {
                     run_raster_worker_loop(
-                        r_rx,
+                        r_queue,
                         r_resp_tx,
+                        r_wake_cb,
                         r_engine,
                         r_tile_cache,
                         r_hot_docs,
                         r_doc_epochs,
                         r_viewport_gen,
+                        r_active_window,
                         r_open_count,
                     );
                 })
@@ -453,10 +758,14 @@ impl DocWorkerPool {
             raster_handles.push(handle);
         }
 
+        let worker_queue = Arc::clone(&priority_queue);
+        let worker_resp_tx = resp_tx.clone();
+        let worker_wake_cb = Arc::clone(&wake_callback);
         let worker_cache = Arc::clone(&tile_cache);
         let worker_hot_docs = Arc::clone(&hot_docs);
         let worker_epochs = Arc::clone(&doc_epochs);
         let worker_viewport_gen = Arc::clone(&viewport_gen);
+        let worker_active_window = Arc::clone(&active_window);
         let worker_open_count = Arc::clone(&open_doc_count);
         let worker_engine = Arc::clone(&engine);
 
@@ -465,13 +774,15 @@ impl DocWorkerPool {
             .spawn(move || {
                 run_worker_loop(
                     req_rx,
-                    render_tx,
-                    resp_tx,
+                    worker_queue,
+                    worker_resp_tx,
+                    worker_wake_cb,
                     worker_engine,
                     worker_cache,
                     worker_hot_docs,
                     worker_epochs,
                     worker_viewport_gen,
+                    worker_active_window,
                     worker_open_count,
                     blob_dir,
                 );
@@ -487,12 +798,17 @@ impl DocWorkerPool {
 
         Self {
             req_tx: Some(req_tx),
+            resp_tx,
             resp_rx,
             blob_tx: Some(blob_tx),
             tile_cache,
             scratch_pool,
+            hot_docs,
             doc_epochs,
             viewport_gen,
+            active_window,
+            wake_callback,
+            priority_queue,
             open_doc_count,
             backend_kind,
             backend_status,
@@ -502,10 +818,66 @@ impl DocWorkerPool {
         }
     }
 
+    /// Registers or clears the UI repaint wake callback invoked whenever a response is sent.
+    pub fn set_wake_callback(&self, callback: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let mut guard = self
+            .wake_callback
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = callback;
+    }
+
+    /// Updates the active viewport/prefetch render window, pins visible pages in [`TileCache`],
+    /// prunes out-of-window tiles, and emits [`DocResponse::PageRenderCancelled`] for queued
+    /// pass requests that fell outside the new window.
+    pub fn set_active_render_window(&self, window: Option<ActiveRenderWindow>) {
+        let normalized = window.map(|win| ActiveRenderWindow {
+            doc_id: win.doc_id,
+            visible_min: win.visible_min.min(win.visible_max),
+            visible_max: win.visible_min.max(win.visible_max),
+            window_min: win.window_min.min(win.window_max),
+            window_max: win.window_min.max(win.window_max),
+        });
+        {
+            let mut guard = self
+                .active_window
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = normalized;
+        }
+        {
+            let mut cache = self.tile_cache.lock().unwrap_or_else(|e| e.into_inner());
+            match normalized {
+                Some(win) => {
+                    cache.set_pinned_pages(win.doc_id, win.visible_min, win.visible_max);
+                    cache.retain_page_range(win.doc_id, win.window_min, win.window_max);
+                }
+                None => {
+                    cache.clear_pinned_pages();
+                }
+            }
+        }
+        if let Some(win) = normalized {
+            let cancelled = self.priority_queue.prune_outside_window(win);
+            for job in cancelled {
+                if let Some(resp) = cancelled_response_for_job(&job) {
+                    let _ = send_response(&self.resp_tx, &self.wake_callback, resp);
+                }
+            }
+        }
+    }
+
     /// Atomically increments the global viewport generation counter, preemptively invalidating
     /// any queued or in-flight [`DocRequest::RenderPagePass`] jobs carrying an older generation.
     pub fn bump_viewport_gen(&self) -> u64 {
-        self.viewport_gen.fetch_add(1, Ordering::AcqRel) + 1
+        let next_gen = self.viewport_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let cancelled = self.priority_queue.prune_stale_viewport_gen(next_gen);
+        for job in cancelled {
+            if let Some(resp) = cancelled_response_for_job(&job) {
+                let _ = send_response(&self.resp_tx, &self.wake_callback, resp);
+            }
+        }
+        next_gen
     }
 
     /// Returns the current global viewport generation counter.
@@ -520,13 +892,16 @@ impl DocWorkerPool {
         &self.scratch_pool
     }
 
-    /// Non-blocking submission to the bounded request queue (`cap = 16`).
+    /// Non-blocking submission to the worker pool.
     ///
-    /// Pre-cancelled render requests and stale [`DocRequest::RenderPagePass`] requests whose
-    /// `viewport_gen < current_viewport_gen()` are dropped cleanly without occupying a queue slot.
-    /// Submitting [`DocRequest::CloseDocument`] advances that document's epoch so any queued stale
-    /// renders for the closed document are skipped cleanly.
-    /// Returns [`DocError::QueueFull`] when the queue is at capacity.
+    /// - [`DocRequest::RenderPagePass`]: pre-cancelled, old `viewport_gen`, or out-of-window requests
+    ///   emit [`DocResponse::PageRenderCancelled`] immediately without occupying a queue slot.
+    ///   If the target document is already open in the pool, the request bypasses the FIFO command
+    ///   channel and goes straight into the bounded priority render queue (`cap = 32`); otherwise it
+    ///   flows through the bounded command channel (`cap = 16`) behind pending open requests.
+    /// - [`DocRequest::CloseDocument`]: advances the document's epoch and prunes queued jobs for
+    ///   that document, emitting [`DocResponse::PageRenderCancelled`] for pruned pass requests.
+    /// - Returns [`DocError::QueueFull`] when the bounded command queue (`cap = 16`) is full.
     pub fn try_submit(&self, req: DocRequest) -> Result<(), DocError> {
         let (epoch, bumped_doc_id) = match &req {
             DocRequest::RenderPage { doc_id, cancel, .. } => {
@@ -537,16 +912,79 @@ impl DocWorkerPool {
             }
             DocRequest::RenderPagePass {
                 doc_id,
+                page_idx,
+                zoom,
+                pass,
+                priority,
                 viewport_gen,
+                sub_rect,
                 cancel,
-                ..
             } => {
+                let effective_zoom = effective_zoom_for_pass(*zoom, *pass);
+                let zoom_thousandths = zoom_to_thousandths(effective_zoom);
+                let base_zoom_thousandths = zoom_to_thousandths(if zoom.is_finite() {
+                    zoom.max(MIN_ZOOM)
+                } else {
+                    1.0
+                });
+                let outside_window = self
+                    .active_window
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some_and(|win| !win.contains(*doc_id, *page_idx));
+
                 if cancel.is_cancelled()
                     || *viewport_gen < self.viewport_gen.load(Ordering::Acquire)
+                    || outside_window
                 {
+                    let _ = send_response(
+                        &self.resp_tx,
+                        &self.wake_callback,
+                        DocResponse::PageRenderCancelled {
+                            doc_id: *doc_id,
+                            page_idx: *page_idx,
+                            zoom_thousandths,
+                            pass: *pass,
+                            sub_rect: *sub_rect,
+                        },
+                    );
                     return Ok(());
                 }
-                (current_doc_epoch(&self.doc_epochs, *doc_id), None)
+
+                let epoch = current_doc_epoch(&self.doc_epochs, *doc_id);
+                let doc_already_open = self
+                    .hot_docs
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entries
+                    .contains_key(doc_id);
+
+                if doc_already_open {
+                    let job = RenderJob {
+                        doc_id: *doc_id,
+                        page_idx: *page_idx,
+                        zoom: *zoom,
+                        zoom_thousandths,
+                        base_zoom_thousandths,
+                        pass: *pass,
+                        priority: *priority,
+                        from_pass_api: true,
+                        req_viewport_gen: Some(*viewport_gen),
+                        sub_rect: *sub_rect,
+                        cancel: cancel.clone(),
+                        epoch,
+                        submit_seq: 0,
+                    };
+                    let cancelled = self.priority_queue.push(job);
+                    for cancelled_job in cancelled {
+                        if let Some(resp) = cancelled_response_for_job(&cancelled_job) {
+                            let _ = send_response(&self.resp_tx, &self.wake_callback, resp);
+                        }
+                    }
+                    return Ok(());
+                }
+
+                (epoch, None)
             }
             DocRequest::CloseDocument { doc_id } => {
                 let next_epoch = bump_doc_epoch(&self.doc_epochs, *doc_id);
@@ -557,7 +995,17 @@ impl DocWorkerPool {
 
         let tx = self.req_tx.as_ref().ok_or(DocError::DocumentNotLoaded)?;
         match tx.try_send(WorkerEnvelope { req, epoch }) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if let Some(doc_id) = bumped_doc_id {
+                    let pruned = self.priority_queue.prune_doc(doc_id);
+                    for job in pruned {
+                        if let Some(resp) = cancelled_response_for_job(&job) {
+                            let _ = send_response(&self.resp_tx, &self.wake_callback, resp);
+                        }
+                    }
+                }
+                Ok(())
+            }
             Err(TrySendError::Full(_)) => {
                 if let Some(doc_id) = bumped_doc_id {
                     let mut guard = self.doc_epochs.lock().unwrap_or_else(|e| e.into_inner());
@@ -661,6 +1109,7 @@ impl Drop for DocWorkerPool {
         if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
         }
+        self.priority_queue.close();
         for handle in self.raster_handles.drain(..) {
             let _ = handle.join();
         }
@@ -689,6 +1138,15 @@ fn run_blob_persist_loop(rx: Receiver<BlobPersistMsg>, blob_dir: PathBuf) {
     }
 }
 
+fn effective_zoom_for_pass(zoom: f32, pass: RenderPass) -> f32 {
+    let base_zoom = if zoom.is_finite() { zoom } else { 1.0 };
+    match pass {
+        RenderPass::PreviewPass1 => (base_zoom * PASS1_PREVIEW_SCALE).max(MIN_ZOOM),
+        RenderPass::PrefetchPreview => (base_zoom * PREFETCH_P2_PREVIEW_SCALE).max(MIN_ZOOM),
+        RenderPass::HiResPass2 => base_zoom.max(MIN_ZOOM),
+    }
+}
+
 fn zoom_to_thousandths(zoom: f32) -> u32 {
     let clamped = if zoom.is_finite() {
         zoom.clamp(0.05, 16.0)
@@ -698,13 +1156,17 @@ fn zoom_to_thousandths(zoom: f32) -> u32 {
     (clamped * 1000.0).round().max(1.0) as u32
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_render_stale(
     cancel: &CancellationToken,
     doc_id: DocumentId,
+    page_idx: u32,
     expected_epoch: u64,
     doc_epochs: &Mutex<HashMap<DocumentId, u64>>,
     req_viewport_gen: Option<u64>,
     viewport_gen: &AtomicU64,
+    active_window: &RwLock<Option<ActiveRenderWindow>>,
+    from_pass_api: bool,
 ) -> bool {
     if cancel.is_cancelled() || current_doc_epoch(doc_epochs, doc_id) != expected_epoch {
         return true;
@@ -714,42 +1176,42 @@ fn is_render_stale(
             return true;
         }
     }
+    if from_pass_api {
+        let win_opt = *active_window.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(win) = win_opt {
+            if !win.contains(doc_id, page_idx) {
+                return true;
+            }
+        }
+    }
     false
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_raster_worker_loop(
-    render_rx: Receiver<RenderJob>,
+    priority_queue: Arc<PriorityRenderQueue>,
     resp_tx: Sender<DocResponse>,
+    wake_callback: Arc<RwLock<Option<WakeCallback>>>,
     engine: Arc<PdfEngine>,
     tile_cache: Arc<Mutex<TileCache>>,
     hot_docs: Arc<RwLock<HotDocPool>>,
     doc_epochs: Arc<Mutex<HashMap<DocumentId, u64>>>,
     viewport_gen: Arc<AtomicU64>,
+    active_window: Arc<RwLock<Option<ActiveRenderWindow>>>,
     open_doc_count: Arc<AtomicUsize>,
 ) {
-    while let Ok(job) = render_rx.recv() {
-        if is_render_stale(
-            &job.cancel,
-            job.doc_id,
-            job.epoch,
-            &doc_epochs,
-            job.req_viewport_gen,
-            &viewport_gen,
-        ) {
-            continue;
-        }
-
+    while let Some(job) = priority_queue.pop() {
         if let Some(response) = handle_render_page(
             job,
             &engine,
             &doc_epochs,
             &viewport_gen,
+            &active_window,
             &tile_cache,
             &hot_docs,
             &open_doc_count,
         ) {
-            if resp_tx.send(response).is_err() {
+            if !send_response(&resp_tx, &wake_callback, response) {
                 break;
             }
         }
@@ -759,13 +1221,15 @@ fn run_raster_worker_loop(
 #[allow(clippy::too_many_arguments)]
 fn run_worker_loop(
     req_rx: Receiver<WorkerEnvelope>,
-    render_tx: Sender<RenderJob>,
+    priority_queue: Arc<PriorityRenderQueue>,
     resp_tx: Sender<DocResponse>,
+    wake_callback: Arc<RwLock<Option<WakeCallback>>>,
     engine: Arc<PdfEngine>,
     tile_cache: Arc<Mutex<TileCache>>,
     hot_docs: Arc<RwLock<HotDocPool>>,
     doc_epochs: Arc<Mutex<HashMap<DocumentId, u64>>>,
     viewport_gen: Arc<AtomicU64>,
+    active_window: Arc<RwLock<Option<ActiveRenderWindow>>>,
     open_doc_count: Arc<AtomicUsize>,
     blob_dir: PathBuf,
 ) {
@@ -786,7 +1250,7 @@ fn run_worker_loop(
                         error: err.to_string(),
                     },
                 };
-                if resp_tx.send(response).is_err() {
+                if !send_response(&resp_tx, &wake_callback, response) {
                     break;
                 }
             }
@@ -796,21 +1260,43 @@ fn run_worker_loop(
                 zoom,
                 cancel,
             } => {
-                if is_render_stale(&cancel, doc_id, epoch, &doc_epochs, None, &viewport_gen) {
+                if is_render_stale(
+                    &cancel,
+                    doc_id,
+                    page_idx,
+                    epoch,
+                    &doc_epochs,
+                    None,
+                    &viewport_gen,
+                    &active_window,
+                    false,
+                ) {
                     continue;
                 }
+                let effective_zoom = effective_zoom_for_pass(zoom, RenderPass::HiResPass2);
+                let zoom_thousandths = zoom_to_thousandths(effective_zoom);
                 let job = RenderJob {
                     doc_id,
                     page_idx,
                     zoom,
+                    zoom_thousandths,
+                    base_zoom_thousandths: zoom_thousandths,
                     pass: RenderPass::HiResPass2,
+                    priority: RenderPriority::P0Visible,
+                    from_pass_api: false,
                     req_viewport_gen: None,
                     sub_rect: None,
                     cancel,
                     epoch,
+                    submit_seq: 0,
                 };
-                if render_tx.send(job).is_err() {
-                    break;
+                let cancelled = priority_queue.push(job);
+                for cancelled_job in cancelled {
+                    if let Some(resp) = cancelled_response_for_job(&cancelled_job) {
+                        if !send_response(&resp_tx, &wake_callback, resp) {
+                            return;
+                        }
+                    }
                 }
             }
             DocRequest::RenderPagePass {
@@ -818,32 +1304,66 @@ fn run_worker_loop(
                 page_idx,
                 zoom,
                 pass,
+                priority,
                 viewport_gen: req_gen,
                 sub_rect,
                 cancel,
             } => {
+                let effective_zoom = effective_zoom_for_pass(zoom, pass);
+                let zoom_thousandths = zoom_to_thousandths(effective_zoom);
+                let base_zoom_thousandths = zoom_to_thousandths(if zoom.is_finite() {
+                    zoom.max(MIN_ZOOM)
+                } else {
+                    1.0
+                });
                 if is_render_stale(
                     &cancel,
                     doc_id,
+                    page_idx,
                     epoch,
                     &doc_epochs,
                     Some(req_gen),
                     &viewport_gen,
+                    &active_window,
+                    true,
                 ) {
+                    if !send_response(
+                        &resp_tx,
+                        &wake_callback,
+                        DocResponse::PageRenderCancelled {
+                            doc_id,
+                            page_idx,
+                            zoom_thousandths,
+                            pass,
+                            sub_rect,
+                        },
+                    ) {
+                        break;
+                    }
                     continue;
                 }
                 let job = RenderJob {
                     doc_id,
                     page_idx,
                     zoom,
+                    zoom_thousandths,
+                    base_zoom_thousandths,
                     pass,
+                    priority,
+                    from_pass_api: true,
                     req_viewport_gen: Some(req_gen),
                     sub_rect,
                     cancel,
                     epoch,
+                    submit_seq: 0,
                 };
-                if render_tx.send(job).is_err() {
-                    break;
+                let cancelled = priority_queue.push(job);
+                for cancelled_job in cancelled {
+                    if let Some(resp) = cancelled_response_for_job(&cancelled_job) {
+                        if !send_response(&resp_tx, &wake_callback, resp) {
+                            return;
+                        }
+                    }
                 }
             }
             DocRequest::ExtractText {
@@ -871,7 +1391,7 @@ fn run_worker_loop(
                         error: err.to_string(),
                     },
                 };
-                if resp_tx.send(response).is_err() {
+                if !send_response(&resp_tx, &wake_callback, response) {
                     break;
                 }
             }
@@ -904,7 +1424,7 @@ fn run_worker_loop(
                         error: err.to_string(),
                     },
                 };
-                if resp_tx.send(response).is_err() {
+                if !send_response(&resp_tx, &wake_callback, response) {
                     break;
                 }
             }
@@ -935,13 +1455,28 @@ fn run_worker_loop(
                         error: err.to_string(),
                     },
                 };
-                if resp_tx.send(response).is_err() {
+                if !send_response(&resp_tx, &wake_callback, response) {
                     break;
                 }
             }
             DocRequest::CloseDocument { doc_id } => {
-                // Immediately drop the backend parser instance to release document RAM
-                // and evict every cached CPU tile belonging to this document.
+                // Immediately drop the backend parser instance to release document RAM,
+                // evict every cached CPU tile belonging to this document, and prune any
+                // remaining queued jobs for this document.
+                {
+                    let mut win_guard = active_window.write().unwrap_or_else(|e| e.into_inner());
+                    if win_guard.is_some_and(|w| w.doc_id == doc_id) {
+                        *win_guard = None;
+                    }
+                }
+                let pruned = priority_queue.prune_doc(doc_id);
+                for job in pruned {
+                    if let Some(resp) = cancelled_response_for_job(&job) {
+                        if !send_response(&resp_tx, &wake_callback, resp) {
+                            return;
+                        }
+                    }
+                }
                 let hot_count = hot_docs
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -967,7 +1502,7 @@ fn run_worker_loop(
                         error: err.to_string(),
                     },
                 };
-                if resp_tx.send(response).is_err() {
+                if !send_response(&resp_tx, &wake_callback, response) {
                     break;
                 }
             }
@@ -979,7 +1514,7 @@ fn run_worker_loop(
                         error: err.to_string(),
                     },
                 };
-                if resp_tx.send(response).is_err() {
+                if !send_response(&resp_tx, &wake_callback, response) {
                     break;
                 }
             }
@@ -1005,7 +1540,7 @@ fn run_worker_loop(
                         error: err.to_string(),
                     },
                 };
-                if resp_tx.send(response).is_err() {
+                if !send_response(&resp_tx, &wake_callback, response) {
                     break;
                 }
             }
@@ -1023,7 +1558,7 @@ fn run_worker_loop(
                     imported,
                     errors,
                 };
-                if resp_tx.send(response).is_err() {
+                if !send_response(&resp_tx, &wake_callback, response) {
                     break;
                 }
             }
@@ -1080,11 +1615,13 @@ fn handle_open_document(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_render_page(
     job: RenderJob,
     engine: &PdfEngine,
     doc_epochs: &Mutex<HashMap<DocumentId, u64>>,
     viewport_gen: &AtomicU64,
+    active_window: &RwLock<Option<ActiveRenderWindow>>,
     tile_cache: &Arc<Mutex<TileCache>>,
     hot_docs: &Arc<RwLock<HotDocPool>>,
     open_doc_count: &AtomicUsize,
@@ -1093,30 +1630,66 @@ fn handle_render_page(
         doc_id,
         page_idx,
         zoom,
+        zoom_thousandths,
+        base_zoom_thousandths: _,
         pass,
+        priority: _,
+        from_pass_api,
         req_viewport_gen,
         sub_rect,
         cancel,
         epoch: expected_epoch,
+        submit_seq: _,
     } = job;
+
+    let cancelled_resp = || {
+        if from_pass_api {
+            Some(DocResponse::PageRenderCancelled {
+                doc_id,
+                page_idx,
+                zoom_thousandths,
+                pass,
+                sub_rect,
+            })
+        } else {
+            None
+        }
+    };
+
+    let failed_resp = |error: String| {
+        if from_pass_api {
+            Some(DocResponse::PageRenderFailed {
+                doc_id,
+                page_idx,
+                zoom_thousandths,
+                pass,
+                sub_rect,
+                error,
+            })
+        } else {
+            Some(DocResponse::RequestFailed {
+                context: format!("render_page(doc={doc_id}, page={page_idx})"),
+                error,
+            })
+        }
+    };
 
     if is_render_stale(
         &cancel,
         doc_id,
+        page_idx,
         expected_epoch,
         doc_epochs,
         req_viewport_gen,
         viewport_gen,
+        active_window,
+        from_pass_api,
     ) {
-        return None;
+        return cancelled_resp();
     }
 
     let started = Instant::now();
-    let effective_zoom = match pass {
-        RenderPass::PreviewPass1 => (zoom * PASS1_PREVIEW_SCALE).max(MIN_ZOOM),
-        RenderPass::HiResPass2 => zoom,
-    };
-    let zoom_thousandths = zoom_to_thousandths(effective_zoom);
+    let effective_zoom = effective_zoom_for_pass(zoom, pass);
     let key = TileKey {
         doc_id,
         page_idx,
@@ -1161,43 +1734,43 @@ fn handle_render_page(
     let doc = match get_or_reopen_doc(hot_docs, doc_id, engine, open_doc_count) {
         Ok(d) => d,
         Err(err) => {
-            return Some(DocResponse::RequestFailed {
-                context: format!("render_page(doc={doc_id}, page={page_idx})"),
-                error: err.to_string(),
-            });
+            return failed_resp(err.to_string());
         }
     };
 
     if is_render_stale(
         &cancel,
         doc_id,
+        page_idx,
         expected_epoch,
         doc_epochs,
         req_viewport_gen,
         viewport_gen,
+        active_window,
+        from_pass_api,
     ) {
-        return None;
+        return cancelled_resp();
     }
 
     let rendered = match doc.render_page_region(page_idx, effective_zoom, sub_rect) {
         Ok(r) => r,
         Err(err) => {
-            return Some(DocResponse::RequestFailed {
-                context: format!("render_page(doc={doc_id}, page={page_idx})"),
-                error: err.to_string(),
-            });
+            return failed_resp(err.to_string());
         }
     };
 
     if is_render_stale(
         &cancel,
         doc_id,
+        page_idx,
         expected_epoch,
         doc_epochs,
         req_viewport_gen,
         viewport_gen,
+        active_window,
+        from_pass_api,
     ) {
-        return None;
+        return cancelled_resp();
     }
 
     let pdf_cache_bytes = if sub_rect.is_none() {
@@ -1206,9 +1779,19 @@ fn handle_render_page(
             height: rendered.height,
             rgba: Arc::clone(&rendered.rgba),
         };
+        let active_win_snapshot = *active_window.read().unwrap_or_else(|e| e.into_inner());
         let mut cache = tile_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.insert(key, tile);
-        cache.retain_page_window(doc_id, page_idx);
+        match active_win_snapshot {
+            Some(win) => {
+                if win.doc_id == doc_id {
+                    cache.retain_page_range(doc_id, win.window_min, win.window_max);
+                }
+            }
+            None => {
+                cache.retain_page_window(doc_id, page_idx);
+            }
+        }
         cache.current_bytes()
     } else {
         tile_cache
@@ -2162,6 +2745,7 @@ mod tests {
             page_idx: 0,
             zoom: 1.0,
             pass: RenderPass::PreviewPass1,
+            priority: RenderPriority::P0Visible,
             viewport_gen: gen,
             sub_rect: None,
             cancel: CancellationToken::new(),
@@ -2193,6 +2777,7 @@ mod tests {
             page_idx: 0,
             zoom: 3.0,
             pass: RenderPass::HiResPass2,
+            priority: RenderPriority::P0Visible,
             viewport_gen: gen,
             sub_rect: Some(sub_rect),
             cancel: CancellationToken::new(),
@@ -2257,6 +2842,7 @@ mod tests {
                 page_idx: 0,
                 zoom: 1.0,
                 pass: RenderPass::PreviewPass1,
+                priority: RenderPriority::P0Visible,
                 viewport_gen: old_gen,
                 sub_rect: None,
                 cancel: CancellationToken::new(),
@@ -2264,16 +2850,17 @@ mod tests {
             .unwrap();
         }
 
-        // Bump viewport_gen: all queued old_gen tasks must be preemptively dropped!
+        // Bump viewport_gen: all queued old_gen tasks must be preemptively cancelled!
         let new_gen = pool.bump_viewport_gen();
         assert_eq!(new_gen, old_gen + 1);
 
-        // Submitting an already-stale task is dropped immediately at try_submit
+        // Submitting an already-stale task emits PageRenderCancelled immediately at try_submit
         pool.try_submit(DocRequest::RenderPagePass {
             doc_id,
             page_idx: 0,
             zoom: 1.0,
             pass: RenderPass::PreviewPass1,
+            priority: RenderPriority::P0Visible,
             viewport_gen: old_gen,
             sub_rect: None,
             cancel: CancellationToken::new(),
@@ -2286,6 +2873,7 @@ mod tests {
             page_idx: 0,
             zoom: 1.0,
             pass: RenderPass::HiResPass2,
+            priority: RenderPriority::P0Visible,
             viewport_gen: new_gen,
             sub_rect: None,
             cancel: CancellationToken::new(),
@@ -2294,23 +2882,836 @@ mod tests {
 
         let _ = release_tx.send(());
 
-        // Expect DocumentOpened, followed ONLY by the single fresh HiResPass2 render
+        // Expect 1 DocumentOpened, 6 PageRenderCancelled (5 queued + 1 immediate),
+        // and ONLY 1 fresh PageRendered (HiResPass2).
+        let mut opened_count = 0usize;
+        let mut cancelled_count = 0usize;
+        let mut rendered_passes = Vec::new();
+        for _ in 0..8 {
+            match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+                DocResponse::DocumentOpened { .. } => opened_count += 1,
+                DocResponse::PageRenderCancelled {
+                    doc_id: resp_doc,
+                    page_idx,
+                    zoom_thousandths,
+                    pass,
+                    sub_rect,
+                } => {
+                    assert_eq!(resp_doc, doc_id);
+                    assert_eq!(page_idx, 0);
+                    assert_eq!(zoom_thousandths, 350);
+                    assert_eq!(pass, RenderPass::PreviewPass1);
+                    assert_eq!(sub_rect, None);
+                    cancelled_count += 1;
+                }
+                DocResponse::PageRendered { pass, .. } => rendered_passes.push(pass),
+                other => panic!("unexpected response: {other:?}"),
+            }
+        }
+        assert_eq!(opened_count, 1);
+        assert_eq!(cancelled_count, 6);
+        assert_eq!(rendered_passes, vec![RenderPass::HiResPass2]);
+        assert!(
+            pool.recv_timeout(Duration::from_millis(120)).is_none(),
+            "no extra responses must remain after preempted renders"
+        );
+
+        drop(pool);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn priority_queue_schedules_p0_before_p1_before_p2_and_evicts_p2_on_overflow() {
+        use std::collections::HashSet;
+
+        struct GatedState {
+            entered: HashSet<u32>,
+            released: HashSet<u32>,
+            rendered_order: Vec<(u32, u32)>,
+        }
+
+        struct GatedDoc {
+            state: Arc<Mutex<GatedState>>,
+            cv: Arc<Condvar>,
+        }
+
+        impl LoadedPdfDocument for GatedDoc {
+            fn page_count(&self) -> u32 {
+                250
+            }
+
+            fn page_metrics(&self, _page_idx: u32) -> Result<PageMetrics, DocError> {
+                Ok(PageMetrics {
+                    width_pt: 200.0,
+                    height_pt: 200.0,
+                })
+            }
+
+            fn render_page(&self, page_idx: u32, zoom: f32) -> Result<RenderedPage, DocError> {
+                if page_idx >= 100 {
+                    let mut guard = self.state.lock().unwrap();
+                    guard.entered.insert(page_idx);
+                    self.cv.notify_all();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !guard.released.contains(&page_idx) {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (next, _) = self.cv.wait_timeout(guard, rem).unwrap();
+                        guard = next;
+                    }
+                } else {
+                    let mut guard = self.state.lock().unwrap();
+                    guard
+                        .rendered_order
+                        .push((page_idx, zoom_to_thousandths(zoom)));
+                }
+                Ok(RenderedPage {
+                    width: 64,
+                    height: 64,
+                    rgba: Arc::from(vec![200u8; 64 * 64 * 4]),
+                })
+            }
+
+            fn extract_chars(&self, _page_idx: u32) -> Result<Vec<CharBox>, DocError> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct GatedBackend {
+            state: Arc<Mutex<GatedState>>,
+            cv: Arc<Condvar>,
+        }
+
+        impl PdfBackend for GatedBackend {
+            fn kind(&self) -> BackendKind {
+                BackendKind::Hayro
+            }
+
+            fn open_file(&self, _path: &Path) -> Result<Box<dyn LoadedPdfDocument>, DocError> {
+                Ok(Box::new(GatedDoc {
+                    state: Arc::clone(&self.state),
+                    cv: Arc::clone(&self.cv),
+                }))
+            }
+        }
+
+        // 1. Direct unit check of PriorityRenderQueue ordering, in-place upgrade, and cap=32 overflow.
+        let doc_direct = DocumentId::new();
+        let active_win_arc = Arc::new(RwLock::new(Some(ActiveRenderWindow {
+            doc_id: doc_direct,
+            visible_min: 10,
+            visible_max: 11,
+            window_min: 9,
+            window_max: 60,
+        })));
+        let direct_q =
+            PriorityRenderQueue::new(PRIORITY_RENDER_QUEUE_CAPACITY, Arc::clone(&active_win_arc));
+
+        let make_job = |page_idx: u32, pass: RenderPass, priority: RenderPriority| RenderJob {
+            doc_id: doc_direct,
+            page_idx,
+            zoom: 1.0,
+            zoom_thousandths: zoom_to_thousandths(effective_zoom_for_pass(1.0, pass)),
+            base_zoom_thousandths: 1000,
+            pass,
+            priority,
+            from_pass_api: true,
+            req_viewport_gen: Some(1),
+            sub_rect: None,
+            cancel: CancellationToken::new(),
+            epoch: 0,
+            submit_seq: 0,
+        };
+
+        assert!(direct_q
+            .push(make_job(
+                15,
+                RenderPass::PrefetchPreview,
+                RenderPriority::P2FarPrefetch
+            ))
+            .is_empty());
+        assert!(direct_q
+            .push(make_job(
+                14,
+                RenderPass::PrefetchPreview,
+                RenderPriority::P2FarPrefetch
+            ))
+            .is_empty());
+        assert!(direct_q
+            .push(make_job(
+                13,
+                RenderPass::HiResPass2,
+                RenderPriority::P1NearPrefetch
+            ))
+            .is_empty());
+        assert!(direct_q
+            .push(make_job(
+                12,
+                RenderPass::HiResPass2,
+                RenderPriority::P1NearPrefetch
+            ))
+            .is_empty());
+        assert!(direct_q
+            .push(make_job(
+                10,
+                RenderPass::PreviewPass1,
+                RenderPriority::P0Visible
+            ))
+            .is_empty());
+        // Upgrading page 10 from PreviewPass1 -> HiResPass2 replaces in place and returns old job.
+        let upgraded = direct_q.push(make_job(
+            10,
+            RenderPass::HiResPass2,
+            RenderPriority::P0Visible,
+        ));
+        assert_eq!(upgraded.len(), 1);
+        assert_eq!(upgraded[0].pass, RenderPass::PreviewPass1);
+
+        // Pop order must be strictly P0 (10), then closer P1 (12 before 13), then closer P2 (14 before 15).
+        let pop_pages: Vec<(u32, RenderPriority, RenderPass)> = (0..5)
+            .map(|_| {
+                let j = direct_q.pop().unwrap();
+                (j.page_idx, j.priority, j.pass)
+            })
+            .collect();
+        assert_eq!(
+            pop_pages,
+            vec![
+                (10, RenderPriority::P0Visible, RenderPass::HiResPass2),
+                (12, RenderPriority::P1NearPrefetch, RenderPass::HiResPass2),
+                (13, RenderPriority::P1NearPrefetch, RenderPass::HiResPass2),
+                (
+                    14,
+                    RenderPriority::P2FarPrefetch,
+                    RenderPass::PrefetchPreview
+                ),
+                (
+                    15,
+                    RenderPriority::P2FarPrefetch,
+                    RenderPass::PrefetchPreview
+                ),
+            ]
+        );
+
+        // 2. End-to-end DocWorkerPool verification with gated rasterizer threads.
+        let dir = temp_test_dir("worker-priority-queue");
+        let state = Arc::new(Mutex::new(GatedState {
+            entered: HashSet::new(),
+            released: HashSet::new(),
+            rendered_order: Vec::new(),
+        }));
+        let cv = Arc::new(Condvar::new());
+        let engine = PdfEngine::with_backend(
+            Box::new(GatedBackend {
+                state: Arc::clone(&state),
+                cv: Arc::clone(&cv),
+            }),
+            "gated mock",
+        );
+        let pool = DocWorkerPool::with_engine(&dir, DEFAULT_TILE_CACHE_MAX_BYTES, engine);
+        let raster_threads = pool.raster_handles.len();
+
+        let dummy_pdf = dir.join("dummy.pdf");
+        fs::write(&dummy_pdf, create_minimal_test_pdf(&["Dummy"])).unwrap();
+        let doc_id = DocumentId::new();
+
+        pool.try_submit(DocRequest::OpenDocument {
+            doc_id: Some(doc_id),
+            path: dummy_pdf,
+        })
+        .unwrap();
         assert!(matches!(
             pool.recv_timeout(Duration::from_secs(2)),
             Some(DocResponse::DocumentOpened { .. })
         ));
-        match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
-            DocResponse::PageRendered { pass, .. } => {
-                assert_eq!(pass, RenderPass::HiResPass2);
-            }
-            other => panic!("expected single fresh PageRendered, got: {other:?}"),
+
+        pool.set_active_render_window(Some(ActiveRenderWindow {
+            doc_id,
+            visible_min: 10,
+            visible_max: 10,
+            window_min: 0,
+            window_max: 200,
+        }));
+
+        let vgen = pool.current_viewport_gen();
+        // Occupy all N rasterizer threads using blocker pages 100..100+N.
+        for offset in 0..raster_threads as u32 {
+            pool.try_submit(DocRequest::RenderPagePass {
+                doc_id,
+                page_idx: 100 + offset,
+                zoom: 1.0,
+                pass: RenderPass::HiResPass2,
+                priority: RenderPriority::P0Visible,
+                viewport_gen: vgen,
+                sub_rect: None,
+                cancel: CancellationToken::new(),
+            })
+            .unwrap();
         }
-        assert!(
-            pool.recv_timeout(Duration::from_millis(120)).is_none(),
-            "all stale old_gen renders must have been preemptively dropped"
+        {
+            let mut guard = state.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while guard.entered.len() < raster_threads {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "timed out waiting for raster threads to block"
+                );
+                let (next, _) = cv.wait_timeout(guard, rem).unwrap();
+                guard = next;
+            }
+        }
+
+        // Fill all 32 slots in priority_queue: 29 P2 tasks (pages 20..49) + 2 P1 tasks (11, 12) + 1 P0 task (10).
+        for p in (20..49u32).rev() {
+            pool.try_submit(DocRequest::RenderPagePass {
+                doc_id,
+                page_idx: p,
+                zoom: 1.0,
+                pass: RenderPass::PrefetchPreview,
+                priority: RenderPriority::P2FarPrefetch,
+                viewport_gen: vgen,
+                sub_rect: None,
+                cancel: CancellationToken::new(),
+            })
+            .unwrap();
+        }
+        for p in [12u32, 11u32] {
+            pool.try_submit(DocRequest::RenderPagePass {
+                doc_id,
+                page_idx: p,
+                zoom: 1.0,
+                pass: RenderPass::HiResPass2,
+                priority: RenderPriority::P1NearPrefetch,
+                viewport_gen: vgen,
+                sub_rect: None,
+                cancel: CancellationToken::new(),
+            })
+            .unwrap();
+        }
+        pool.try_submit(DocRequest::RenderPagePass {
+            doc_id,
+            page_idx: 10,
+            zoom: 1.0,
+            pass: RenderPass::PreviewPass1,
+            priority: RenderPriority::P0Visible,
+            viewport_gen: vgen,
+            sub_rect: None,
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+
+        // Queue is now at capacity = 32.
+        // Submitting another P0Visible (page 9) must evict the worst queued P2 (page 48) and emit PageRenderCancelled.
+        pool.try_submit(DocRequest::RenderPagePass {
+            doc_id,
+            page_idx: 9,
+            zoom: 1.0,
+            pass: RenderPass::HiResPass2,
+            priority: RenderPriority::P0Visible,
+            viewport_gen: vgen,
+            sub_rect: None,
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+        match pool.recv_timeout(Duration::from_secs(1)).unwrap() {
+            DocResponse::PageRenderCancelled {
+                page_idx,
+                pass,
+                zoom_thousandths,
+                ..
+            } => {
+                assert_eq!(page_idx, 48);
+                assert_eq!(pass, RenderPass::PrefetchPreview);
+                assert_eq!(zoom_thousandths, 500);
+            }
+            other => panic!("expected PageRenderCancelled for evicted P2 page 48, got: {other:?}"),
+        }
+
+        // Submitting a new far P2 (page 55) when queue is full of P0/P1/closer P2 must be shed immediately.
+        pool.try_submit(DocRequest::RenderPagePass {
+            doc_id,
+            page_idx: 55,
+            zoom: 1.0,
+            pass: RenderPass::PrefetchPreview,
+            priority: RenderPriority::P2FarPrefetch,
+            viewport_gen: vgen,
+            sub_rect: None,
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+        match pool.recv_timeout(Duration::from_secs(1)).unwrap() {
+            DocResponse::PageRenderCancelled {
+                page_idx,
+                pass,
+                zoom_thousandths,
+                ..
+            } => {
+                assert_eq!(page_idx, 55);
+                assert_eq!(pass, RenderPass::PrefetchPreview);
+                assert_eq!(zoom_thousandths, 500);
+            }
+            other => panic!("expected PageRenderCancelled for shed P2 page 55, got: {other:?}"),
+        }
+
+        // Release ONLY ONE blocker thread (page 100) so the queue drains strictly sequentially on 1 worker.
+        {
+            let mut guard = state.lock().unwrap();
+            guard.released.insert(100);
+            cv.notify_all();
+        }
+
+        // Drain 1 blocker + 32 surviving queued renders (= 33 PageRendered messages).
+        let mut rendered_pages = Vec::new();
+        for _ in 0..33 {
+            match pool.recv_timeout(Duration::from_secs(5)).unwrap() {
+                DocResponse::PageRendered {
+                    page_idx,
+                    zoom_thousandths,
+                    ..
+                } => {
+                    if page_idx < 100 {
+                        rendered_pages.push((page_idx, zoom_thousandths));
+                    }
+                }
+                other => panic!("unexpected response while draining priority queue: {other:?}"),
+            }
+        }
+
+        // Release remaining blockers so pool drops cleanly.
+        {
+            let mut guard = state.lock().unwrap();
+            for offset in 1..raster_threads as u32 {
+                guard.released.insert(100 + offset);
+            }
+            cv.notify_all();
+        }
+
+        let order_recorded = state.lock().unwrap().rendered_order.clone();
+        assert_eq!(order_recorded.len(), 32);
+        // First 2 must be P0Visible (page 10 at 350 and page 9 at 1000: 10 has distance 0, 9 has distance 1).
+        assert_eq!(order_recorded[0], (10, 350));
+        assert_eq!(order_recorded[1], (9, 1000));
+        // Next 2 must be P1NearPrefetch (11 then 12 at 1000).
+        assert_eq!(order_recorded[2], (11, 1000));
+        assert_eq!(order_recorded[3], (12, 1000));
+        // Remaining 28 must be P2FarPrefetch in ascending distance from visible page 10 (20..=47 at 500).
+        let expected_p2: Vec<(u32, u32)> = (20..48u32).map(|p| (p, 500)).collect();
+        assert_eq!(&order_recorded[4..], expected_p2.as_slice());
+        assert_eq!(rendered_pages, order_recorded);
+
+        drop(pool);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_stale_drop_and_render_error_emit_cancelled_and_failed_and_invoke_wake_callback() {
+        let dir = temp_test_dir("worker-cancel-fail-wake");
+        let pdf_path = dir.join("multi.pdf");
+        let pages: Vec<String> = (0..12).map(|i| format!("Page {i}")).collect();
+        let page_refs: Vec<&str> = pages.iter().map(String::as_str).collect();
+        fs::write(&pdf_path, create_minimal_test_pdf(&page_refs)).unwrap();
+
+        let pool = DocWorkerPool::new(&dir);
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_count_cb = Arc::clone(&wake_count);
+        pool.set_wake_callback(Some(Arc::new(move || {
+            wake_count_cb.fetch_add(1, Ordering::AcqRel);
+        })));
+
+        let doc_id = DocumentId::new();
+        pool.try_submit(DocRequest::OpenDocument {
+            doc_id: Some(doc_id),
+            path: pdf_path,
+        })
+        .unwrap();
+        assert!(matches!(
+            pool.recv_timeout(Duration::from_secs(2)),
+            Some(DocResponse::DocumentOpened { .. })
+        ));
+        assert!(wake_count.load(Ordering::Acquire) >= 1);
+
+        // Set active window [6..=10] with visible page 7 pinned.
+        pool.set_active_render_window(Some(ActiveRenderWindow {
+            doc_id,
+            visible_min: 7,
+            visible_max: 7,
+            window_min: 6,
+            window_max: 10,
+        }));
+
+        let vgen = pool.current_viewport_gen();
+        let wakes_before = wake_count.load(Ordering::Acquire);
+
+        // 1. Out-of-window RenderPagePass (page 2) is dropped immediately and emits PageRenderCancelled.
+        pool.try_submit(DocRequest::RenderPagePass {
+            doc_id,
+            page_idx: 2,
+            zoom: 1.0,
+            pass: RenderPass::PrefetchPreview,
+            priority: RenderPriority::P2FarPrefetch,
+            viewport_gen: vgen,
+            sub_rect: None,
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+        match pool.recv_timeout(Duration::from_secs(1)).unwrap() {
+            DocResponse::PageRenderCancelled {
+                doc_id: r_doc,
+                page_idx,
+                zoom_thousandths,
+                pass,
+                sub_rect,
+            } => {
+                assert_eq!(r_doc, doc_id);
+                assert_eq!(page_idx, 2);
+                assert_eq!(zoom_thousandths, 500);
+                assert_eq!(pass, RenderPass::PrefetchPreview);
+                assert_eq!(sub_rect, None);
+            }
+            other => panic!("expected PageRenderCancelled for out-of-window page, got: {other:?}"),
+        }
+
+        // 2. Pre-cancelled token emits PageRenderCancelled and invokes wake_callback.
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+        pool.try_submit(DocRequest::RenderPagePass {
+            doc_id,
+            page_idx: 7,
+            zoom: 1.0,
+            pass: RenderPass::PreviewPass1,
+            priority: RenderPriority::P0Visible,
+            viewport_gen: vgen,
+            sub_rect: None,
+            cancel: pre_cancel,
+        })
+        .unwrap();
+        match pool.recv_timeout(Duration::from_secs(1)).unwrap() {
+            DocResponse::PageRenderCancelled {
+                page_idx,
+                zoom_thousandths,
+                pass,
+                ..
+            } => {
+                assert_eq!(page_idx, 7);
+                assert_eq!(zoom_thousandths, 350);
+                assert_eq!(pass, RenderPass::PreviewPass1);
+            }
+            other => panic!("expected PageRenderCancelled for pre-cancelled token, got: {other:?}"),
+        }
+
+        // 3. Render pinned page 7 and far-window page 10 inside [6..=10]:
+        //    handle_render_page must retain window [6..=10] (NOT retain_page_window(10))
+        //    so both page 7 and page 10 remain cached.
+        pool.try_submit(DocRequest::RenderPagePass {
+            doc_id,
+            page_idx: 7,
+            zoom: 1.0,
+            pass: RenderPass::HiResPass2,
+            priority: RenderPriority::P0Visible,
+            viewport_gen: vgen,
+            sub_rect: None,
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+        assert!(matches!(
+            pool.recv_timeout(Duration::from_secs(2)),
+            Some(DocResponse::PageRendered {
+                page_idx: 7,
+                cache_hit: false,
+                ..
+            })
+        ));
+        pool.try_submit(DocRequest::RenderPagePass {
+            doc_id,
+            page_idx: 10,
+            zoom: 1.0,
+            pass: RenderPass::HiResPass2,
+            priority: RenderPriority::P1NearPrefetch,
+            viewport_gen: vgen,
+            sub_rect: None,
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+        assert!(matches!(
+            pool.recv_timeout(Duration::from_secs(2)),
+            Some(DocResponse::PageRendered {
+                page_idx: 10,
+                cache_hit: false,
+                ..
+            })
+        ));
+        assert_eq!(pool.cache_len(), 2);
+
+        // Moving active window to [0..=5] keeps pinned visible page or prunes unpinned out-of-window tiles.
+        // Note: page 7 is unpinned once visible moves to 0..=1, so both 7 and 10 are pruned!
+        pool.set_active_render_window(Some(ActiveRenderWindow {
+            doc_id,
+            visible_min: 0,
+            visible_max: 1,
+            window_min: 0,
+            window_max: 5,
+        }));
+        assert_eq!(pool.cache_len(), 0);
+
+        // 4. Out-of-bounds page (page 99 of 12-page PDF) inside window [0..=105] emits structured PageRenderFailed.
+        pool.set_active_render_window(Some(ActiveRenderWindow {
+            doc_id,
+            visible_min: 0,
+            visible_max: 0,
+            window_min: 0,
+            window_max: 105,
+        }));
+        pool.try_submit(DocRequest::RenderPagePass {
+            doc_id,
+            page_idx: 99,
+            zoom: 1.0,
+            pass: RenderPass::HiResPass2,
+            priority: RenderPriority::P0Visible,
+            viewport_gen: vgen,
+            sub_rect: None,
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+        match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+            DocResponse::PageRenderFailed {
+                doc_id: r_doc,
+                page_idx,
+                zoom_thousandths,
+                pass,
+                sub_rect,
+                error,
+            } => {
+                assert_eq!(r_doc, doc_id);
+                assert_eq!(page_idx, 99);
+                assert_eq!(zoom_thousandths, 1000);
+                assert_eq!(pass, RenderPass::HiResPass2);
+                assert_eq!(sub_rect, None);
+                assert!(!error.is_empty());
+            }
+            other => panic!("expected PageRenderFailed for invalid page_idx 99, got: {other:?}"),
+        }
+
+        // 5. Unloaded document in RenderPagePass also emits structured PageRenderFailed.
+        let unknown_doc = DocumentId::new();
+        pool.set_active_render_window(None);
+        pool.try_submit(DocRequest::RenderPagePass {
+            doc_id: unknown_doc,
+            page_idx: 0,
+            zoom: 1.0,
+            pass: RenderPass::PreviewPass1,
+            priority: RenderPriority::P0Visible,
+            viewport_gen: vgen,
+            sub_rect: None,
+            cancel: CancellationToken::new(),
+        })
+        .unwrap();
+        match pool.recv_timeout(Duration::from_secs(2)).unwrap() {
+            DocResponse::PageRenderFailed {
+                doc_id: r_doc,
+                page_idx,
+                zoom_thousandths,
+                pass,
+                error,
+                ..
+            } => {
+                assert_eq!(r_doc, unknown_doc);
+                assert_eq!(page_idx, 0);
+                assert_eq!(zoom_thousandths, 350);
+                assert_eq!(pass, RenderPass::PreviewPass1);
+                assert!(error.contains("not loaded"), "unexpected error: {error}");
+            }
+            other => panic!("expected PageRenderFailed for unloaded doc, got: {other:?}"),
+        }
+
+        // Exactly 6 responses emitted since wakes_before:
+        // 2x PageRenderCancelled + 2x PageRendered + 2x PageRenderFailed.
+        let wakes_after = wake_count.load(Ordering::Acquire);
+        assert_eq!(
+            wakes_after - wakes_before,
+            6,
+            "wake_callback must be invoked once per emitted DocResponse"
         );
 
         drop(pool);
+
+        // 6. Deterministic queued-job prune on set_active_render_window:
+        //    hold rasterizer threads on BlockingMockBackend while OpenDocument completes?
+        //    Even cleaner: block all raster threads with a gated doc, queue page 12,
+        //    shrink window to [0..=5], and assert PageRenderCancelled arrives immediately.
+        struct HoldState {
+            entered: usize,
+            release: bool,
+        }
+        struct HoldDoc {
+            state: Arc<Mutex<HoldState>>,
+            cv: Arc<Condvar>,
+        }
+        impl LoadedPdfDocument for HoldDoc {
+            fn page_count(&self) -> u32 {
+                20
+            }
+            fn page_metrics(&self, _page_idx: u32) -> Result<PageMetrics, DocError> {
+                Ok(PageMetrics {
+                    width_pt: 100.0,
+                    height_pt: 100.0,
+                })
+            }
+            fn render_page(&self, page_idx: u32, _zoom: f32) -> Result<RenderedPage, DocError> {
+                if page_idx < 10 {
+                    let mut guard = self.state.lock().unwrap();
+                    guard.entered += 1;
+                    self.cv.notify_all();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !guard.release {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (next, _) = self.cv.wait_timeout(guard, rem).unwrap();
+                        guard = next;
+                    }
+                }
+                Ok(RenderedPage {
+                    width: 32,
+                    height: 32,
+                    rgba: Arc::from(vec![255u8; 32 * 32 * 4]),
+                })
+            }
+            fn extract_chars(&self, _page_idx: u32) -> Result<Vec<CharBox>, DocError> {
+                Ok(Vec::new())
+            }
+        }
+        struct HoldBackend {
+            state: Arc<Mutex<HoldState>>,
+            cv: Arc<Condvar>,
+        }
+        impl PdfBackend for HoldBackend {
+            fn kind(&self) -> BackendKind {
+                BackendKind::Hayro
+            }
+            fn open_file(&self, _path: &Path) -> Result<Box<dyn LoadedPdfDocument>, DocError> {
+                Ok(Box::new(HoldDoc {
+                    state: Arc::clone(&self.state),
+                    cv: Arc::clone(&self.cv),
+                }))
+            }
+        }
+
+        let hold_state = Arc::new(Mutex::new(HoldState {
+            entered: 0,
+            release: false,
+        }));
+        let hold_cv = Arc::new(Condvar::new());
+        let hold_engine = PdfEngine::with_backend(
+            Box::new(HoldBackend {
+                state: Arc::clone(&hold_state),
+                cv: Arc::clone(&hold_cv),
+            }),
+            "hold mock",
+        );
+        let hold_pool = DocWorkerPool::with_engine(&dir, DEFAULT_TILE_CACHE_MAX_BYTES, hold_engine);
+        let hold_wake = Arc::new(AtomicUsize::new(0));
+        let hold_wake_cb = Arc::clone(&hold_wake);
+        hold_pool.set_wake_callback(Some(Arc::new(move || {
+            hold_wake_cb.fetch_add(1, Ordering::AcqRel);
+        })));
+        let hold_threads = hold_pool.raster_handles.len();
+
+        let hold_pdf = dir.join("hold.pdf");
+        fs::write(&hold_pdf, create_minimal_test_pdf(&["Hold"])).unwrap();
+        let hold_doc = DocumentId::new();
+        hold_pool
+            .try_submit(DocRequest::OpenDocument {
+                doc_id: Some(hold_doc),
+                path: hold_pdf,
+            })
+            .unwrap();
+        assert!(matches!(
+            hold_pool.recv_timeout(Duration::from_secs(2)),
+            Some(DocResponse::DocumentOpened { .. })
+        ));
+        hold_pool.set_active_render_window(Some(ActiveRenderWindow {
+            doc_id: hold_doc,
+            visible_min: 0,
+            visible_max: 9,
+            window_min: 0,
+            window_max: 15,
+        }));
+        let hold_vgen = hold_pool.current_viewport_gen();
+        for p in 0..hold_threads as u32 {
+            hold_pool
+                .try_submit(DocRequest::RenderPagePass {
+                    doc_id: hold_doc,
+                    page_idx: p,
+                    zoom: 1.0,
+                    pass: RenderPass::HiResPass2,
+                    priority: RenderPriority::P0Visible,
+                    viewport_gen: hold_vgen,
+                    sub_rect: None,
+                    cancel: CancellationToken::new(),
+                })
+                .unwrap();
+        }
+        {
+            let mut guard = hold_state.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while guard.entered < hold_threads {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for hold raster threads");
+                let (next, _) = hold_cv.wait_timeout(guard, rem).unwrap();
+                guard = next;
+            }
+        }
+
+        // Queue page 14 while workers are occupied, then shrink window to [0..=5].
+        hold_pool
+            .try_submit(DocRequest::RenderPagePass {
+                doc_id: hold_doc,
+                page_idx: 14,
+                zoom: 1.0,
+                pass: RenderPass::PrefetchPreview,
+                priority: RenderPriority::P2FarPrefetch,
+                viewport_gen: hold_vgen,
+                sub_rect: None,
+                cancel: CancellationToken::new(),
+            })
+            .unwrap();
+        let wake_before_prune = hold_wake.load(Ordering::Acquire);
+        hold_pool.set_active_render_window(Some(ActiveRenderWindow {
+            doc_id: hold_doc,
+            visible_min: 0,
+            visible_max: 1,
+            window_min: 0,
+            window_max: 5,
+        }));
+        match hold_pool.recv_timeout(Duration::from_secs(1)).unwrap() {
+            DocResponse::PageRenderCancelled {
+                doc_id: r_doc,
+                page_idx,
+                zoom_thousandths,
+                pass,
+                ..
+            } => {
+                assert_eq!(r_doc, hold_doc);
+                assert_eq!(page_idx, 14);
+                assert_eq!(zoom_thousandths, 500);
+                assert_eq!(pass, RenderPass::PrefetchPreview);
+            }
+            other => panic!("expected PageRenderCancelled from window prune, got: {other:?}"),
+        }
+        assert_eq!(hold_wake.load(Ordering::Acquire), wake_before_prune + 1);
+
+        // Release held threads (pages 0..hold_threads are still inside [0..=5], wait: if hold_threads <= 4,
+        // pages 0..4 are inside [0..=5] -> emit PageRendered; if outside, emit PageRenderCancelled).
+        {
+            let mut guard = hold_state.lock().unwrap();
+            guard.release = true;
+            hold_cv.notify_all();
+        }
+        drop(hold_pool);
         let _ = fs::remove_dir_all(&dir);
     }
 }

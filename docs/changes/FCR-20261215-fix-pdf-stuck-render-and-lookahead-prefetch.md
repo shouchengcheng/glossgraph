@@ -64,7 +64,7 @@
 - **数据模型 / SQLite Schema 变更**：
   - 无。
 - **是否需要同步更新 `docs/architecture/ARCHITECTURE.md`**：
-  - [ ] 是
+  - [x] 是
   - [x] 否（不涉及跨 Crate 单向依赖边界或持久化数据模型变更）
 
 ---
@@ -93,9 +93,9 @@
 ---
 
 ## 6. 验证记录（Verification）
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] `cargo test --workspace`
+- [x] `cargo fmt --all -- --check`
+- [x] `cargo clippy --workspace --all-targets -- -D warnings`
+- [x] `cargo test --workspace`
 - **核心验证覆盖**：
   1. `DocWorkerPool`：提交混排 `P2`/`P1`/`P0` 任务时严格先消费 `P0`，再 `P1`，最后 `P2`；窗外/被取消任务必发 `PageRenderCancelled`；错误必发 `PageRenderFailed`；每次回包触发唤醒回调。
   2. `TileCache` & GPU 缓存：`48 MB` 硬预算下当前可见页（Pin）永不被 LRU 自逐或被远距预取逐出；GPU 淘汰回调同步清除 `rendered_page_scales`。
@@ -105,3 +105,8 @@
 
 ## 7. 回溯与回滚指引（Rollback）
 本次变更不涉及 SQLite Schema 迁移或持久化格式修改，影响面隔离在文档渲染调度与内存/显存缓存层。若需回滚，可直接 `git revert` 对应提交恢复原有调度策略，不影响用户工作区与数据库数据。
+
+## 完成记录 (Completed)
+- 实际改动：`crates/gloss-doc/src/{backend,lib,tile_cache,worker}.rs`、`crates/gloss-ui/src/*`（reader_pane/view_model 等）、`apps/gloss-app/src/{app,controller}.rs`、`tests/e2e_closed_loop.rs`。
+- 与草案差异：新增 `PageRenderCancelled`/`PageRenderFailed` 响应；以 `ActiveRenderWindow` 取代滚动时 `viewport_gen` 递增；新增 `render_cancel_retries` 有界重试。
+- 验证：fmt / clippy -D warnings / test --workspace 全部通过（约 215 个测试）。

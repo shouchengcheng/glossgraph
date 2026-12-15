@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use gloss_core::DocumentId;
 use lru::LruCache;
 
-/// Default hard memory ceiling for cached rendered PDF tiles (24 MB).
-pub const DEFAULT_TILE_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+/// Default hard memory ceiling for cached rendered PDF tiles (48 MB).
+pub const DEFAULT_TILE_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
 
 /// Default sliding window size (current page ± 1 = 3 pages) retained per active document.
 pub const DEFAULT_SLIDING_WINDOW_PAGES: u32 = 3;
@@ -40,11 +40,24 @@ impl RenderedTile {
     }
 }
 
-/// Byte-quota-bounded LRU cache of rendered PDF page bitmaps.
+fn is_range_pinned(
+    pinned_range: Option<(DocumentId, u32, u32)>,
+    doc_id: DocumentId,
+    page_idx: u32,
+) -> bool {
+    matches!(
+        pinned_range,
+        Some((pinned_doc, min_page, max_page))
+            if pinned_doc == doc_id && page_idx >= min_page && page_idx <= max_page
+    )
+}
+
+/// Byte-quota-bounded LRU cache of rendered PDF page bitmaps with visible-page pin protection.
 pub struct TileCache {
     lru: LruCache<TileKey, RenderedTile>,
     current_bytes: usize,
     max_bytes: usize,
+    pinned_range: Option<(DocumentId, u32, u32)>,
 }
 
 impl std::fmt::Debug for TileCache {
@@ -53,6 +66,7 @@ impl std::fmt::Debug for TileCache {
             .field("len", &self.lru.len())
             .field("current_bytes", &self.current_bytes)
             .field("max_bytes", &self.max_bytes)
+            .field("pinned_range", &self.pinned_range)
             .finish()
     }
 }
@@ -71,6 +85,7 @@ impl TileCache {
             lru: LruCache::unbounded(),
             current_bytes: 0,
             max_bytes,
+            pinned_range: None,
         }
     }
 
@@ -78,6 +93,27 @@ impl TileCache {
     #[must_use]
     pub fn with_default_limit() -> Self {
         Self::default()
+    }
+
+    /// Pins the currently visible page range `[visible_min, visible_max]` for `doc_id`
+    /// so LRU eviction and window retention never evict visible pages.
+    pub fn set_pinned_pages(&mut self, doc_id: DocumentId, visible_min: u32, visible_max: u32) {
+        self.pinned_range = Some((
+            doc_id,
+            visible_min.min(visible_max),
+            visible_min.max(visible_max),
+        ));
+    }
+
+    /// Clears any active visible-page pin range.
+    pub fn clear_pinned_pages(&mut self) {
+        self.pinned_range = None;
+    }
+
+    /// Returns `true` if `(doc_id, page_idx)` is currently pinned against eviction.
+    #[must_use]
+    pub fn is_page_pinned(&self, doc_id: DocumentId, page_idx: u32) -> bool {
+        is_range_pinned(self.pinned_range, doc_id, page_idx)
     }
 
     /// Retrieves a cached tile and promotes it to the most-recently-used position.
@@ -107,26 +143,39 @@ impl TileCache {
         self.lru.get(&best_key).cloned()
     }
 
-    /// Inserts a rendered tile, evicting oldest entries until `current_bytes <= max_bytes`.
+    /// Inserts a rendered tile, evicting oldest non-pinned entries until `current_bytes <= max_bytes`.
     ///
-    /// If `tile.byte_len() > self.max_bytes`, the tile is not inserted (though any existing
-    /// entry for `key` is removed) so `current_bytes <= max_bytes` always holds.
-    /// Returns `true` if the tile was stored in the cache.
+    /// Pinned visible pages are never evicted by LRU or prefetch insertions; if a pinned visible
+    /// page itself exceeds `max_bytes` (or only pinned pages remain), it is still inserted so
+    /// high-DPI visible pages never self-evict. Unpinned tiles that exceed `max_bytes` or cannot
+    /// fit without evicting pinned pages are rejected (`false`).
     pub fn insert(&mut self, key: TileKey, tile: RenderedTile) -> bool {
         if let Some(previous) = self.lru.pop(&key) {
             self.current_bytes = self.current_bytes.saturating_sub(previous.byte_len());
         }
 
         let tile_bytes = tile.byte_len();
-        if tile_bytes > self.max_bytes {
+        let key_is_pinned = self.is_page_pinned(key.doc_id, key.page_idx);
+        if !key_is_pinned && tile_bytes > self.max_bytes {
             return false;
         }
 
         while self.current_bytes.saturating_add(tile_bytes) > self.max_bytes {
-            if let Some((_, evicted)) = self.lru.pop_lru() {
-                self.current_bytes = self.current_bytes.saturating_sub(evicted.byte_len());
-            } else {
+            let victim_key = self
+                .lru
+                .iter()
+                .rev()
+                .find(|(k, _)| !self.is_page_pinned(k.doc_id, k.page_idx))
+                .map(|(k, _)| *k);
+
+            if let Some(vk) = victim_key {
+                if let Some(evicted) = self.lru.pop(&vk) {
+                    self.current_bytes = self.current_bytes.saturating_sub(evicted.byte_len());
+                }
+            } else if key_is_pinned {
                 break;
+            } else {
+                return false;
             }
         }
 
@@ -147,6 +196,9 @@ impl TileCache {
             }
         });
         self.current_bytes = self.current_bytes.saturating_sub(freed);
+        if matches!(self.pinned_range, Some((pinned_doc, _, _)) if pinned_doc == doc_id) {
+            self.clear_pinned_pages();
+        }
     }
 
     /// Alias for [`Self::invalidate_doc`] that immediately evicts all cached tiles for `doc_id`.
@@ -154,16 +206,17 @@ impl TileCache {
         self.invalidate_doc(doc_id);
     }
 
-    /// Enforces a 3-page sliding window around `center_page` for `doc_id`, evicting any cached
-    /// tiles belonging to `doc_id` whose `page_idx` lies outside
-    /// `[center_page.saturating_sub(1), center_page.saturating_add(1)]`.
-    pub fn retain_page_window(&mut self, doc_id: DocumentId, center_page: u32) {
-        let half_window = DEFAULT_SLIDING_WINDOW_PAGES / 2;
-        let min_page = center_page.saturating_sub(half_window);
-        let max_page = center_page.saturating_add(half_window);
+    /// Retains cached tiles for `doc_id` within `[min_page, max_page]` as well as any pinned
+    /// visible pages, evicting all other tiles belonging to `doc_id`.
+    pub fn retain_page_range(&mut self, doc_id: DocumentId, min_page: u32, max_page: u32) {
+        let min_p = min_page.min(max_page);
+        let max_p = min_page.max(max_page);
+        let pinned_range = self.pinned_range;
         let mut freed = 0usize;
         self.lru.retain(|key, tile| {
-            if key.doc_id == doc_id && (key.page_idx < min_page || key.page_idx > max_page) {
+            let outside_range = key.page_idx < min_p || key.page_idx > max_p;
+            let pinned = is_range_pinned(pinned_range, key.doc_id, key.page_idx);
+            if key.doc_id == doc_id && outside_range && !pinned {
                 freed = freed.saturating_add(tile.byte_len());
                 false
             } else {
@@ -171,6 +224,18 @@ impl TileCache {
             }
         });
         self.current_bytes = self.current_bytes.saturating_sub(freed);
+    }
+
+    /// Enforces a 3-page sliding window around `center_page` for `doc_id`, evicting any cached
+    /// non-pinned tiles belonging to `doc_id` whose `page_idx` lies outside
+    /// `[center_page.saturating_sub(1), center_page.saturating_add(1)]`.
+    pub fn retain_page_window(&mut self, doc_id: DocumentId, center_page: u32) {
+        let half_window = DEFAULT_SLIDING_WINDOW_PAGES / 2;
+        self.retain_page_range(
+            doc_id,
+            center_page.saturating_sub(half_window),
+            center_page.saturating_add(half_window),
+        );
     }
 
     /// Evicts all cached tiles belonging to documents other than `active_doc_id`.
@@ -185,12 +250,16 @@ impl TileCache {
             }
         });
         self.current_bytes = self.current_bytes.saturating_sub(freed);
+        if matches!(self.pinned_range, Some((pinned_doc, _, _)) if pinned_doc != active_doc_id) {
+            self.clear_pinned_pages();
+        }
     }
 
     /// Clears all entries from the cache.
     pub fn clear(&mut self) {
         self.lru.clear();
         self.current_bytes = 0;
+        self.clear_pinned_pages();
     }
 
     /// Returns the total byte size of all cached RGBA buffers currently retained.
@@ -443,19 +512,19 @@ mod tests {
     }
 
     #[test]
-    fn tile_cache_enforces_24mb_budget_and_3_page_sliding_window() {
-        assert_eq!(DEFAULT_TILE_CACHE_MAX_BYTES, 24 * 1024 * 1024);
+    fn tile_cache_enforces_48mb_budget_and_page_range_window() {
+        assert_eq!(DEFAULT_TILE_CACHE_MAX_BYTES, 48 * 1024 * 1024);
         assert_eq!(DEFAULT_SLIDING_WINDOW_PAGES, 3);
 
         let mut cache = TileCache::with_default_limit();
-        assert_eq!(cache.max_bytes(), 24 * 1024 * 1024);
+        assert_eq!(cache.max_bytes(), 48 * 1024 * 1024);
 
         let doc_a = DocumentId::new();
         let doc_b = DocumentId::new();
 
-        // Insert 7 pages of 4 MB each (= 28 MB > 24 MB): LRU budget must cap at <= 24 MB.
+        // Insert 13 pages of 4 MB each (= 52 MB > 48 MB): LRU budget must cap at <= 48 MB.
         let tile_4mb = 4 * 1024 * 1024;
-        for page_idx in 0..7u32 {
+        for page_idx in 0..13u32 {
             let key = TileKey {
                 doc_id: doc_a,
                 page_idx,
@@ -464,12 +533,12 @@ mod tests {
             assert!(cache.insert(key, make_tile(tile_4mb, page_idx as u8)));
             assert!(
                 cache.current_bytes() <= DEFAULT_TILE_CACHE_MAX_BYTES,
-                "cache bytes {} exceeded 24MB hard limit",
+                "cache bytes {} exceeded 48MB hard limit",
                 cache.current_bytes()
             );
         }
-        assert_eq!(cache.current_bytes(), 24 * 1024 * 1024);
-        assert_eq!(cache.len(), 6);
+        assert_eq!(cache.current_bytes(), 48 * 1024 * 1024);
+        assert_eq!(cache.len(), 12);
         assert!(cache
             .get(&TileKey {
                 doc_id: doc_a,
@@ -478,25 +547,30 @@ mod tests {
             })
             .is_none());
 
-        // Enforce 3-page sliding window centered on page 4 -> retains only pages [3, 4, 5].
-        cache.retain_page_window(doc_a, 4);
+        // retain_page_range keeps [6, 11] (6 pages = 24 MB).
+        cache.retain_page_range(doc_a, 6, 11);
+        assert_eq!(cache.len(), 6);
+        assert_eq!(cache.current_bytes(), 6 * tile_4mb);
+
+        // Enforce 3-page sliding window centered on page 8 -> retains only pages [7, 8, 9].
+        cache.retain_page_window(doc_a, 8);
         assert_eq!(cache.len(), 3);
         assert_eq!(cache.current_bytes(), 3 * tile_4mb);
-        for page_idx in 0..7u32 {
+        for page_idx in 0..13u32 {
             let key = TileKey {
                 doc_id: doc_a,
                 page_idx,
                 zoom_thousandths: 1000,
             };
-            if (3..=5).contains(&page_idx) {
+            if (7..=9).contains(&page_idx) {
                 assert!(
                     cache.get(&key).is_some(),
-                    "page {page_idx} must remain in window [3..=5]"
+                    "page {page_idx} must remain in window [7..=9]"
                 );
             } else {
                 assert!(
                     cache.get(&key).is_none(),
-                    "page {page_idx} must be evicted outside window [3..=5]"
+                    "page {page_idx} must be evicted outside window [7..=9]"
                 );
             }
         }
@@ -525,5 +599,149 @@ mod tests {
         assert!(reused.capacity() >= 4096);
         assert!(reused.is_empty());
         assert_eq!(pool.len(), DEFAULT_SCRATCH_POOL_CAPACITY - 1);
+    }
+
+    #[test]
+    fn tile_cache_pins_visible_pages_against_lru_self_eviction_and_prefetch_overflow() {
+        let doc = DocumentId::new();
+        let other_doc = DocumentId::new();
+        let mut cache = TileCache::new(1000);
+
+        // Pin visible page 7 (normalized order works even when passed reversed).
+        cache.set_pinned_pages(doc, 7, 7);
+        assert!(cache.is_page_pinned(doc, 7));
+        assert!(!cache.is_page_pinned(doc, 8));
+        assert!(!cache.is_page_pinned(other_doc, 7));
+
+        let k7 = TileKey {
+            doc_id: doc,
+            page_idx: 7,
+            zoom_thousandths: 1000,
+        };
+        let k8 = TileKey {
+            doc_id: doc,
+            page_idx: 8,
+            zoom_thousandths: 1000,
+        };
+        let k9 = TileKey {
+            doc_id: doc,
+            page_idx: 9,
+            zoom_thousandths: 1000,
+        };
+        let k10 = TileKey {
+            doc_id: doc,
+            page_idx: 10,
+            zoom_thousandths: 1000,
+        };
+        let k11 = TileKey {
+            doc_id: doc,
+            page_idx: 11,
+            zoom_thousandths: 500,
+        };
+
+        // Insert pinned page 7 first (400B), then prefetch pages 8 (300B) and 9 (300B).
+        // Page 7 is now the oldest (LRU) entry in the cache.
+        assert!(cache.insert(k7, make_tile(400, 7)));
+        assert!(cache.insert(k8, make_tile(300, 8)));
+        assert!(cache.insert(k9, make_tile(300, 9)));
+        assert_eq!(cache.current_bytes(), 1000);
+
+        // Inserting prefetch page 10 (300B) exceeds 1000B: LRU must skip pinned page 7 and evict page 8.
+        assert!(cache.insert(k10, make_tile(300, 10)));
+        assert_eq!(cache.current_bytes(), 1000);
+        assert!(
+            cache.get(&k7).is_some(),
+            "pinned page 7 must not be evicted"
+        );
+        assert!(
+            cache.get(&k8).is_none(),
+            "oldest non-pinned page 8 must be evicted"
+        );
+        assert!(cache.get(&k9).is_some());
+        assert!(cache.get(&k10).is_some());
+
+        // Large unpinned prefetch tile (800B) evicts non-pinned 9 and 10, then refuses to evict pinned 7.
+        assert!(!cache.insert(k11, make_tile(800, 11)));
+        assert_eq!(cache.current_bytes(), 400);
+        assert!(cache.get(&k7).is_some());
+        assert!(cache.get(&k11).is_none());
+
+        // Pin [6, 7] and insert a high-DPI pinned visible page 6 that exceeds remaining/total budget:
+        // pinned pages never self-evict or fail insertion.
+        cache.set_pinned_pages(doc, 7, 6);
+        assert!(cache.is_page_pinned(doc, 6));
+        assert!(cache.is_page_pinned(doc, 7));
+
+        let k6 = TileKey {
+            doc_id: doc,
+            page_idx: 6,
+            zoom_thousandths: 2000,
+        };
+        assert!(cache.insert(k6, make_tile(700, 6)));
+        assert_eq!(cache.current_bytes(), 1100);
+        assert!(cache.get(&k6).is_some());
+        assert!(cache.get(&k7).is_some());
+
+        // Even an oversized pinned visible tile (> max_bytes) inserts cleanly without evicting pinned page 7.
+        let k6_hi = TileKey {
+            doc_id: doc,
+            page_idx: 6,
+            zoom_thousandths: 4000,
+        };
+        assert!(cache.insert(k6_hi, make_tile(1500, 66)));
+        assert!(cache.get(&k6_hi).is_some());
+        assert!(cache.get(&k7).is_some());
+
+        // retain_page_range preserves pinned pages even outside [min_page, max_page],
+        // keeps tiles inside [min_page, max_page], and evicts unpinned out-of-range tiles.
+        let mut range_cache = TileCache::new(5000);
+        range_cache.set_pinned_pages(doc, 7, 7);
+        let r5 = TileKey {
+            doc_id: doc,
+            page_idx: 5,
+            zoom_thousandths: 1000,
+        };
+        let r7 = TileKey {
+            doc_id: doc,
+            page_idx: 7,
+            zoom_thousandths: 1000,
+        };
+        let r9 = TileKey {
+            doc_id: doc,
+            page_idx: 9,
+            zoom_thousandths: 1000,
+        };
+        let r12 = TileKey {
+            doc_id: doc,
+            page_idx: 12,
+            zoom_thousandths: 1000,
+        };
+        assert!(range_cache.insert(r5, make_tile(100, 5)));
+        assert!(range_cache.insert(r7, make_tile(100, 7)));
+        assert!(range_cache.insert(r9, make_tile(100, 9)));
+        assert!(range_cache.insert(r12, make_tile(100, 12)));
+
+        range_cache.retain_page_range(doc, 9, 11);
+        assert!(range_cache.get(&r5).is_none());
+        assert!(
+            range_cache.get(&r7).is_some(),
+            "pinned page 7 must survive retain_page_range([9, 11])"
+        );
+        assert!(range_cache.get(&r9).is_some());
+        assert!(range_cache.get(&r12).is_none());
+        assert_eq!(range_cache.current_bytes(), 200);
+
+        // invalidate_doc / evict_other_documents / clear all reset pinned_range for evicted docs.
+        range_cache.invalidate_doc(doc);
+        assert!(!range_cache.is_page_pinned(doc, 7));
+
+        range_cache.set_pinned_pages(doc, 7, 7);
+        assert!(range_cache.is_page_pinned(doc, 7));
+        range_cache.evict_other_documents(other_doc);
+        assert!(!range_cache.is_page_pinned(doc, 7));
+
+        range_cache.set_pinned_pages(other_doc, 1, 2);
+        range_cache.clear();
+        assert!(!range_cache.is_page_pinned(other_doc, 1));
     }
 }

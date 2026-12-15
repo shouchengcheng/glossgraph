@@ -1432,7 +1432,10 @@ fn e2e_folder_vault_auto_scan_seq_no_multipage_scroll_and_trash_remove() {
 
     ctrl.handle_intent(UiIntent::SyncVisiblePages {
         active_page_idx: 1,
+        visible_range: (0, 2),
+        window_range: (0, 2),
         render_pages: vec![(0, 1.25), (1, 1.25), (2, 1.25)],
+        render_plan: Vec::new(),
         hires_ready: true,
         sub_rects: Vec::new(),
     });
@@ -2607,7 +2610,10 @@ fn e2e_two_pass_render_1_page_ram_budget_and_incremental_vault_scan() {
         AppController::zoom_to_thousandths((target_scale * PASS1_PREVIEW_SCALE).max(0.25));
     ctrl.handle_intent(UiIntent::SyncVisiblePages {
         active_page_idx: 2,
+        visible_range: (1, 3),
+        window_range: (1, 3),
         render_pages: vec![(1, target_scale), (2, target_scale), (3, target_scale)],
+        render_plan: Vec::new(),
         hires_ready: false,
         sub_rects: Vec::new(),
     });
@@ -2637,7 +2643,10 @@ fn e2e_two_pass_render_1_page_ram_budget_and_incremental_vault_scan() {
     ctrl.pending_page_texture = None;
     ctrl.handle_intent(UiIntent::SyncVisiblePages {
         active_page_idx: 2,
+        visible_range: (1, 3),
+        window_range: (1, 3),
         render_pages: vec![(1, target_scale), (2, target_scale), (3, target_scale)],
+        render_plan: Vec::new(),
         hires_ready: true,
         sub_rects: vec![(2, sub_rect)],
     });
@@ -2666,7 +2675,10 @@ fn e2e_two_pass_render_1_page_ram_budget_and_incremental_vault_scan() {
     ctrl.pending_page_texture = None;
     ctrl.handle_intent(UiIntent::SyncVisiblePages {
         active_page_idx: 4,
+        visible_range: (3, 4),
+        window_range: (3, 4),
         render_pages: vec![(3, 1.0), (4, 1.0)],
+        render_plan: Vec::new(),
         hires_ready: true,
         sub_rects: Vec::new(),
     });
@@ -2685,4 +2697,398 @@ fn e2e_two_pass_render_1_page_ram_budget_and_incremental_vault_scan() {
         "scrolling across pages must strictly retain <= 1 page in RAM, got {}",
         ctrl.cached_page_rgba_len()
     );
+}
+
+#[test]
+fn e2e_inflight_cleanup_on_window_cancel_and_page_render_failure() {
+    use gloss_core::Command;
+    use gloss_ui::{PageRenderPlanItem, ReaderRenderPriority};
+
+    let temp = TempDirGuard::new("inflight-cancel-fail-e2e");
+    let data_dir = temp.path.join("workspace_data");
+    let pdf_path = temp.path.join("ten_pages.pdf");
+    let labels: Vec<String> = (1..=10).map(|i| format!("Page {i}")).collect();
+    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    fs::write(&pdf_path, create_minimal_test_pdf(&label_refs)).unwrap();
+
+    let mut ctrl = AppController::open_with_debounce(&data_dir, 25).unwrap();
+    ctrl.open_pdf_path(&pdf_path);
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "ten_pages.pdf opened and page 0 rendered",
+        |c| c.state.snapshot().documents.len() == 1 && c.pending_page_texture.is_some(),
+    );
+    let doc_id = ctrl.active_doc_id.unwrap();
+    ctrl.pending_page_texture.take();
+    ctrl.pending_page_textures.clear();
+
+    // 1. Submit window (0..=6), then immediately move window to (7..=9) -> old jobs cancel cleanly.
+    let plan_old: Vec<PageRenderPlanItem> = (0..=6)
+        .map(|p| PageRenderPlanItem {
+            page_idx: p,
+            scale: 1.5,
+            priority: if p <= 1 {
+                ReaderRenderPriority::P0Visible
+            } else {
+                ReaderRenderPriority::P1NearPrefetch
+            },
+            want_hires: true,
+        })
+        .collect();
+    ctrl.handle_intent(UiIntent::SyncVisiblePages {
+        active_page_idx: 1,
+        visible_range: (0, 1),
+        window_range: (0, 6),
+        render_pages: (0..=6).map(|p| (p, 1.5)).collect(),
+        render_plan: plan_old,
+        hires_ready: true,
+        sub_rects: Vec::new(),
+    });
+    assert!(ctrl.inflight_page_renders_len() > 0);
+
+    let plan_new: Vec<PageRenderPlanItem> = (7..=9)
+        .map(|p| PageRenderPlanItem {
+            page_idx: p,
+            scale: 1.5,
+            priority: if p == 8 {
+                ReaderRenderPriority::P0Visible
+            } else {
+                ReaderRenderPriority::P1NearPrefetch
+            },
+            want_hires: true,
+        })
+        .collect();
+    ctrl.handle_intent(UiIntent::SyncVisiblePages {
+        active_page_idx: 8,
+        visible_range: (8, 8),
+        window_range: (7, 9),
+        render_pages: (7..=9).map(|p| (p, 1.5)).collect(),
+        render_plan: plan_new,
+        hires_ready: true,
+        sub_rects: Vec::new(),
+    });
+
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "window move cancels 0..=6 and finishes 7..=9 with zero inflight leaks",
+        |c| {
+            !c.has_pending_background_work()
+                && c.inflight_page_renders_len() == 0
+                && (7..=9).all(|p| c.has_rendered_page_record(doc_id, p))
+        },
+    );
+    assert_eq!(ctrl.inflight_page_renders_len(), 0);
+
+    // 2. Failing / out-of-bounds page emits PageRenderFailed, clears inflight & records active_page_errors.
+    ctrl.dispatch_command(Command::UpdateDocumentMetadata {
+        doc_id,
+        page_count: 15,
+    })
+    .unwrap();
+    ctrl.handle_intent(UiIntent::SyncVisiblePages {
+        active_page_idx: 12,
+        visible_range: (12, 12),
+        window_range: (12, 12),
+        render_pages: vec![(12, 1.5)],
+        render_plan: vec![PageRenderPlanItem {
+            page_idx: 12,
+            scale: 1.5,
+            priority: ReaderRenderPriority::P0Visible,
+            want_hires: true,
+        }],
+        hires_ready: true,
+        sub_rects: Vec::new(),
+    });
+
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "out-of-bounds page 12 emits PageRenderFailed and clears inflight",
+        |c| !c.has_pending_background_work() && c.active_page_errors().contains_key(&12),
+    );
+    assert_eq!(ctrl.inflight_page_renders_len(), 0);
+    assert!(!ctrl.has_pending_background_work());
+    let empty_page_tex = HashMap::new();
+    let empty_region_tex = HashMap::new();
+    let vm = ctrl.view_model(None, &empty_page_tex, None, &empty_region_tex);
+    assert!(vm
+        .active_page_errors
+        .is_some_and(|errs| errs.contains_key(&12)));
+
+    // Re-syncing the exact same broken page must NOT busy-loop re-submit inflight renders.
+    ctrl.handle_intent(UiIntent::SyncVisiblePages {
+        active_page_idx: 12,
+        visible_range: (12, 12),
+        window_range: (12, 12),
+        render_pages: vec![(12, 1.5)],
+        render_plan: vec![PageRenderPlanItem {
+            page_idx: 12,
+            scale: 1.5,
+            priority: ReaderRenderPriority::P0Visible,
+            want_hires: true,
+        }],
+        hires_ready: true,
+        sub_rects: Vec::new(),
+    });
+    assert_eq!(ctrl.inflight_page_renders_len(), 0);
+
+    // Changing zoom clears page_render_errors so user can retry valid pages cleanly.
+    ctrl.handle_intent(UiIntent::SetPage(0));
+    ctrl.handle_intent(UiIntent::SetZoom(1.25));
+    assert!(ctrl.active_page_errors().is_empty());
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "valid page 0 renders after zoom retry",
+        |c| !c.has_pending_background_work() && c.inflight_page_renders_len() == 0,
+    );
+}
+
+#[test]
+fn e2e_gpu_eviction_sync_prevents_revisit_page_7_deadlock() {
+    use gloss_doc::RenderPass;
+    use gloss_ui::{PageRenderPlanItem, ReaderRenderPriority};
+
+    let temp = TempDirGuard::new("revisit-page7-no-deadlock");
+    let data_dir = temp.path.join("workspace_data");
+    let pdf_path = temp.path.join("ten_pages.pdf");
+    let labels: Vec<String> = (1..=10).map(|i| format!("Page {i}")).collect();
+    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    fs::write(&pdf_path, create_minimal_test_pdf(&label_refs)).unwrap();
+
+    let mut ctrl = AppController::open_with_debounce(&data_dir, 25).unwrap();
+    ctrl.open_pdf_path(&pdf_path);
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "open ten_pages.pdf",
+        |c| c.state.snapshot().documents.len() == 1 && c.pending_page_texture.is_some(),
+    );
+    let doc_id = ctrl.active_doc_id.unwrap();
+    ctrl.pending_page_texture.take();
+    ctrl.pending_page_textures.clear();
+
+    // 1. Render Page 6 (0-based 6 = 第7页).
+    ctrl.handle_intent(UiIntent::SyncVisiblePages {
+        active_page_idx: 6,
+        visible_range: (6, 6),
+        window_range: (5, 7),
+        render_pages: vec![(6, 1.0)],
+        render_plan: vec![PageRenderPlanItem {
+            page_idx: 6,
+            scale: 1.0,
+            priority: ReaderRenderPriority::P0Visible,
+            want_hires: true,
+        }],
+        hires_ready: true,
+        sub_rects: Vec::new(),
+    });
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "initial render of page 6 (第7页)",
+        |c| {
+            !c.has_pending_background_work()
+                && c.pending_page_texture
+                    .as_ref()
+                    .is_some_and(|t| t.doc_id == doc_id && t.page_idx == 6)
+        },
+    );
+    assert!(ctrl.has_rendered_page_record(doc_id, 6));
+    ctrl.pending_page_texture.take();
+    ctrl.pending_page_textures.clear();
+
+    // 2. Scroll away to Page 0, then simulate GPU eviction of Page 6.
+    ctrl.handle_intent(UiIntent::SyncVisiblePages {
+        active_page_idx: 0,
+        visible_range: (0, 0),
+        window_range: (0, 2),
+        render_pages: vec![(0, 1.0)],
+        render_plan: vec![PageRenderPlanItem {
+            page_idx: 0,
+            scale: 1.0,
+            priority: ReaderRenderPriority::P0Visible,
+            want_hires: true,
+        }],
+        hires_ready: true,
+        sub_rects: Vec::new(),
+    });
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "scroll to page 0 completes",
+        |c| !c.has_pending_background_work(),
+    );
+    ctrl.pending_page_texture.take();
+    ctrl.pending_page_textures.clear();
+
+    ctrl.on_page_texture_evicted(doc_id, 6);
+    assert!(!ctrl.has_rendered_page_record(doc_id, 6));
+
+    // 3. Revisit Page 6 -> MUST re-submit & finish rendering Page 6 without deadlock!
+    ctrl.handle_intent(UiIntent::SyncVisiblePages {
+        active_page_idx: 6,
+        visible_range: (6, 6),
+        window_range: (5, 7),
+        render_pages: vec![(6, 1.0)],
+        render_plan: vec![PageRenderPlanItem {
+            page_idx: 6,
+            scale: 1.0,
+            priority: ReaderRenderPriority::P0Visible,
+            want_hires: true,
+        }],
+        hires_ready: true,
+        sub_rects: Vec::new(),
+    });
+    assert!(
+        ctrl.inflight_page_renders_len() > 0,
+        "revisiting evicted page 6 must submit a new render task rather than deadlocking"
+    );
+
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(5),
+        "revisit evicted page 6 finishes rendering",
+        |c| {
+            !c.has_pending_background_work()
+                && c.inflight_page_renders_len() == 0
+                && c.pending_page_texture.as_ref().is_some_and(|t| {
+                    t.doc_id == doc_id && t.page_idx == 6 && t.pass == RenderPass::HiResPass2
+                })
+        },
+    );
+    assert!(ctrl.has_rendered_page_record(doc_id, 6));
+}
+
+#[test]
+fn e2e_direction_aware_downward_prefetch_and_wake_callback() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use gloss_doc::RenderPass;
+    use gloss_ui::{build_direction_prefetch_plan, ReaderRenderPriority, ScrollDirection};
+
+    let temp = TempDirGuard::new("direction-prefetch-wake");
+    let data_dir = temp.path.join("workspace_data");
+    let pdf_path = temp.path.join("ten_pages.pdf");
+    let labels: Vec<String> = (1..=10).map(|i| format!("Prefetch Page {i}")).collect();
+    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    fs::write(&pdf_path, create_minimal_test_pdf(&label_refs)).unwrap();
+
+    let mut ctrl = AppController::open_with_debounce(&data_dir, 25).unwrap();
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_count_cb = Arc::clone(&wake_count);
+    ctrl.set_wake_callback(Arc::new(move || {
+        wake_count_cb.fetch_add(1, Ordering::AcqRel);
+    }));
+
+    ctrl.open_pdf_path(&pdf_path);
+    poll_until(&mut ctrl, Duration::from_secs(5), "open 10-page PDF", |c| {
+        c.state.snapshot().documents.len() == 1 && c.pending_page_texture.is_some()
+    });
+    let doc_id = ctrl.active_doc_id.unwrap();
+    ctrl.pending_page_texture.take();
+    ctrl.pending_page_textures.clear();
+    wake_count.store(0, Ordering::Release);
+
+    let scales = vec![1.0_f32; 10];
+    let (win_min, win_max, plan) =
+        build_direction_prefetch_plan(2, 2, 10, ScrollDirection::Down, &scales, true);
+    assert_eq!((win_min, win_max), (1, 7));
+    assert!(plan
+        .iter()
+        .any(|i| i.page_idx == 2 && i.priority == ReaderRenderPriority::P0Visible && i.want_hires));
+    assert!(plan.iter().any(|i| i.page_idx == 3
+        && i.priority == ReaderRenderPriority::P1NearPrefetch
+        && i.want_hires));
+    assert!(plan.iter().any(|i| i.page_idx == 4
+        && i.priority == ReaderRenderPriority::P1NearPrefetch
+        && i.want_hires));
+    for p in [1, 5, 6, 7] {
+        assert!(plan.iter().any(|i| i.page_idx == p
+            && i.priority == ReaderRenderPriority::P2FarPrefetch
+            && !i.want_hires));
+    }
+
+    let vp_gen_before = ctrl.docs.current_viewport_gen();
+    let render_pages: Vec<(u32, f32)> = plan.iter().map(|i| (i.page_idx, i.scale)).collect();
+    ctrl.handle_intent(UiIntent::SyncVisiblePages {
+        active_page_idx: 2,
+        visible_range: (2, 2),
+        window_range: (win_min, win_max),
+        render_pages,
+        render_plan: plan,
+        hires_ready: true,
+        sub_rects: Vec::new(),
+    });
+    // SyncVisiblePages must NOT bump viewport_gen on scroll.
+    assert_eq!(ctrl.docs.current_viewport_gen(), vp_gen_before);
+    assert_eq!(ctrl.visible_page_range(), (2, 2));
+    assert_eq!(ctrl.window_page_range(), (1, 7));
+
+    poll_until(
+        &mut ctrl,
+        Duration::from_secs(10),
+        "all 7 pages in downward [-1, +5] window render",
+        |c| !c.has_pending_background_work() && c.pending_page_textures.len() == 7,
+    );
+
+    let by_page: HashMap<u32, _> = ctrl
+        .pending_page_textures
+        .iter()
+        .filter(|t| t.doc_id == doc_id)
+        .map(|t| (t.page_idx, t.clone()))
+        .collect();
+
+    for p in 1..=7u32 {
+        assert!(
+            by_page.contains_key(&p),
+            "page {p} inside [-1, +5] window must render"
+        );
+    }
+    for p in [2u32, 3, 4] {
+        assert_eq!(
+            by_page[&p].pass,
+            RenderPass::HiResPass2,
+            "page {p} (P0/P1) must render at HiResPass2"
+        );
+        assert_eq!(by_page[&p].zoom_thousandths, 1000);
+    }
+    for p in [1u32, 5, 6, 7] {
+        assert_eq!(
+            by_page[&p].pass,
+            RenderPass::PrefetchPreview,
+            "page {p} (P2) must render at PrefetchPreview"
+        );
+        assert_eq!(by_page[&p].zoom_thousandths, 500);
+    }
+
+    assert_eq!(ctrl.inflight_page_renders_len(), 0);
+    assert!(ctrl.cached_page_rgba_len() <= 1);
+    assert!(
+        wake_count.load(Ordering::Acquire) > 0,
+        "wake_callback must be invoked when background worker finishes page renders"
+    );
+
+    // Sending a non-hires SyncVisiblePages at the same scale must NOT downgrade already-HiRes pages
+    // or bump viewport_gen.
+    let (_, _, preview_plan) =
+        build_direction_prefetch_plan(2, 2, 10, ScrollDirection::Down, &scales, false);
+    let preview_pages: Vec<(u32, f32)> =
+        preview_plan.iter().map(|i| (i.page_idx, i.scale)).collect();
+    ctrl.pending_page_textures.clear();
+    ctrl.handle_intent(UiIntent::SyncVisiblePages {
+        active_page_idx: 2,
+        visible_range: (2, 2),
+        window_range: (win_min, win_max),
+        render_pages: preview_pages,
+        render_plan: preview_plan,
+        hires_ready: false,
+        sub_rects: Vec::new(),
+    });
+    assert_eq!(ctrl.docs.current_viewport_gen(), vp_gen_before);
+    assert_eq!(ctrl.inflight_page_renders_len(), 0);
+    assert!(ctrl.pending_page_textures.is_empty());
 }
