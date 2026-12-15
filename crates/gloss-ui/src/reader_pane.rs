@@ -6,13 +6,13 @@ use gloss_core::{Anchor, AnchorId, AnchorPayload, AnnotationColor, NormRect};
 
 use crate::theme;
 use crate::view_model::{
-    anchor_pulse_intensity, apply_region_resize_handle, clamp_to_viewport,
+    anchor_pulse_intensity, apply_region_move_delta, apply_region_resize_handle, clamp_to_viewport,
     compute_continuous_doc_layout, compute_visible_page_window, norm_rect_to_screen,
-    position_popover_outside_rect, screen_rect_to_norm, ActiveRegionResize, AnchorPulse,
-    ContinuousDocLayout, PendingReaderSelection, ReaderToolMode, RegionResizeHandle, UiIntent,
-    UiLocalState, UiViewModel, DEFAULT_PAGE_SIZE_PT, DIVIDER_DEBOUNCE_MS, PAGE_VERTICAL_GAP_PT,
-    PASS2_HIRES_SETTLE_MS, READER_HORIZONTAL_MARGIN_PT, SUBTILE_ZOOM_THRESHOLD,
-    VIEWPORT_CLAMP_MARGIN,
+    position_popover_outside_rect, screen_rect_to_norm, ActiveRegionMove, ActiveRegionResize,
+    AnchorPulse, ContinuousDocLayout, PendingReaderSelection, ReaderToolMode, RegionResizeHandle,
+    UiIntent, UiLocalState, UiViewModel, DEFAULT_PAGE_SIZE_PT, DIVIDER_DEBOUNCE_MS,
+    PAGE_VERTICAL_GAP_PT, PASS2_HIRES_SETTLE_MS, READER_HORIZONTAL_MARGIN_PT,
+    REGION_MOVE_COMMIT_THRESHOLD_PT, SUBTILE_ZOOM_THRESHOLD, VIEWPORT_CLAMP_MARGIN,
 };
 
 const MIN_DRAG_PIXELS: f32 = 4.0;
@@ -100,6 +100,8 @@ fn draw_anchor_overlay(
     anchor: &Anchor,
     is_focused: bool,
     active_resize: Option<ActiveRegionResize>,
+    active_move: Option<ActiveRegionMove>,
+    committed_preview_norm: Option<NormRect>,
     focus_pulse: Option<AnchorPulse>,
     now_secs: f64,
 ) {
@@ -114,7 +116,14 @@ fn draw_anchor_overlay(
         } => {
             let draw_norm = active_resize
                 .filter(|r| r.anchor_id == anchor.id)
-                .map_or(*norm_rect, |r| r.preview_rect);
+                .map(|r| r.preview_rect)
+                .or_else(|| {
+                    active_move
+                        .filter(|m| m.anchor_id == anchor.id)
+                        .map(|m| m.preview_rect)
+                })
+                .or(committed_preview_norm)
+                .unwrap_or(*norm_rect);
             effective_focus_norm = Some(draw_norm);
             let rect = norm_rect_to_screen(canvas_rect, draw_norm);
             let stroke_color = color.map_or(theme::ACCENT, theme::annotation_stroke_color);
@@ -660,6 +669,9 @@ pub fn render_reader_pane(
         local.reader_drag_start = None;
         local.reader_drag_current = None;
         local.reader_drag_page_idx = None;
+        local.active_region_resize = None;
+        local.active_region_move = None;
+        local.region_move_cancelled_until_release = false;
         local.last_requested_render_scale = None;
         local.last_reader_pane_width = None;
         local.last_reader_resize_time_secs = None;
@@ -762,11 +774,32 @@ pub fn render_reader_pane(
     let mut focused_region_overlay: Option<(&Anchor, egui::Rect)> = None;
     let mut pending_selection_screen_rect: Option<egui::Rect> = None;
 
+    let selection_popover_expected = local.pending_reader_selection.is_some();
+    let selected_region_popover_expected = local.pending_reader_selection.is_none()
+        && local.active_region_resize.is_none()
+        && local.active_region_move.is_none()
+        && local.selected_anchor_id.is_some();
+    let active_area_rect = |m: &egui::Memory, name: &str, expected: bool| -> Option<egui::Rect> {
+        if !expected {
+            return None;
+        }
+        let id = egui::Id::unique(name);
+        let layer_id = egui::LayerId::new(egui::Order::Foreground, id);
+        if m.areas().visible_last_frame(&layer_id) {
+            m.area_rect(id)
+        } else {
+            None
+        }
+    };
     let popover_rects: [Option<egui::Rect>; 3] = ctx.memory(|m| {
         [
-            m.area_rect(egui::Id::unique("reader_selection_popover")),
-            m.area_rect(egui::Id::unique("reader_selected_region_popover")),
-            m.area_rect(egui::Id::unique("reader_micro_pill")),
+            active_area_rect(m, "reader_selection_popover", selection_popover_expected),
+            active_area_rect(
+                m,
+                "reader_selected_region_popover",
+                selected_region_popover_expected,
+            ),
+            active_area_rect(m, "reader_micro_pill", true),
         ]
     });
     let point_hits_popover = |pos: egui::Pos2| {
@@ -798,6 +831,7 @@ pub fn render_reader_pane(
 
     let mut any_anchor_hit = false;
     let mut any_resize_handle_hit = false;
+    let mut any_move_body_hit = false;
     let mut pending_blank_deselect = false;
 
     let mut scroll_area = egui::ScrollArea::both()
@@ -820,8 +854,34 @@ pub fn render_reader_pane(
                 compute_visible_page_window(&doc_layout, viewport.min.y, viewport.height());
 
             if let Some(resize) = local.active_region_resize {
-                if !vm.snapshot.anchors.contains_key(&resize.anchor_id) {
+                let valid = vm.snapshot.anchors.get(&resize.anchor_id).is_some_and(|a| {
+                    a.doc_id == doc.id && matches!(a.payload, AnchorPayload::Region { .. })
+                }) && local.selected_anchor_id == Some(resize.anchor_id);
+                if !valid {
                     local.active_region_resize = None;
+                }
+            }
+            if let Some(moving) = local.active_region_move {
+                let valid = vm.snapshot.anchors.get(&moving.anchor_id).is_some_and(|a| {
+                    a.doc_id == doc.id && matches!(a.payload, AnchorPayload::Region { .. })
+                }) && local.selected_anchor_id == Some(moving.anchor_id);
+                if !valid {
+                    local.active_region_move = None;
+                }
+            }
+            if local.active_region_move.is_some() {
+                let pointer_cancelled = ctx.input(|i| {
+                    !i.focused
+                        || i.pointer.secondary_pressed()
+                        || i.events
+                            .iter()
+                            .any(|ev| matches!(ev, egui::Event::PointerGone))
+                });
+                if pointer_cancelled {
+                    local.active_region_move = None;
+                    local.region_move_cancelled_until_release =
+                        ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
+                    local.reader_pointer_down_pos = None;
                 }
             }
 
@@ -895,116 +955,333 @@ pub fn render_reader_pane(
                     .filter(|a| a.doc_id == doc.id && a.page_idx == page_idx)
                     .collect();
 
+                let mut focused_anchor_on_page: Option<&Anchor> = None;
                 for &anchor in &page_anchors {
+                    if local.selected_anchor_id == Some(anchor.id) {
+                        focused_anchor_on_page = Some(anchor);
+                        continue;
+                    }
                     draw_anchor_overlay(
                         &ctx,
                         &painter,
                         canvas_rect,
                         anchor,
-                        local.selected_anchor_id == Some(anchor.id),
+                        false,
                         local.active_region_resize,
+                        local.active_region_move,
+                        None,
                         local.focus_pulse,
                         now_secs,
                     );
                 }
 
-                // Focused region anchor: 8 interactive resize handles (4 corners + 4 edge midpoints)
+                // Focused region anchor: internal move body (below handles) + 8 interactive resize handles
                 let mut handle_interacted = false;
-                if let Some(focused_id) = local.selected_anchor_id {
-                    if let Some(&focused_anchor) = page_anchors.iter().find(|a| a.id == focused_id)
-                    {
-                        if let AnchorPayload::Region { norm_rect, .. } = &focused_anchor.payload {
-                            let current_norm: NormRect = local
-                                .active_region_resize
-                                .filter(|r| r.anchor_id == focused_anchor.id)
-                                .map_or(*norm_rect, |r| r.preview_rect);
-                            let region_screen = norm_rect_to_screen(canvas_rect, current_norm);
-                            focused_region_overlay = Some((focused_anchor, region_screen));
+                let mut move_body_interacted = false;
+                let mut committed_preview_norm: Option<NormRect> = None;
+                let mut handle_draw_rects: Option<[egui::Rect; 8]> = None;
 
-                            let handle_size = egui::vec2(theme::SPACE_SM, theme::SPACE_SM);
-                            for (idx, handle) in ALL_RESIZE_HANDLES.into_iter().enumerate() {
-                                let center = region_handle_center(region_screen, handle);
-                                let h_rect = egui::Rect::from_center_size(center, handle_size);
-                                let h_resp = ui.interact(
-                                    h_rect.expand(theme::SPACE_XS * 0.5),
-                                    ui.make_persistent_id((
-                                        "region_resize_handle",
-                                        focused_anchor.id,
-                                        idx,
-                                    )),
-                                    egui::Sense::drag(),
-                                );
-                                if h_resp.hovered() || h_resp.dragged() {
-                                    ctx.set_cursor_icon(region_handle_cursor(handle));
-                                }
-                                if h_resp.drag_started_by(egui::PointerButton::Primary) {
-                                    handle_interacted = true;
+                if let Some(focused_anchor) = focused_anchor_on_page {
+                    if let AnchorPayload::Region { norm_rect, .. } = &focused_anchor.payload {
+                        let current_norm: NormRect = local
+                            .active_region_resize
+                            .filter(|r| r.anchor_id == focused_anchor.id)
+                            .map(|r| r.preview_rect)
+                            .or_else(|| {
+                                local
+                                    .active_region_move
+                                    .filter(|m| m.anchor_id == focused_anchor.id)
+                                    .map(|m| m.preview_rect)
+                            })
+                            .unwrap_or(*norm_rect);
+                        let mut region_screen = norm_rect_to_screen(canvas_rect, current_norm);
+
+                        let handle_size = egui::vec2(theme::SPACE_SM, theme::SPACE_SM);
+                        let mut handle_hit_rects: [(RegionResizeHandle, egui::Rect); 8] =
+                            [(RegionResizeHandle::TopLeft, egui::Rect::NOTHING); 8];
+                        for (idx, handle) in ALL_RESIZE_HANDLES.into_iter().enumerate() {
+                            let center = region_handle_center(region_screen, handle);
+                            let h_rect = egui::Rect::from_center_size(center, handle_size);
+                            handle_hit_rects[idx] = (handle, h_rect.expand(theme::SPACE_XS * 0.5));
+                        }
+
+                        let pointer_on_any_handle = latest_pos_opt.is_some_and(|p| {
+                            handle_hit_rects.iter().any(|&(_, hit)| hit.contains(p))
+                        });
+                        let press_on_any_handle = press_pos_opt.is_some_and(|p| {
+                            handle_hit_rects.iter().any(|&(_, hit)| hit.contains(p))
+                        });
+
+                        // Register `region_move_body` BEFORE the 8 resize handles so handles sit above it
+                        // in egui hit-test Z-order while the move body sits above `canvas_rect` and
+                        // unselected anchors.
+                        let body_resp = ui.interact(
+                            region_screen,
+                            ui.make_persistent_id(("region_move_body", focused_anchor.id)),
+                            egui::Sense::drag(),
+                        );
+
+                        if local
+                            .active_region_move
+                            .is_some_and(|m| m.anchor_id == focused_anchor.id)
+                        {
+                            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                        } else if body_resp.hovered()
+                            && !pointer_on_any_handle
+                            && local.active_region_resize.is_none()
+                            && !local.region_move_cancelled_until_release
+                            && !latest_pos_opt.is_some_and(point_hits_popover)
+                        {
+                            ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                        }
+
+                        if body_resp.drag_started_by(egui::PointerButton::Primary) {
+                            let start_pos =
+                                press_pos_opt.or_else(|| body_resp.interact_pointer_pos());
+                            let start_hits_handle = press_on_any_handle
+                                || start_pos.is_some_and(|p| {
+                                    handle_hit_rects.iter().any(|&(_, hit)| hit.contains(p))
+                                });
+                            let start_hits_popover = start_pos.is_some_and(point_hits_popover);
+                            if !start_hits_handle
+                                && !start_hits_popover
+                                && local.active_region_resize.is_none()
+                                && !local.region_move_cancelled_until_release
+                            {
+                                if let Some(start_pos) = start_pos {
+                                    move_body_interacted = true;
+                                    any_move_body_hit = true;
                                     local.pending_reader_selection = None;
                                     local.reader_drag_start = None;
                                     local.reader_drag_current = None;
                                     local.reader_drag_page_idx = None;
-                                    local.active_region_resize = Some(ActiveRegionResize {
+                                    local.reader_pointer_down_pos = None;
+                                    let pointer_start_norm = egui::pos2(
+                                        (start_pos.x - canvas_rect.min.x)
+                                            / canvas_rect.width().max(1.0),
+                                        (start_pos.y - canvas_rect.min.y)
+                                            / canvas_rect.height().max(1.0),
+                                    );
+                                    local.active_region_move = Some(ActiveRegionMove {
                                         anchor_id: focused_anchor.id,
-                                        handle,
+                                        orig_rect: *norm_rect,
                                         preview_rect: *norm_rect,
+                                        pointer_start_screen: start_pos,
+                                        pointer_start_norm,
+                                        drag_exceeded_threshold: false,
                                     });
                                 }
-                                if h_resp.dragged_by(egui::PointerButton::Primary) {
-                                    handle_interacted = true;
-                                    if let Some(ptr) = h_resp
-                                        .interact_pointer_pos()
-                                        .or_else(|| ctx.pointer_latest_pos())
-                                    {
-                                        let nx = ((ptr.x - canvas_rect.min.x)
-                                            / canvas_rect.width().max(1.0))
-                                        .clamp(0.0, 1.0);
-                                        let ny = ((ptr.y - canvas_rect.min.y)
-                                            / canvas_rect.height().max(1.0))
-                                        .clamp(0.0, 1.0);
-                                        let base = local
-                                            .active_region_resize
-                                            .filter(|r| r.anchor_id == focused_anchor.id)
-                                            .map_or(*norm_rect, |r| r.preview_rect);
-                                        if let Some(next_rect) = apply_region_resize_handle(
-                                            base,
-                                            handle,
-                                            egui::pos2(nx, ny),
-                                        ) {
-                                            local.active_region_resize = Some(ActiveRegionResize {
-                                                anchor_id: focused_anchor.id,
-                                                handle,
-                                                preview_rect: next_rect,
-                                            });
-                                        }
-                                    }
-                                }
-                                if h_resp.drag_stopped_by(egui::PointerButton::Primary) {
-                                    handle_interacted = true;
-                                    if let Some(finished) = local.active_region_resize.take() {
-                                        if finished.anchor_id == focused_anchor.id {
-                                            intents.push(UiIntent::RecropRegionAnchor {
-                                                anchor_id: focused_anchor.id,
-                                                doc_id: focused_anchor.doc_id,
-                                                page_idx: focused_anchor.page_idx,
-                                                norm_rect: finished.preview_rect,
-                                            });
-                                        }
-                                    }
-                                }
-
-                                if let Some(rel_pos) = latest_pos_opt {
-                                    if h_rect.expand(theme::SPACE_XS * 0.5).contains(rel_pos) {
-                                        any_resize_handle_hit = true;
-                                    }
-                                }
-                                painter.rect(
-                                    h_rect,
-                                    theme::radius_sm_f32() * 0.25,
-                                    theme::PAPER_BG,
-                                    egui::Stroke::new(1.5, theme::ACCENT),
-                                    egui::StrokeKind::Inside,
-                                );
                             }
+                        }
+
+                        if body_resp.dragged_by(egui::PointerButton::Primary) {
+                            if let Some(mut active) = local
+                                .active_region_move
+                                .filter(|m| m.anchor_id == focused_anchor.id)
+                            {
+                                move_body_interacted = true;
+                                any_move_body_hit = true;
+                                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                                if let Some(ptr) = body_resp
+                                    .interact_pointer_pos()
+                                    .or_else(|| ctx.pointer_latest_pos())
+                                {
+                                    let screen_disp = ptr.distance(active.pointer_start_screen);
+                                    if screen_disp >= REGION_MOVE_COMMIT_THRESHOLD_PT {
+                                        active.drag_exceeded_threshold = true;
+                                    }
+                                    if active.drag_exceeded_threshold {
+                                        let curr_norm = egui::pos2(
+                                            (ptr.x - canvas_rect.min.x)
+                                                / canvas_rect.width().max(1.0),
+                                            (ptr.y - canvas_rect.min.y)
+                                                / canvas_rect.height().max(1.0),
+                                        );
+                                        active.preview_rect = apply_region_move_delta(
+                                            active.orig_rect,
+                                            curr_norm - active.pointer_start_norm,
+                                        );
+                                    }
+                                    local.active_region_move = Some(active);
+                                }
+                            }
+                        }
+
+                        if body_resp.drag_stopped_by(egui::PointerButton::Primary) {
+                            if let Some(mut finished) = local.active_region_move.take() {
+                                if finished.anchor_id == focused_anchor.id {
+                                    move_body_interacted = true;
+                                    any_move_body_hit = true;
+                                    let end_pos_opt =
+                                        body_resp.interact_pointer_pos().or(latest_pos_opt);
+                                    let end_disp = end_pos_opt
+                                        .map_or(0.0, |p| p.distance(finished.pointer_start_screen));
+                                    if end_disp >= REGION_MOVE_COMMIT_THRESHOLD_PT {
+                                        finished.drag_exceeded_threshold = true;
+                                        if let Some(ptr) = end_pos_opt {
+                                            let curr_norm = egui::pos2(
+                                                (ptr.x - canvas_rect.min.x)
+                                                    / canvas_rect.width().max(1.0),
+                                                (ptr.y - canvas_rect.min.y)
+                                                    / canvas_rect.height().max(1.0),
+                                            );
+                                            finished.preview_rect = apply_region_move_delta(
+                                                finished.orig_rect,
+                                                curr_norm - finished.pointer_start_norm,
+                                            );
+                                        }
+                                    }
+                                    if finished.drag_exceeded_threshold
+                                        && end_disp >= REGION_MOVE_COMMIT_THRESHOLD_PT
+                                        && finished.preview_rect != finished.orig_rect
+                                    {
+                                        committed_preview_norm = Some(finished.preview_rect);
+                                        intents.push(UiIntent::RecropRegionAnchor {
+                                            anchor_id: focused_anchor.id,
+                                            doc_id: focused_anchor.doc_id,
+                                            page_idx: focused_anchor.page_idx,
+                                            norm_rect: finished.preview_rect,
+                                        });
+                                    }
+                                } else {
+                                    local.active_region_move = Some(finished);
+                                }
+                            }
+                        }
+
+                        if latest_pos_opt.is_some_and(|p| region_screen.contains(p)) {
+                            any_move_body_hit = true;
+                        }
+
+                        for (idx, (handle, hit_rect)) in handle_hit_rects.into_iter().enumerate() {
+                            let h_resp = ui.interact(
+                                hit_rect,
+                                ui.make_persistent_id((
+                                    "region_resize_handle",
+                                    focused_anchor.id,
+                                    idx,
+                                )),
+                                egui::Sense::drag(),
+                            );
+                            if (h_resp.hovered() || h_resp.dragged())
+                                && local.active_region_move.is_none()
+                                && !latest_pos_opt.is_some_and(point_hits_popover)
+                            {
+                                ctx.set_cursor_icon(region_handle_cursor(handle));
+                            }
+                            if h_resp.drag_started_by(egui::PointerButton::Primary)
+                                && local.active_region_move.is_none()
+                                && !local.region_move_cancelled_until_release
+                                && !press_pos_opt.is_some_and(point_hits_popover)
+                            {
+                                handle_interacted = true;
+                                local.active_region_move = None;
+                                local.pending_reader_selection = None;
+                                local.reader_drag_start = None;
+                                local.reader_drag_current = None;
+                                local.reader_drag_page_idx = None;
+                                local.reader_pointer_down_pos = None;
+                                local.active_region_resize = Some(ActiveRegionResize {
+                                    anchor_id: focused_anchor.id,
+                                    handle,
+                                    preview_rect: *norm_rect,
+                                });
+                            }
+                            if h_resp.dragged_by(egui::PointerButton::Primary)
+                                && local.active_region_move.is_none()
+                            {
+                                handle_interacted = true;
+                                if let Some(ptr) = h_resp
+                                    .interact_pointer_pos()
+                                    .or_else(|| ctx.pointer_latest_pos())
+                                {
+                                    let nx = ((ptr.x - canvas_rect.min.x)
+                                        / canvas_rect.width().max(1.0))
+                                    .clamp(0.0, 1.0);
+                                    let ny = ((ptr.y - canvas_rect.min.y)
+                                        / canvas_rect.height().max(1.0))
+                                    .clamp(0.0, 1.0);
+                                    let base = local
+                                        .active_region_resize
+                                        .filter(|r| r.anchor_id == focused_anchor.id)
+                                        .map_or(*norm_rect, |r| r.preview_rect);
+                                    if let Some(next_rect) =
+                                        apply_region_resize_handle(base, handle, egui::pos2(nx, ny))
+                                    {
+                                        local.active_region_resize = Some(ActiveRegionResize {
+                                            anchor_id: focused_anchor.id,
+                                            handle,
+                                            preview_rect: next_rect,
+                                        });
+                                    }
+                                }
+                            }
+                            if h_resp.drag_stopped_by(egui::PointerButton::Primary) {
+                                handle_interacted = true;
+                                if let Some(finished) = local.active_region_resize.take() {
+                                    if finished.anchor_id == focused_anchor.id {
+                                        committed_preview_norm = Some(finished.preview_rect);
+                                        intents.push(UiIntent::RecropRegionAnchor {
+                                            anchor_id: focused_anchor.id,
+                                            doc_id: focused_anchor.doc_id,
+                                            page_idx: focused_anchor.page_idx,
+                                            norm_rect: finished.preview_rect,
+                                        });
+                                    }
+                                }
+                            }
+
+                            if let Some(rel_pos) = latest_pos_opt {
+                                if hit_rect.contains(rel_pos) {
+                                    any_resize_handle_hit = true;
+                                }
+                            }
+                        }
+
+                        let final_norm: NormRect = local
+                            .active_region_resize
+                            .filter(|r| r.anchor_id == focused_anchor.id)
+                            .map(|r| r.preview_rect)
+                            .or_else(|| {
+                                local
+                                    .active_region_move
+                                    .filter(|m| m.anchor_id == focused_anchor.id)
+                                    .map(|m| m.preview_rect)
+                            })
+                            .or(committed_preview_norm)
+                            .unwrap_or(*norm_rect);
+                        region_screen = norm_rect_to_screen(canvas_rect, final_norm);
+                        focused_region_overlay = Some((focused_anchor, region_screen));
+
+                        let mut rects = [egui::Rect::NOTHING; 8];
+                        for (idx, handle) in ALL_RESIZE_HANDLES.into_iter().enumerate() {
+                            let center = region_handle_center(region_screen, handle);
+                            rects[idx] = egui::Rect::from_center_size(center, handle_size);
+                        }
+                        handle_draw_rects = Some(rects);
+                    }
+
+                    draw_anchor_overlay(
+                        &ctx,
+                        &painter,
+                        canvas_rect,
+                        focused_anchor,
+                        true,
+                        local.active_region_resize,
+                        local.active_region_move,
+                        committed_preview_norm,
+                        local.focus_pulse,
+                        now_secs,
+                    );
+                    if let Some(rects) = handle_draw_rects {
+                        for h_rect in rects {
+                            painter.rect(
+                                h_rect,
+                                theme::radius_sm_f32() * 0.25,
+                                theme::PAPER_BG,
+                                egui::Stroke::new(1.5, theme::ACCENT),
+                                egui::StrokeKind::Inside,
+                            );
                         }
                     }
                 }
@@ -1029,9 +1306,17 @@ pub fn render_reader_pane(
 
                 let drag_mode_active = local.tool_mode != ReaderToolMode::PanInspect
                     && local.active_region_resize.is_none()
-                    && !handle_interacted;
+                    && local.active_region_move.is_none()
+                    && !local.region_move_cancelled_until_release
+                    && !handle_interacted
+                    && !move_body_interacted;
                 if drag_mode_active {
-                    if response.drag_started_by(egui::PointerButton::Primary) {
+                    if response.drag_started_by(egui::PointerButton::Primary)
+                        && !press_pos_opt.is_some_and(point_hits_popover)
+                        && !response
+                            .interact_pointer_pos()
+                            .is_some_and(point_hits_popover)
+                    {
                         local.pending_reader_selection = None;
                         local.reader_drag_start = ctx
                             .input(|i| i.pointer.press_origin())
@@ -1104,7 +1389,11 @@ pub fn render_reader_pane(
                     }
                 }
 
-                if response.clicked() && !handle_interacted {
+                if response.clicked()
+                    && !handle_interacted
+                    && !move_body_interacted
+                    && !local.region_move_cancelled_until_release
+                {
                     if let Some(click_pos) = response.interact_pointer_pos() {
                         if !point_hits_popover(click_pos) {
                             if let Some(anchor_id) =
@@ -1145,6 +1434,26 @@ pub fn render_reader_pane(
                 }
             }
 
+            if local.active_region_move.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
+                if let Some(finished) = local.active_region_move.take() {
+                    if let Some(anchor) = vm.snapshot.anchors.get(&finished.anchor_id) {
+                        let end_disp = latest_pos_opt
+                            .map_or(0.0, |p| p.distance(finished.pointer_start_screen));
+                        if finished.drag_exceeded_threshold
+                            && end_disp >= REGION_MOVE_COMMIT_THRESHOLD_PT
+                            && finished.preview_rect != finished.orig_rect
+                        {
+                            intents.push(UiIntent::RecropRegionAnchor {
+                                anchor_id: anchor.id,
+                                doc_id: anchor.doc_id,
+                                page_idx: anchor.page_idx,
+                                norm_rect: finished.preview_rect,
+                            });
+                        }
+                    }
+                }
+            }
+
             (first_vis, last_vis, center_page, viewport.min.y, sub_rects)
         })
         .inner;
@@ -1161,7 +1470,10 @@ pub fn render_reader_pane(
             local,
             intents,
         );
-    } else if local.active_region_resize.is_none() && local.selected_anchor_id.is_some() {
+    } else if local.active_region_resize.is_none()
+        && local.active_region_move.is_none()
+        && local.selected_anchor_id.is_some()
+    {
         if let Some((focused_anchor, region_screen)) = focused_region_overlay {
             popover_interacted |= render_selected_region_popover(
                 &ctx,
@@ -1175,7 +1487,12 @@ pub fn render_reader_pane(
     }
 
     let release_hits_popover = latest_pos_opt.is_some_and(point_hits_popover);
-    if pending_blank_deselect && !popover_interacted && !release_hits_popover {
+    if pending_blank_deselect
+        && !popover_interacted
+        && !release_hits_popover
+        && !any_move_body_hit
+        && !local.region_move_cancelled_until_release
+    {
         local.selected_anchor_id = None;
         local.pending_reader_selection = None;
     }
@@ -1189,6 +1506,8 @@ pub fn render_reader_pane(
             if pane_rect.contains(release_pos)
                 && !any_anchor_hit
                 && !any_resize_handle_hit
+                && !any_move_body_hit
+                && !local.region_move_cancelled_until_release
                 && !popover_interacted
                 && !hit_popover
                 && displacement < BLANK_CLICK_MAX_DISPLACEMENT_PT
@@ -1197,6 +1516,10 @@ pub fn render_reader_pane(
                 local.pending_reader_selection = None;
             }
         }
+    }
+
+    if !ctx.input(|i| i.pointer.primary_down()) {
+        local.region_move_cancelled_until_release = false;
     }
 
     maybe_sync_visible_pages(
@@ -1762,5 +2085,980 @@ mod tests {
                 .any(|i| matches!(i, UiIntent::SyncVisiblePages { .. })),
             "settled reader must not emit duplicate SyncVisiblePages after Pass 2"
         );
+    }
+
+    fn setup_selected_region_test_state(
+        orig_rect: NormRect,
+    ) -> (
+        WorkspaceState,
+        ForestIndex,
+        LinkIndex,
+        gloss_core::DocumentId,
+        AnchorId,
+    ) {
+        let mut state = WorkspaceState::new();
+        let doc_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "框内拖拽测试文档".to_owned(),
+                file_path: "/tmp/drag_move.pdf".to_owned(),
+                relative_path: Some("drag_move.pdf".to_owned()),
+                format: DocumentFormat::Pdf,
+                page_count: 1,
+                fingerprint: DocumentFingerprint {
+                    file_size: 256,
+                    head_tail_blake3: "drag_move_hash".to_owned(),
+                },
+                now_ms: 1,
+            })
+            .unwrap();
+        let doc_id = match &doc_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+        let reg_ev = state
+            .apply(Command::CreateRegionExcerpt {
+                doc_id,
+                page_idx: 0,
+                norm_rect: orig_rect,
+                image_blob_hash: "blob_drag_move".to_owned(),
+                caption: "截图框".to_owned(),
+                note_markdown: String::new(),
+                mindmap: None,
+                now_ms: 2,
+            })
+            .unwrap();
+        let anchor_id = match &reg_ev[0] {
+            DomainEvent::AnchorCreated(a) => a.id,
+            _ => unreachable!(),
+        };
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        (state, forest, links, doc_id, anchor_id)
+    }
+
+    fn region_screen_for_first_page(pane_width: f32, norm_rect: NormRect) -> egui::Rect {
+        let page_sizes = [[595.0, 842.0]];
+        let layout = compute_continuous_doc_layout(pane_width, &page_sizes, true, 1.0, 1.0);
+        let slot = &layout.pages[0];
+        let content_w = (layout.max_width + 2.0 * READER_HORIZONTAL_MARGIN_PT).max(pane_width);
+        let page_x = ((content_w - slot.size.x) * 0.5).max(READER_HORIZONTAL_MARGIN_PT);
+        let canvas_rect = egui::Rect::from_min_size(egui::pos2(page_x, slot.top_y), slot.size);
+        norm_rect_to_screen(canvas_rect, norm_rect)
+    }
+
+    fn selected_region_popover_visible(ctx: &egui::Context) -> bool {
+        let layer_id = egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("reader_selected_region_popover"),
+        );
+        ctx.memory(|m| m.areas().visible_last_frame(&layer_id))
+    }
+
+    #[test]
+    fn selected_region_internal_drag_move_updates_preview_hides_popover_and_commits_on_release() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let orig_rect = NormRect::new(0.20, 0.25, 0.30, 0.15).unwrap();
+        let (state, forest, links, doc_id, anchor_id) = setup_selected_region_test_state(orig_rect);
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let page_sizes = [[595.0, 842.0]];
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
+            active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &page_sizes,
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: Some(anchor_id),
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let pane_w = 600.0;
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(pane_w, 800.0),
+        ));
+        let region_screen = region_screen_for_first_page(pane_w, orig_rect);
+        let center = region_screen.center();
+
+        let mut local = UiLocalState::new();
+        local.selected_anchor_id = Some(anchor_id);
+
+        // Warm-up + hover inside selected box -> CursorIcon::Grab and popover visible
+        let mut cursor_hover = egui::CursorIcon::Default;
+        for (idx, evs) in [vec![], vec![egui::Event::PointerMoved(center)]]
+            .into_iter()
+            .enumerate()
+        {
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect,
+                    time: Some(0.1 + idx as f64 * 0.05),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut intents = Vec::new();
+                    render_reader_pane(ui, &vm, &mut local, &mut intents);
+                },
+            );
+            cursor_hover = out.platform_output.cursor_icon;
+            out.drop_without_applying_deltas();
+        }
+        assert_eq!(cursor_hover, egui::CursorIcon::Grab);
+        assert!(
+            selected_region_popover_visible(&ctx),
+            "popover must be visible when selected box is hovered without dragging"
+        );
+
+        // Press inside selected box
+        let mut press_intents = Vec::new();
+        let press = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.20),
+                events: vec![egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                render_reader_pane(ui, &vm, &mut local, &mut press_intents);
+            },
+        );
+        press.drop_without_applying_deltas();
+        assert!(local.active_region_move.is_some());
+
+        // Small >= 2pt move (3.0pt) must already trigger threshold (even below egui's 6pt click dist)
+        let small_pos = egui::pos2(center.x + 3.0, center.y);
+        let mut small_intents = Vec::new();
+        let small_drag = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.25),
+                events: vec![egui::Event::PointerMoved(small_pos)],
+                ..Default::default()
+            },
+            |ui| {
+                render_reader_pane(ui, &vm, &mut local, &mut small_intents);
+            },
+        );
+        small_drag.drop_without_applying_deltas();
+        let active_after_small = local.active_region_move.expect("must stay in move mode");
+        assert!(active_after_small.drag_exceeded_threshold);
+        assert_eq!(active_after_small.preview_rect.width, orig_rect.width);
+        assert_eq!(active_after_small.preview_rect.height, orig_rect.height);
+        assert!(active_after_small.preview_rect.x > orig_rect.x);
+
+        // Larger drag -> updates preview rect, hides popover, shows Grabbing, blocks marquee selection
+        let drag_pos = egui::pos2(center.x + 42.0, center.y + 30.0);
+        let mut drag_intents = Vec::new();
+        let drag = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.30),
+                events: vec![egui::Event::PointerMoved(drag_pos)],
+                ..Default::default()
+            },
+            |ui| {
+                render_reader_pane(ui, &vm, &mut local, &mut drag_intents);
+            },
+        );
+        let drag_cursor = drag.platform_output.cursor_icon;
+        drag.drop_without_applying_deltas();
+
+        assert_eq!(drag_cursor, egui::CursorIcon::Grabbing);
+        assert!(
+            !selected_region_popover_visible(&ctx),
+            "in-place popover must be hidden while dragging selected box"
+        );
+        assert!(local.pending_reader_selection.is_none());
+        assert!(local.reader_drag_start.is_none());
+        assert!(
+            !drag_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::RecropRegionAnchor { .. })),
+            "must not commit RecropRegionAnchor before release"
+        );
+
+        let moved_preview = local.active_region_move.unwrap().preview_rect;
+        assert_eq!(moved_preview.width, orig_rect.width);
+        assert_eq!(moved_preview.height, orig_rect.height);
+        assert!(moved_preview.x > orig_rect.x);
+        assert!(moved_preview.y > orig_rect.y);
+
+        // Release pointer -> emits single RecropRegionAnchor
+        let mut release_intents = Vec::new();
+        let release = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.35),
+                events: vec![egui::Event::PointerButton {
+                    pos: drag_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                render_reader_pane(ui, &vm, &mut local, &mut release_intents);
+            },
+        );
+        release.drop_without_applying_deltas();
+
+        assert!(local.active_region_move.is_none());
+        assert!(local.pending_reader_selection.is_none());
+        assert_eq!(local.selected_anchor_id, Some(anchor_id));
+
+        let recrops: Vec<_> = release_intents
+            .iter()
+            .filter_map(|i| match i {
+                UiIntent::RecropRegionAnchor {
+                    anchor_id: aid,
+                    doc_id: did,
+                    page_idx,
+                    norm_rect,
+                } => Some((*aid, *did, *page_idx, *norm_rect)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            recrops.len(),
+            1,
+            "releasing moved box must emit exactly one RecropRegionAnchor: {release_intents:?}"
+        );
+        let (aid, did, page_idx, committed) = recrops[0];
+        assert_eq!(aid, anchor_id);
+        assert_eq!(did, doc_id);
+        assert_eq!(page_idx, 0);
+        assert_eq!(committed.width, orig_rect.width);
+        assert_eq!(committed.height, orig_rect.height);
+        assert_eq!(committed, moved_preview);
+    }
+
+    #[test]
+    fn selected_region_resize_handle_takes_z_order_priority_over_internal_move() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let orig_rect = NormRect::new(0.20, 0.25, 0.30, 0.15).unwrap();
+        let (state, forest, links, doc_id, anchor_id) = setup_selected_region_test_state(orig_rect);
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let page_sizes = [[595.0, 842.0]];
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
+            active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &page_sizes,
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: Some(anchor_id),
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let pane_w = 600.0;
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(pane_w, 800.0),
+        ));
+        let region_screen = region_screen_for_first_page(pane_w, orig_rect);
+        let br_handle = region_screen.right_bottom();
+
+        let mut local = UiLocalState::new();
+        local.selected_anchor_id = Some(anchor_id);
+
+        // Warm up and hover BottomRight handle -> must show ResizeNwSe, NOT Grab
+        let mut hover_cursor = egui::CursorIcon::Default;
+        for (idx, evs) in [vec![], vec![egui::Event::PointerMoved(br_handle)]]
+            .into_iter()
+            .enumerate()
+        {
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect,
+                    time: Some(0.1 + idx as f64 * 0.05),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut intents = Vec::new();
+                    render_reader_pane(ui, &vm, &mut local, &mut intents);
+                },
+            );
+            hover_cursor = out.platform_output.cursor_icon;
+            out.drop_without_applying_deltas();
+        }
+        assert_eq!(hover_cursor, egui::CursorIcon::ResizeNwSe);
+
+        // Drag BottomRight handle -> triggers ActiveRegionResize, NOT ActiveRegionMove
+        let press = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.20),
+                events: vec![egui::Event::PointerButton {
+                    pos: br_handle,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let mut intents = Vec::new();
+                render_reader_pane(ui, &vm, &mut local, &mut intents);
+            },
+        );
+        press.drop_without_applying_deltas();
+        assert!(local.active_region_resize.is_some());
+        assert!(local.active_region_move.is_none());
+
+        let drag_to = egui::pos2(br_handle.x + 28.0, br_handle.y + 24.0);
+        let drag = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.25),
+                events: vec![egui::Event::PointerMoved(drag_to)],
+                ..Default::default()
+            },
+            |ui| {
+                let mut intents = Vec::new();
+                render_reader_pane(ui, &vm, &mut local, &mut intents);
+            },
+        );
+        drag.drop_without_applying_deltas();
+        assert!(local.active_region_resize.is_some());
+        assert!(local.active_region_move.is_none());
+
+        let mut release_intents = Vec::new();
+        let release = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.30),
+                events: vec![egui::Event::PointerButton {
+                    pos: drag_to,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                render_reader_pane(ui, &vm, &mut local, &mut release_intents);
+            },
+        );
+        release.drop_without_applying_deltas();
+
+        let resized_rect = release_intents
+            .iter()
+            .find_map(|i| match i {
+                UiIntent::RecropRegionAnchor { norm_rect, .. } => Some(*norm_rect),
+                _ => None,
+            })
+            .expect("releasing resize handle must emit RecropRegionAnchor");
+        assert!(resized_rect.width > orig_rect.width);
+        assert!(resized_rect.height > orig_rect.height);
+    }
+
+    #[test]
+    fn selected_region_micro_drag_below_threshold_does_not_recrop_and_keeps_selection() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let orig_rect = NormRect::new(0.20, 0.25, 0.30, 0.15).unwrap();
+        let (state, forest, links, doc_id, anchor_id) = setup_selected_region_test_state(orig_rect);
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let page_sizes = [[595.0, 842.0]];
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
+            active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &page_sizes,
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: Some(anchor_id),
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let pane_w = 600.0;
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(pane_w, 800.0),
+        ));
+        let center = region_screen_for_first_page(pane_w, orig_rect).center();
+
+        let mut local = UiLocalState::new();
+        local.selected_anchor_id = Some(anchor_id);
+
+        // Warm up
+        let warm = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| {
+                let mut intents = Vec::new();
+                render_reader_pane(ui, &vm, &mut local, &mut intents);
+            },
+        );
+        warm.drop_without_applying_deltas();
+
+        // Micro-drag (1.5pt < 2.0pt threshold) inside selected box
+        let mut all_intents = Vec::new();
+        let press = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.2),
+                events: vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                render_reader_pane(ui, &vm, &mut local, &mut all_intents);
+            },
+        );
+        press.drop_without_applying_deltas();
+
+        let jitter_pos = egui::pos2(center.x + 1.5, center.y);
+        let move_ev = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.25),
+                events: vec![egui::Event::PointerMoved(jitter_pos)],
+                ..Default::default()
+            },
+            |ui| {
+                render_reader_pane(ui, &vm, &mut local, &mut all_intents);
+            },
+        );
+        move_ev.drop_without_applying_deltas();
+
+        let release = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.30),
+                events: vec![egui::Event::PointerButton {
+                    pos: jitter_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                render_reader_pane(ui, &vm, &mut local, &mut all_intents);
+            },
+        );
+        release.drop_without_applying_deltas();
+
+        assert!(local.active_region_move.is_none());
+        assert_eq!(local.selected_anchor_id, Some(anchor_id));
+        assert!(local.pending_reader_selection.is_none());
+        assert!(selected_region_popover_visible(&ctx));
+        assert!(
+            !all_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::RecropRegionAnchor { .. })),
+            "micro-drag < 2pt must emit zero RecropRegionAnchor: {all_intents:?}"
+        );
+    }
+
+    #[test]
+    fn selected_region_drag_move_cg_mid_drag_rolls_back_without_recrop() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let orig_rect = NormRect::new(0.20, 0.25, 0.30, 0.15).unwrap();
+        let (state, forest, links, doc_id, anchor_id) = setup_selected_region_test_state(orig_rect);
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let page_sizes = [[595.0, 842.0]];
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
+            active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &page_sizes,
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: Some(anchor_id),
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let pane_w = 600.0;
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(pane_w, 800.0),
+        ));
+        let center = region_screen_for_first_page(pane_w, orig_rect).center();
+
+        let mut local = UiLocalState::new();
+        local.selected_anchor_id = Some(anchor_id);
+
+        // Warm-up
+        let warm = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| {
+                let mut intents = Vec::new();
+                render_reader_pane(ui, &vm, &mut local, &mut intents);
+            },
+        );
+        warm.drop_without_applying_deltas();
+
+        // Press & drag >= 2pt
+        let press = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.2),
+                events: vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let mut intents = Vec::new();
+                render_reader_pane(ui, &vm, &mut local, &mut intents);
+            },
+        );
+        press.drop_without_applying_deltas();
+
+        let drag_pos = egui::pos2(center.x + 50.0, center.y + 40.0);
+        let drag = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.25),
+                events: vec![egui::Event::PointerMoved(drag_pos)],
+                ..Default::default()
+            },
+            |ui| {
+                let mut intents = Vec::new();
+                render_reader_pane(ui, &vm, &mut local, &mut intents);
+            },
+        );
+        drag.drop_without_applying_deltas();
+        assert!(local.active_region_move.is_some());
+        assert!(local.active_region_move.unwrap().drag_exceeded_threshold);
+
+        // Press C-g mid-drag while mouse button is still held down
+        let mut all_intents = Vec::new();
+        let cg_frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.30),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::G,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                crate::shortcuts::process_global_shortcuts(&ctx, &vm, &mut local, &mut all_intents);
+                render_reader_pane(ui, &vm, &mut local, &mut all_intents);
+            },
+        );
+        cg_frame.drop_without_applying_deltas();
+        assert!(local.active_region_move.is_none());
+        assert!(local.region_move_cancelled_until_release);
+        assert_eq!(local.selected_anchor_id, Some(anchor_id));
+
+        // Release pointer after C-g -> must NOT emit RecropRegionAnchor, must NOT trigger selection or deselect
+        let release = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.35),
+                events: vec![egui::Event::PointerButton {
+                    pos: drag_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                crate::shortcuts::process_global_shortcuts(&ctx, &vm, &mut local, &mut all_intents);
+                render_reader_pane(ui, &vm, &mut local, &mut all_intents);
+            },
+        );
+        release.drop_without_applying_deltas();
+
+        assert!(local.active_region_move.is_none());
+        assert!(!local.region_move_cancelled_until_release);
+        assert_eq!(local.selected_anchor_id, Some(anchor_id));
+        assert!(local.pending_reader_selection.is_none());
+        assert!(
+            !all_intents
+                .iter()
+                .any(|i| matches!(i, UiIntent::RecropRegionAnchor { .. })),
+            "C-g mid-drag rollback must emit zero RecropRegionAnchor: {all_intents:?}"
+        );
+    }
+
+    #[test]
+    fn closed_selection_popover_stale_area_rect_does_not_block_region_drag_move() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let orig_rect = NormRect::new(0.20, 0.25, 0.30, 0.15).unwrap();
+        let (state, forest, links, doc_id, anchor_id) = setup_selected_region_test_state(orig_rect);
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let page_sizes = [[595.0, 842.0]];
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
+            active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &page_sizes,
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: Some(anchor_id),
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        let pane_w = 600.0;
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(pane_w, 800.0),
+        ));
+        let region_screen = region_screen_for_first_page(pane_w, orig_rect);
+
+        // Place pending_reader_selection just below region_screen center so reader_selection_popover
+        // renders right above it and overlaps the interior of `region_screen`.
+        let mut local = UiLocalState::new();
+        local.pending_reader_selection = Some(PendingReaderSelection {
+            doc_id,
+            page_idx: 0,
+            norm_rect: NormRect::new(0.22, 0.37, 0.20, 0.04).unwrap(),
+            anchor_screen_pos: region_screen.center(),
+        });
+
+        for idx in 0..2 {
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect,
+                    time: Some(0.1 + idx as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut intents = Vec::new();
+                    render_reader_pane(ui, &vm, &mut local, &mut intents);
+                },
+            );
+            out.drop_without_applying_deltas();
+        }
+
+        let old_popover_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("reader_selection_popover")))
+            .expect("selection popover must have laid out an area_rect");
+        let overlap = region_screen.intersect(old_popover_rect);
+        assert!(
+            overlap.width() > 20.0 && overlap.height() > 10.0,
+            "selection popover must overlap selected region interior: {region_screen:?} vs {old_popover_rect:?}"
+        );
+
+        // Close reader_selection_popover by clicking its "×" close button on the right edge
+        let click_y = old_popover_rect.center().y;
+        for step in 0..12 {
+            let t = 0.80 + (step as f32) * 0.018;
+            let click_pos = egui::pos2(
+                old_popover_rect.min.x + old_popover_rect.width() * t.clamp(0.05, 0.98),
+                click_y,
+            );
+            let press = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect,
+                    time: Some(0.2 + step as f64 * 0.05),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut intents = Vec::new();
+                    render_reader_pane(ui, &vm, &mut local, &mut intents);
+                },
+            );
+            press.drop_without_applying_deltas();
+
+            let release = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect,
+                    time: Some(0.22 + step as f64 * 0.05),
+                    events: vec![egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut intents = Vec::new();
+                    render_reader_pane(ui, &vm, &mut local, &mut intents);
+                },
+            );
+            release.drop_without_applying_deltas();
+
+            if local.pending_reader_selection.is_none() {
+                break;
+            }
+        }
+        assert!(
+            local.pending_reader_selection.is_none(),
+            "clicking × must close reader_selection_popover"
+        );
+        // Confirm egui Memory still retains the stale area_rect for the closed popover
+        assert!(ctx
+            .memory(|m| m.area_rect(egui::Id::unique("reader_selection_popover")))
+            .is_some());
+
+        // Select the region anchor whose interior overlaps the stale popover rect
+        local.selected_anchor_id = Some(anchor_id);
+        let warm_selected = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.90),
+                ..Default::default()
+            },
+            |ui| {
+                let mut intents = Vec::new();
+                render_reader_pane(ui, &vm, &mut local, &mut intents);
+            },
+        );
+        warm_selected.drop_without_applying_deltas();
+
+        // Pick a point inside the overlap (far from the 8 handles)
+        let drag_start = overlap.center();
+        assert!(region_screen.contains(drag_start));
+        assert!(old_popover_rect.contains(drag_start));
+
+        // Hover at `drag_start` -> stale popover rect must NOT block CursorIcon::Grab
+        let hover_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(0.95),
+                events: vec![egui::Event::PointerMoved(drag_start)],
+                ..Default::default()
+            },
+            |ui| {
+                let mut intents = Vec::new();
+                render_reader_pane(ui, &vm, &mut local, &mut intents);
+            },
+        );
+        let hover_cursor = hover_out.platform_output.cursor_icon;
+        hover_out.drop_without_applying_deltas();
+        assert_eq!(hover_cursor, egui::CursorIcon::Grab);
+
+        // Press & drag from `drag_start` -> must move box with Grabbing without starting marquee
+        let press = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(1.00),
+                events: vec![egui::Event::PointerButton {
+                    pos: drag_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let mut intents = Vec::new();
+                render_reader_pane(ui, &vm, &mut local, &mut intents);
+            },
+        );
+        press.drop_without_applying_deltas();
+
+        let drag_to = egui::pos2(drag_start.x + 32.0, drag_start.y + 22.0);
+        let drag_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(1.05),
+                events: vec![egui::Event::PointerMoved(drag_to)],
+                ..Default::default()
+            },
+            |ui| {
+                let mut intents = Vec::new();
+                render_reader_pane(ui, &vm, &mut local, &mut intents);
+            },
+        );
+        let drag_cursor = drag_out.platform_output.cursor_icon;
+        drag_out.drop_without_applying_deltas();
+
+        assert_eq!(drag_cursor, egui::CursorIcon::Grabbing);
+        assert!(local.active_region_move.is_some());
+        assert!(local.reader_drag_start.is_none());
+        assert!(local.pending_reader_selection.is_none());
+
+        let mut release_intents = Vec::new();
+        let release_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect,
+                time: Some(1.10),
+                events: vec![egui::Event::PointerButton {
+                    pos: drag_to,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                render_reader_pane(ui, &vm, &mut local, &mut release_intents);
+            },
+        );
+        release_out.drop_without_applying_deltas();
+
+        let recrops: Vec<_> = release_intents
+            .iter()
+            .filter_map(|i| match i {
+                UiIntent::RecropRegionAnchor { norm_rect, .. } => Some(*norm_rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(recrops.len(), 1);
+        assert_eq!(recrops[0].width, orig_rect.width);
+        assert_eq!(recrops[0].height, orig_rect.height);
+        assert!(recrops[0].x > orig_rect.x);
+        assert!(recrops[0].y > orig_rect.y);
+        assert!(local.pending_reader_selection.is_none());
     }
 }

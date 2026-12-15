@@ -809,12 +809,26 @@ pub enum RegionResizeHandle {
     Left,
 }
 
+/// Minimum screen pointer displacement (in logical points) required to commit a dragged region anchor move.
+pub const REGION_MOVE_COMMIT_THRESHOLD_PT: f32 = 2.0;
+
 /// Active drag state while resizing a focused PDF region anchor box.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ActiveRegionResize {
     pub anchor_id: AnchorId,
     pub handle: RegionResizeHandle,
     pub preview_rect: NormRect,
+}
+
+/// Active drag state while translating a selected PDF region anchor box from inside its body.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveRegionMove {
+    pub anchor_id: AnchorId,
+    pub orig_rect: NormRect,
+    pub preview_rect: NormRect,
+    pub pointer_start_screen: egui::Pos2,
+    pub pointer_start_norm: egui::Pos2,
+    pub drag_exceeded_threshold: bool,
 }
 
 /// Active drag state for a mind map node being repositioned on the canvas.
@@ -885,6 +899,8 @@ pub struct UiLocalState {
     pub delete_doc_move_to_trash: bool,
     pub pdf_dropdown_was_open: bool,
     pub active_region_resize: Option<ActiveRegionResize>,
+    pub active_region_move: Option<ActiveRegionMove>,
+    pub region_move_cancelled_until_release: bool,
     pub focus_pulse: Option<AnchorPulse>,
     pub last_seen_focused_anchor: Option<AnchorId>,
     pub toast: ToastState,
@@ -981,6 +997,8 @@ impl Default for UiLocalState {
             delete_doc_move_to_trash: false,
             pdf_dropdown_was_open: false,
             active_region_resize: None,
+            active_region_move: None,
+            region_move_cancelled_until_release: false,
             focus_pulse: None,
             last_seen_focused_anchor: None,
             toast: ToastState::new(),
@@ -1076,6 +1094,9 @@ impl UiLocalState {
             WorkspaceLayoutMode::Split => {}
         }
         self.is_dragging_divider = false;
+        self.active_region_move = None;
+        self.active_region_resize = None;
+        self.region_move_cancelled_until_release = false;
         if (to - from).abs() > 1.0e-4 {
             self.split_anim = Some(SplitAnimation {
                 from,
@@ -1521,6 +1542,27 @@ pub fn apply_region_resize_handle(
     }
 
     NormRect::new(left, top, right - left, bottom - top).ok()
+}
+
+/// Translates `orig` by `delta_norm` while strictly preserving `(orig.width, orig.height)`
+/// and clamping top-left `(x, y)` to `[0.0, 1.0 - width]` × `[0.0, 1.0 - height]`.
+#[must_use]
+pub fn apply_region_move_delta(orig: NormRect, delta_norm: egui::Vec2) -> NormRect {
+    if !delta_norm.x.is_finite() || !delta_norm.y.is_finite() {
+        return orig;
+    }
+    let max_x = (1.0 - orig.width).max(0.0);
+    let max_y = (1.0 - orig.height).max(0.0);
+    let mut nx = (orig.x + delta_norm.x).clamp(0.0, max_x);
+    let mut ny = (orig.y + delta_norm.y).clamp(0.0, max_y);
+    // Avoid IEEE-754 1-ULP overshoot (`nx + orig.width > 1.0`) causing `NormRect::new` to shrink width/height.
+    while nx > 0.0 && nx + orig.width > 1.0 {
+        nx = f32::from_bits(nx.to_bits() - 1);
+    }
+    while ny > 0.0 && ny + orig.height > 1.0 {
+        ny = f32::from_bits(ny.to_bits() - 1);
+    }
+    NormRect::new(nx, ny, orig.width, orig.height).unwrap_or(orig)
 }
 
 /// Computes the proportionally scaled display size (in logical points) for a region screenshot
@@ -2156,6 +2198,61 @@ mod tests {
                 .unwrap();
         assert!((pinched_v.height - MIN_REGION_NORM_SIZE).abs() < 1e-5);
         assert!((pinched_v.y - 0.3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn apply_region_move_delta_preserves_size_and_clamps_to_bounds() {
+        let base = NormRect::new(0.25, 0.30, 0.30, 0.15).unwrap();
+
+        // 1. Normal translation inside bounds
+        let normal = apply_region_move_delta(base, egui::vec2(0.10, -0.05));
+        assert_eq!(normal.width, base.width);
+        assert_eq!(normal.height, base.height);
+        assert!((normal.x - 0.35).abs() < 1e-6);
+        assert!((normal.y - 0.25).abs() < 1e-6);
+
+        // 2. Extreme clamping at all 4 edges across tricky f32 widths/heights
+        let sizes = [0.3_f32, 0.1_f32, 0.15_f32, 0.333_333_34_f32, 1.0_f32];
+        for &w in &sizes {
+            for &h in &sizes {
+                let start_x = ((1.0 - w) * 0.5).max(0.0);
+                let start_y = ((1.0 - h) * 0.5).max(0.0);
+                let orig = NormRect::new(start_x, start_y, w, h).unwrap();
+
+                for delta in [
+                    egui::vec2(-5.0, 0.0),
+                    egui::vec2(0.0, -5.0),
+                    egui::vec2(5.0, 0.0),
+                    egui::vec2(0.0, 5.0),
+                    egui::vec2(-5.0, -5.0),
+                    egui::vec2(5.0, 5.0),
+                ] {
+                    let moved = apply_region_move_delta(orig, delta);
+                    assert_eq!(
+                        moved.width, orig.width,
+                        "width must be preserved bit-for-bit for w={w}, h={h}, delta={delta:?}"
+                    );
+                    assert_eq!(
+                        moved.height, orig.height,
+                        "height must be preserved bit-for-bit for w={w}, h={h}, delta={delta:?}"
+                    );
+                    assert!(moved.x >= 0.0);
+                    assert!(moved.y >= 0.0);
+                    assert!(moved.x + moved.width <= 1.0);
+                    assert!(moved.y + moved.height <= 1.0);
+                }
+            }
+        }
+
+        // 3. Non-finite deltas return orig unchanged
+        for bad_delta in [
+            egui::vec2(f32::NAN, 0.1),
+            egui::vec2(0.1, f32::NAN),
+            egui::vec2(f32::INFINITY, 0.0),
+            egui::vec2(0.0, f32::NEG_INFINITY),
+        ] {
+            assert_eq!(apply_region_move_delta(base, bad_delta), base);
+        }
     }
 
     #[test]

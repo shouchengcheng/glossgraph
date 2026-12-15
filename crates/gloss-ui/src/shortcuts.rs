@@ -134,6 +134,20 @@ pub fn process_global_shortcuts(
             local.pending_key_prefix = None;
             return;
         }
+        if local.active_region_move.is_some() {
+            local.active_region_move = None;
+            local.region_move_cancelled_until_release =
+                ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
+            local.reader_pointer_down_pos = None;
+            return;
+        }
+        if local.active_region_resize.is_some() {
+            local.active_region_resize = None;
+            local.region_move_cancelled_until_release =
+                ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
+            local.reader_pointer_down_pos = None;
+            return;
+        }
         if local.help_overlay_open {
             local.help_overlay_open = false;
         } else if local.pending_delete_doc_id.is_some() {
@@ -773,7 +787,7 @@ mod tests {
     use gloss_graph::{ForestIndex, LinkIndex};
 
     use super::*;
-    use crate::view_model::PendingReaderSelection;
+    use crate::view_model::{ActiveRegionMove, PendingReaderSelection};
 
     fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key {
@@ -2079,5 +2093,119 @@ mod tests {
             !local.command_palette_open,
             "C-g must close command palette even while input focused"
         );
+    }
+
+    #[test]
+    fn cancel_key_rolls_back_active_region_move_without_recrop() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let mut state = WorkspaceState::new();
+        let doc_ev = state
+            .apply(Command::RegisterDocument {
+                doc_id: None,
+                title: "取消平移测试".to_owned(),
+                file_path: "/tmp/cancel_move.pdf".to_owned(),
+                relative_path: Some("cancel_move.pdf".to_owned()),
+                format: gloss_core::DocumentFormat::Pdf,
+                page_count: 1,
+                fingerprint: DocumentFingerprint {
+                    file_size: 128,
+                    head_tail_blake3: "cancel_move_hash".to_owned(),
+                },
+                now_ms: 1,
+            })
+            .unwrap();
+        let doc_id = match &doc_ev[0] {
+            DomainEvent::DocumentRegistered(d) => d.id,
+            _ => unreachable!(),
+        };
+        let orig_rect = NormRect::new(0.2, 0.25, 0.3, 0.15).unwrap();
+        let preview_rect = NormRect::new(0.35, 0.40, 0.3, 0.15).unwrap();
+        let reg_ev = state
+            .apply(Command::CreateRegionExcerpt {
+                doc_id,
+                page_idx: 0,
+                norm_rect: orig_rect,
+                image_blob_hash: "blob_cancel_move".to_owned(),
+                caption: "截图".to_owned(),
+                note_markdown: String::new(),
+                mindmap: None,
+                now_ms: 2,
+            })
+            .unwrap();
+        let anchor_id = match &reg_ev[0] {
+            DomainEvent::AnchorCreated(a) => a.id,
+            _ => unreachable!(),
+        };
+
+        let forest = ForestIndex::rebuild(state.snapshot());
+        let links = LinkIndex::rebuild(state.snapshot());
+        let empty_region_tex = std::collections::HashMap::new();
+        let empty_doc_exists = std::collections::HashMap::new();
+        let empty_page_tex = std::collections::HashMap::new();
+        let vm = UiViewModel {
+            snapshot: state.snapshot(),
+            forest: &forest,
+            link_index: &links,
+            active_doc_id: Some(doc_id),
+            open_doc_tabs: &[doc_id],
+            active_page_idx: 0,
+            active_page_size_pt: Some([595.0, 842.0]),
+            active_doc_page_sizes_pt: &[],
+            fit_to_width: true,
+            zoom: 1.0,
+            active_page_texture: None,
+            active_page_textures: &empty_page_tex,
+            region_preview: None,
+            card_region_textures: &empty_region_tex,
+            doc_path_exists: &empty_doc_exists,
+            vault_dir_name: None,
+            vault_dir_path: None,
+            scroll_to_target: None,
+            focused_anchor_id: Some(anchor_id),
+            selected_card_id: None,
+            selected_node_id: None,
+            focus_mindmap_node_request: None,
+            focus_sidebar_card_request: None,
+            can_undo: false,
+            can_redo: false,
+            backend_status: "hayro",
+            status_message: None,
+            status_undoable: false,
+        };
+
+        for cancel_key in [
+            key_event(egui::Key::G, egui::Modifiers::CTRL),
+            key_event(egui::Key::Escape, egui::Modifiers::NONE),
+        ] {
+            let mut local = UiLocalState::new();
+            local.selected_anchor_id = Some(anchor_id);
+            local.active_region_move = Some(ActiveRegionMove {
+                anchor_id,
+                orig_rect,
+                preview_rect,
+                pointer_start_screen: egui::pos2(200.0, 200.0),
+                pointer_start_norm: egui::pos2(0.3, 0.3),
+                drag_exceeded_threshold: true,
+            });
+
+            let intents = run_shortcut_frame(&ctx, &vm, &mut local, vec![cancel_key], false);
+            assert!(
+                local.active_region_move.is_none(),
+                "cancel key must clear active_region_move"
+            );
+            assert_eq!(
+                local.selected_anchor_id,
+                Some(anchor_id),
+                "cancel key must preserve selected_anchor_id when rolling back move"
+            );
+            assert!(
+                !intents
+                    .iter()
+                    .any(|i| matches!(i, UiIntent::RecropRegionAnchor { .. })),
+                "cancel key must not emit UiIntent::RecropRegionAnchor: {intents:?}"
+            );
+        }
     }
 }
