@@ -3,22 +3,22 @@ package com.glossgraph.android.ui.mindmap
 import kotlin.math.hypot
 
 /**
- * Pure Kotlin state machine for MindMap card "hold 1000ms to activate drag" gesture.
+ * Pure Kotlin state machine for MindMap card "hold 500ms to activate drag" gesture.
  *
  * Design invariants:
  * - Zero Android/Compose UI dependencies so every transition is deterministically unit-testable.
- * - Hold threshold is fixed at [CARD_DRAG_HOLD_TIMEOUT_MS] (1000ms).
+ * - Hold threshold is fixed at [CARD_DRAG_HOLD_TIMEOUT_MS] (500ms).
  * - `0..200ms` emits 0 progress (silent, so normal single taps feel instant and clean).
- * - `200..1000ms` maps monotonically from `0f` to `1f` for minimalist low-saturation progress UI.
- * - Micro-jitter within `touchSlopPx` (10–12dp) does NOT cancel the 1000ms hold timer.
- * - Moving beyond `touchSlopPx` before 1000ms immediately cancels and hands off to canvas pan.
- * - Adding a 2nd finger before 1000ms immediately cancels and hands off to 2-finger pinch zoom.
+ * - `200..500ms` maps monotonically from `0f` to `1f` for minimalist low-saturation progress UI.
+ * - Micro-jitter within `touchSlopPx` (10–12dp) does NOT cancel the 500ms hold timer.
+ * - Moving beyond `touchSlopPx` before 500ms immediately cancels and hands off to canvas pan.
+ * - Adding a 2nd finger before 500ms immediately cancels and hands off to 2-finger pinch zoom.
  * - `PointerUp` during `Holding` triggers normal card tap selection (`TapSelect`).
  * - `PointerUp` during `Dragging` commits the final world position once (`CommitMove`).
  * - `PointerCancel` during `Dragging` rolls back losslessly to original world coordinates (`Rollback`).
  */
 object CardHoldDragConstants {
-    const val CARD_DRAG_HOLD_TIMEOUT_MS: Long = 1000L
+    const val CARD_DRAG_HOLD_TIMEOUT_MS: Long = 500L
     const val CARD_DRAG_FEEDBACK_DELAY_MS: Long = 200L
     const val CARD_DRAG_LIFT_SCALE: Float = 1.04f
     const val MIN_TOUCH_SLOP_DP: Float = 10f

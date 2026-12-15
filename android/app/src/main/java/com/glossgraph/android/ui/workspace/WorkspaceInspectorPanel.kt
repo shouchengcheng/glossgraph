@@ -1,6 +1,6 @@
 package com.glossgraph.android.ui.workspace
 
-import android.graphics.BitmapFactory
+import com.glossgraph.android.ui.mindmap.RegionBitmapTextureCache
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -388,7 +388,7 @@ private fun InspectorDetailTab(
                 value = withContext(Dispatchers.IO) {
                     val file = resolveAssetFile(regionPayload.imageBlobHash)
                     if (file != null && file.exists()) {
-                        BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap()
+                        RegionBitmapTextureCache.decodeDownsampledBitmap(file)?.asImageBitmap()
                     } else null
                 }
             }
