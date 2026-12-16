@@ -56,7 +56,11 @@ import {
   CARD_DRAG_FEEDBACK_DELAY_MS,
   CARD_DRAG_HOLD_TIMEOUT_MS,
   CardHoldDragStateMachine,
+  computeBacklinkWorldQuad,
   computeCardHoldChargeProgress,
+  computeTreeEdgeWorldCubic,
+  effectiveNodePosition,
+  isEdgeIncidentToNode,
 } from './cardHoldDrag';
 import {
   MINDMAP_MAX_ZOOM,
@@ -825,6 +829,80 @@ test('documentImport.ts contains zero hardcoded PDF placeholder mock strings', (
   assert.equal(source.includes('共检测到'), false);
   assert.equal(source.includes('Android 原生端将通过系统 PdfRenderer'), false);
 });
+
+test('MindMap drag edge sync: incident tree & backlink endpoints match dragged card at 0.5x, 1.0x, and 2.0x zooms', () => {
+  const zooms = [0.5, 1.0, 2.0];
+  const parent = { id: 'nod-1', x: 40, y: 120, w: 240, h: 96 };
+  const dragged = { id: 'nod-2', x: 360, y: 200, w: 260, h: 120 };
+  const child = { id: 'nod-4', x: 700, y: 340, w: 240, h: 96 };
+  const peer = { id: 'nod-3', x: 180, y: 500, w: 220, h: 88 };
+
+  const screenDragDx = 120;
+  const screenDragDy = -64;
+
+  for (const zoom of zooms) {
+    const camera = { panX: 72, panY: -28, zoom };
+    const sm = new CardHoldDragStateMachine();
+    sm.onPrimaryDown(dragged.id, 1, 200, 300, dragged.x, dragged.y, 0);
+    assert.equal(sm.onTimerTick(CARD_DRAG_HOLD_TIMEOUT_MS).kind, 'dragActivated');
+
+    const moved = sm.onPointerMove(1, 200 + screenDragDx, 300 + screenDragDy, 600, zoom, 11);
+    assert.equal(moved.kind, 'dragMoved');
+    if (moved.kind !== 'dragMoved') continue;
+
+    assert.ok(Math.abs(moved.dragWorldDx - screenDragDx / zoom) < 1e-6);
+    assert.ok(Math.abs(moved.dragWorldDy - screenDragDy / zoom) < 1e-6);
+
+    const effParent = effectiveNodePosition(parent.id, parent.x, parent.y, dragged.id, moved.dragWorldDx, moved.dragWorldDy);
+    const effDragged = effectiveNodePosition(dragged.id, dragged.x, dragged.y, dragged.id, moved.dragWorldDx, moved.dragWorldDy);
+    const effChild = effectiveNodePosition(child.id, child.x, child.y, dragged.id, moved.dragWorldDx, moved.dragWorldDy);
+    const effPeer = effectiveNodePosition(peer.id, peer.x, peer.y, dragged.id, moved.dragWorldDx, moved.dragWorldDy);
+
+    // Parent -> dragged edge
+    const parentCubic = computeTreeEdgeWorldCubic(effParent, parent.w, parent.h, effDragged, dragged.h);
+    const edgeEndScreen = worldToScreen(parentCubic.endX, parentCubic.endY, camera);
+    const cardLeftScreen = worldToScreen(effDragged.x, effDragged.y + dragged.h * 0.5, camera);
+    assert.ok(Math.abs(edgeEndScreen.x - cardLeftScreen.x) < 1e-4);
+    assert.ok(Math.abs(edgeEndScreen.y - cardLeftScreen.y) < 1e-4);
+
+    // Dragged -> child edge
+    const childCubic = computeTreeEdgeWorldCubic(effDragged, dragged.w, dragged.h, effChild, child.h);
+    const edgeStartScreen = worldToScreen(childCubic.startX, childCubic.startY, camera);
+    const cardRightScreen = worldToScreen(effDragged.x + dragged.w, effDragged.y + dragged.h * 0.5, camera);
+    assert.ok(Math.abs(edgeStartScreen.x - cardRightScreen.x) < 1e-4);
+    assert.ok(Math.abs(edgeStartScreen.y - cardRightScreen.y) < 1e-4);
+
+    // Outgoing & incoming backlinks
+    const outQuad = computeBacklinkWorldQuad(effDragged, dragged.w, dragged.h, effPeer, peer.w, peer.h);
+    const inQuad = computeBacklinkWorldQuad(effPeer, peer.w, peer.h, effDragged, dragged.w, dragged.h);
+    const cardCenterScreen = worldToScreen(effDragged.x + dragged.w * 0.5, effDragged.y + dragged.h * 0.5, camera);
+    const outStartScreen = worldToScreen(outQuad.startX, outQuad.startY, camera);
+    const inEndScreen = worldToScreen(inQuad.endX, inQuad.endY, camera);
+    assert.ok(Math.abs(outStartScreen.x - cardCenterScreen.x) < 1e-4);
+    assert.ok(Math.abs(outStartScreen.y - cardCenterScreen.y) < 1e-4);
+    assert.ok(Math.abs(inEndScreen.x - cardCenterScreen.x) < 1e-4);
+    assert.ok(Math.abs(inEndScreen.y - cardCenterScreen.y) < 1e-4);
+
+    // Static vs dynamic edge partitioning
+    assert.equal(isEdgeIncidentToNode(parent.id, dragged.id, dragged.id), true);
+    assert.equal(isEdgeIncidentToNode(dragged.id, child.id, dragged.id), true);
+    assert.equal(isEdgeIncidentToNode(peer.id, dragged.id, dragged.id), true);
+    assert.equal(isEdgeIncidentToNode(parent.id, peer.id, dragged.id), false);
+    assert.equal(isEdgeIncidentToNode(parent.id, dragged.id, null), false);
+
+    // Cancel rolls back cleanly to original coordinates
+    const rollback = sm.onPointerCancel();
+    assert.deepEqual(rollback, {
+      kind: 'rollback',
+      nodeId: dragged.id,
+      origWorldX: dragged.x,
+      origWorldY: dragged.y,
+    });
+    const resetPos = effectiveNodePosition(dragged.id, dragged.x, dragged.y, null, 0, 0);
+    assert.deepEqual(resetPos, { x: dragged.x, y: dragged.y });
+  }
+});
+
 
 
 

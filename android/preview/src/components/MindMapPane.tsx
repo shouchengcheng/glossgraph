@@ -63,6 +63,10 @@ import {
   CARD_DRAG_LIFT_SCALE,
   CardHoldDragStateMachine,
   DEFAULT_CARD_DRAG_TOUCH_SLOP_PX,
+  computeBacklinkWorldQuad,
+  computeTreeEdgeWorldCubic,
+  effectiveNodePosition,
+  isEdgeIncidentToNode,
 } from '../core/cardHoldDrag';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { RegionCropPreview } from './RegionCropPreview';
@@ -149,6 +153,9 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
   const zoomTextRef = useRef<HTMLSpanElement | null>(null);
   const nodeDomRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const chargeBarRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const treeEdgePathRefs = useRef<Record<string, SVGPathElement | null>>({});
+  const backlinkPathRefs = useRef<Record<string, SVGPathElement | null>>({});
+  const backlinkLabelRefs = useRef<Record<string, SVGTextElement | null>>({});
 
   // Zero-rerender GPU camera state mutated strictly outside React render cycle
   const cameraRef = useRef<CameraTransform>({ panX: 32, panY: 36, zoom: 0.92 });
@@ -210,6 +217,11 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
   nodeSizesRef.current = nodeSizes;
   const visibleNodesRef = useRef(visibleNodes);
   visibleNodesRef.current = visibleNodes;
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const forestRef = useRef(forest);
+  forestRef.current = forest;
+  const nodeByCardIdRef = useRef<Record<string, MindMapNode>>({});
 
   // Apply GPU transform + screen-space modulo dot grid + frustum culling with ZERO React setState!
   const applyCameraToDom = useCallback(() => {
@@ -366,6 +378,87 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
       });
     }
   }, []);
+
+  // Zero-rerender SVG edge syncing: update ONLY edges incident to the dragged node
+  // (parent -> node, node -> children, and incoming/outgoing backlinks).
+  const syncIncidentSvgEdges = useCallback(
+    (dragNodeId: string, worldDx: number, worldDy: number) => {
+      const snap = snapshotRef.current;
+      const dragged = snap.mindMapNodes[dragNodeId];
+      if (!dragged) return;
+      const sizes = nodeSizesRef.current;
+      const defaultSize = { width: 240, height: 96 };
+
+      // 1. Parent -> dragged node tree edge
+      if (dragged.parentId) {
+        const parent = snap.mindMapNodes[dragged.parentId];
+        const pathEl = treeEdgePathRefs.current[dragged.id];
+        if (parent && pathEl) {
+          const pSize = sizes[parent.id] ?? defaultSize;
+          const cSize = sizes[dragged.id] ?? defaultSize;
+          const pPos = effectiveNodePosition(parent.id, parent.x, parent.y, dragNodeId, worldDx, worldDy);
+          const cPos = effectiveNodePosition(dragged.id, dragged.x, dragged.y, dragNodeId, worldDx, worldDy);
+          const cubic = computeTreeEdgeWorldCubic(pPos, pSize.width, pSize.height, cPos, cSize.height);
+          pathEl.setAttribute(
+            'd',
+            `M ${cubic.startX} ${cubic.startY} C ${cubic.ctrl1X} ${cubic.ctrl1Y}, ${cubic.ctrl2X} ${cubic.ctrl2Y}, ${cubic.endX} ${cubic.endY}`
+          );
+        }
+      }
+
+      // 2. Dragged node -> direct children tree edges
+      const childIds = forestRef.current.childrenByParent[dragged.id] ?? [];
+      if (childIds.length > 0) {
+        const pSize = sizes[dragged.id] ?? defaultSize;
+        const pPos = effectiveNodePosition(dragged.id, dragged.x, dragged.y, dragNodeId, worldDx, worldDy);
+        for (const childId of childIds) {
+          const child = snap.mindMapNodes[childId];
+          const pathEl = treeEdgePathRefs.current[childId];
+          if (!child || !pathEl) continue;
+          const cSize = sizes[child.id] ?? defaultSize;
+          const cPos = effectiveNodePosition(child.id, child.x, child.y, dragNodeId, worldDx, worldDy);
+          const cubic = computeTreeEdgeWorldCubic(pPos, pSize.width, pSize.height, cPos, cSize.height);
+          pathEl.setAttribute(
+            'd',
+            `M ${cubic.startX} ${cubic.startY} C ${cubic.ctrl1X} ${cubic.ctrl1Y}, ${cubic.ctrl2X} ${cubic.ctrl2Y}, ${cubic.endX} ${cubic.endY}`
+          );
+        }
+      }
+
+      // 3. Incoming & outgoing backlink curves + labels incident to dragged node
+      const byCardId = nodeByCardIdRef.current;
+      for (const link of Object.values(snap.cardLinks)) {
+        const srcNode = byCardId[link.sourceId];
+        const dstNode = byCardId[link.targetId];
+        if (!srcNode || !dstNode) continue;
+        if (!isEdgeIncidentToNode(srcNode.id, dstNode.id, dragNodeId)) continue;
+        const pathEl = backlinkPathRefs.current[link.id];
+        if (!pathEl) continue;
+        const sSize = sizes[srcNode.id] ?? defaultSize;
+        const dSize = sizes[dstNode.id] ?? defaultSize;
+        const sPos = effectiveNodePosition(srcNode.id, srcNode.x, srcNode.y, dragNodeId, worldDx, worldDy);
+        const dPos = effectiveNodePosition(dstNode.id, dstNode.x, dstNode.y, dragNodeId, worldDx, worldDy);
+        const quad = computeBacklinkWorldQuad(
+          sPos,
+          sSize.width,
+          sSize.height,
+          dPos,
+          dSize.width,
+          dSize.height
+        );
+        pathEl.setAttribute(
+          'd',
+          `M ${quad.startX} ${quad.startY} Q ${quad.ctrlX} ${quad.ctrlY} ${quad.endX} ${quad.endY}`
+        );
+        const labelEl = backlinkLabelRefs.current[link.id];
+        if (labelEl) {
+          labelEl.setAttribute('x', String(quad.ctrlX));
+          labelEl.setAttribute('y', String(quad.ctrlY + 26));
+        }
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     return () => {
@@ -622,11 +715,12 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
         return;
       }
       if (eff.kind === 'dragMoved') {
-        // Zero React setState per frame: mutate card GPU transform directly
+        // Zero React setState per frame: mutate card GPU transform & incident SVG edges directly
         const dom = nodeDomRefs.current[eff.nodeId];
         if (dom) {
           dom.style.transform = `translate3d(${eff.dragWorldDx}px, ${eff.dragWorldDy}px, 0) scale(${CARD_DRAG_LIFT_SCALE})`;
         }
+        syncIncidentSvgEdges(eff.nodeId, eff.dragWorldDx, eff.dragWorldDy);
         return;
       }
       if (eff.kind === 'holdingProgress') {
@@ -716,13 +810,14 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
       prevPointerCountRef.current = activePointersRef.current.size;
 
       if (upEffect.kind === 'commitMove') {
+        const roundedX = Math.round(upEffect.finalWorldX);
+        const roundedY = Math.round(upEffect.finalWorldY);
+        const origNode = snapshotRef.current.mindMapNodes[upEffect.nodeId];
+        if (origNode) {
+          syncIncidentSvgEdges(upEffect.nodeId, roundedX - origNode.x, roundedY - origNode.y);
+        }
         setActiveDragNodeId(null);
-        onMoveNode(
-          upEffect.nodeId,
-          Math.round(upEffect.finalWorldX),
-          Math.round(upEffect.finalWorldY),
-          true
-        );
+        onMoveNode(upEffect.nodeId, roundedX, roundedY, true);
         return;
       }
       if (upEffect.kind === 'tapSelect') {
@@ -783,6 +878,7 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
     const cancelEffect = holdMachineRef.current.onPointerCancel();
     if (cancelEffect.kind === 'rollback') {
       clearCardHoldVisual(cancelEffect.nodeId);
+      syncIncidentSvgEdges(cancelEffect.nodeId, 0, 0);
       setActiveDragNodeId(null);
     } else {
       clearCardHoldVisual();
@@ -825,6 +921,7 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
     }
     return map;
   }, [visibleNodes]);
+  nodeByCardIdRef.current = nodeByCardId;
 
   const selectedNode = selectedNodeId ? snapshot.mindMapNodes[selectedNodeId] : null;
   const selectedCard = selectedNode ? snapshot.cards[selectedNode.cardId] : null;
@@ -950,15 +1047,22 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
               if (!parent) return null;
               const pSize = nodeSizes[parent.id] ?? { width: 240, height: 96 };
               const cSize = nodeSizes[node.id] ?? { width: 240, height: 96 };
-              const x1 = parent.x + pSize.width;
-              const y1 = parent.y + pSize.height * 0.5;
-              const x2 = node.x;
-              const y2 = node.y + cSize.height * 0.5;
-              const midX = (x1 + x2) * 0.5;
+              const cubic = computeTreeEdgeWorldCubic(
+                { x: parent.x, y: parent.y },
+                pSize.width,
+                pSize.height,
+                { x: node.x, y: node.y },
+                cSize.height
+              );
               return (
                 <path
                   key={`edge-${parent.id}-${node.id}`}
-                  d={`M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`}
+                  ref={(el) => {
+                    treeEdgePathRefs.current[node.id] = el;
+                  }}
+                  data-edge-parent={parent.id}
+                  data-edge-child={node.id}
+                  d={`M ${cubic.startX} ${cubic.startY} C ${cubic.ctrl1X} ${cubic.ctrl1Y}, ${cubic.ctrl2X} ${cubic.ctrl2Y}, ${cubic.endX} ${cubic.endY}`}
                   fill="none"
                   stroke="#70809A"
                   strokeWidth={2}
@@ -974,16 +1078,22 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
                 if (!srcNode || !dstNode) return null;
                 const sSize = nodeSizes[srcNode.id] ?? { width: 240, height: 96 };
                 const dSize = nodeSizes[dstNode.id] ?? { width: 240, height: 96 };
-                const x1 = srcNode.x + sSize.width * 0.5;
-                const y1 = srcNode.y + sSize.height * 0.5;
-                const x2 = dstNode.x + dSize.width * 0.5;
-                const y2 = dstNode.y + dSize.height * 0.5;
-                const cx = (x1 + x2) * 0.5;
-                const cy = Math.min(y1, y2) - 68;
+                const quad = computeBacklinkWorldQuad(
+                  { x: srcNode.x, y: srcNode.y },
+                  sSize.width,
+                  sSize.height,
+                  { x: dstNode.x, y: dstNode.y },
+                  dSize.width,
+                  dSize.height
+                );
                 return (
                   <g key={link.id}>
                     <path
-                      d={`M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`}
+                      ref={(el) => {
+                        backlinkPathRefs.current[link.id] = el;
+                      }}
+                      data-backlink-id={link.id}
+                      d={`M ${quad.startX} ${quad.startY} Q ${quad.ctrlX} ${quad.ctrlY} ${quad.endX} ${quad.endY}`}
                       fill="none"
                       stroke="#0A84FF"
                       strokeOpacity={0.72}
@@ -992,8 +1102,11 @@ export const MindMapPane: React.FC<MindMapPaneProps> = ({
                     />
                     {link.label && (
                       <text
-                        x={cx}
-                        y={cy + 26}
+                        ref={(el) => {
+                          backlinkLabelRefs.current[link.id] = el;
+                        }}
+                        x={quad.ctrlX}
+                        y={quad.ctrlY + 26}
                         textAnchor="middle"
                         fontSize="11"
                         fill="#93C5FD"

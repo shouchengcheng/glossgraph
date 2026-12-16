@@ -194,9 +194,24 @@ fun MindMapCanvas(
             }
     }
 
+    val sharedDragState = remember { MindMapSharedDragState() }
+    val edgePathCache = remember { MindMapEdgePathCache() }
     val reusablePath = remember { Path() }
     val reusableDots = remember { ArrayList<Offset>(512) }
     val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f) }
+
+    // Clear zero-flicker pending commit offset once the updated snapshot lands in composition
+    SideEffect {
+        val pendingId = sharedDragState.pendingCommitNodeId
+        if (pendingId != null) {
+            val committedNode = snapshot.mindMapNodes[pendingId]
+            if (committedNode != null) {
+                sharedDragState.clearPendingCommitIfApplied(pendingId, committedNode.x, committedNode.y)
+            } else {
+                sharedDragState.clear(pendingId)
+            }
+        }
+    }
 
     val fitToView = remember(nodeList, nodeEstimatedSizes, viewportSize, camera) {
         {
@@ -310,68 +325,117 @@ fun MindMapCanvas(
                 )
             }
 
-            // O(1) UniformGrid frustum query for visible tree edges (avoids O(N) full-node loop)
+            // Read shared draw-phase drag state inside Canvas DrawScope (0 node recompositions)
+            val activeDragNodeId = sharedDragState.activeEdgeFollowNodeId()
+            // Subscribe explicitly to dragWorldDx/Dy changes while dragging
+            @Suppress("UNUSED_VARIABLE")
+            val activeDragDx = sharedDragState.dragWorldDx
+            @Suppress("UNUSED_VARIABLE")
+            val activeDragDy = sharedDragState.dragWorldDy
+
+            edgePathCache.ensureFreshForStaticEdges(
+                panX = panX,
+                panY = panY,
+                zoom = zoom,
+                nodesRef = snapshot.mindMapNodes,
+                linksRef = snapshot.cardLinks,
+                sizesRef = nodeEstimatedSizes
+            )
+
+            // O(1) UniformGrid frustum query for visible tree edges + always include dragged node
             val strokeWidth = (2f * zoom).coerceIn(1f, 3.5f)
             val visibleNodeIds = spatialIndex.queryRect(visibleWorld)
-            val drawnEdgeChildren = HashSet<String>(visibleNodeIds.size * 2)
-            for (visibleId in visibleNodeIds) {
-                val visibleNode = snapshot.mindMapNodes[visibleId] ?: continue
-                // Edge from visibleNode's parent -> visibleNode
-                val parentId = visibleNode.parentId
-                if (parentId != null && drawnEdgeChildren.add(visibleNode.id)) {
-                    val parent = snapshot.mindMapNodes[parentId]
-                    if (parent != null && !parent.collapsed) {
-                        val parentW = nodeEstimatedSizes[parent.id]?.width ?: 240f
-                        val parentH = nodeEstimatedSizes[parent.id]?.height ?: 96f
-                        val childH = nodeEstimatedSizes[visibleNode.id]?.height ?: 96f
-                        val wx1 = parent.x + parentW
-                        val wy1 = parent.y + parentH * 0.5f
-                        val wx2 = visibleNode.x
-                        val wy2 = visibleNode.y + childH * 0.5f
-                        val sx1 = wx1 * zoom + panX
-                        val sy1 = wy1 * zoom + panY
-                        val sx2 = wx2 * zoom + panX
-                        val sy2 = wy2 * zoom + panY
-                        val midX = (sx1 + sx2) * 0.5f
-                        reusablePath.reset()
-                        reusablePath.moveTo(sx1, sy1)
-                        reusablePath.cubicTo(midX, sy1, midX, sy2, sx2, sy2)
-                        drawPath(
-                            path = reusablePath,
-                            color = GlossColors.EdgeStroke,
-                            style = Stroke(width = strokeWidth)
+            val drawnEdgeChildren = HashSet<String>(visibleNodeIds.size * 2 + 4)
+
+            fun drawTreeEdge(parent: MindMapNode, child: MindMapNode) {
+                val parentW = nodeEstimatedSizes[parent.id]?.width ?: 240f
+                val parentH = nodeEstimatedSizes[parent.id]?.height ?: 96f
+                val childH = nodeEstimatedSizes[child.id]?.height ?: 96f
+                val isDynamic = MindMapEdgeGeometry.isEdgeIncidentToNode(
+                    endpointAId = parent.id,
+                    endpointBId = child.id,
+                    targetNodeId = activeDragNodeId
+                )
+                val edgePath = if (isDynamic) {
+                    val parentPos = sharedDragState.effectiveWorldPosition(parent.id, parent.x, parent.y)
+                    val childPos = sharedDragState.effectiveWorldPosition(child.id, child.x, child.y)
+                    val cubic = MindMapEdgeGeometry.computeTreeEdgeScreenCubic(
+                        parentPos = parentPos,
+                        parentWidth = parentW,
+                        parentHeight = parentH,
+                        childPos = childPos,
+                        childHeight = childH,
+                        camera = camSnapshot
+                    )
+                    reusablePath.reset()
+                    reusablePath.moveTo(cubic.startX, cubic.startY)
+                    reusablePath.cubicTo(
+                        cubic.ctrl1X,
+                        cubic.ctrl1Y,
+                        cubic.ctrl2X,
+                        cubic.ctrl2Y,
+                        cubic.endX,
+                        cubic.endY
+                    )
+                    reusablePath
+                } else {
+                    edgePathCache.treeEdgePaths.getOrPut(child.id) {
+                        val cubic = MindMapEdgeGeometry.computeTreeEdgeScreenCubic(
+                            parentPos = WorldPoint(parent.x, parent.y),
+                            parentWidth = parentW,
+                            parentHeight = parentH,
+                            childPos = WorldPoint(child.x, child.y),
+                            childHeight = childH,
+                            camera = camSnapshot
                         )
-                    }
-                }
-                // Edges from visibleNode -> its direct children
-                if (!visibleNode.collapsed) {
-                    val children = childrenByParentId[visibleNode.id]
-                    if (children != null) {
-                        val parentW = nodeEstimatedSizes[visibleNode.id]?.width ?: 240f
-                        val parentH = nodeEstimatedSizes[visibleNode.id]?.height ?: 96f
-                        for (child in children) {
-                            if (!drawnEdgeChildren.add(child.id)) continue
-                            val childH = nodeEstimatedSizes[child.id]?.height ?: 96f
-                            val wx1 = visibleNode.x + parentW
-                            val wy1 = visibleNode.y + parentH * 0.5f
-                            val wx2 = child.x
-                            val wy2 = child.y + childH * 0.5f
-                            val sx1 = wx1 * zoom + panX
-                            val sy1 = wy1 * zoom + panY
-                            val sx2 = wx2 * zoom + panX
-                            val sy2 = wy2 * zoom + panY
-                            val midX = (sx1 + sx2) * 0.5f
-                            reusablePath.reset()
-                            reusablePath.moveTo(sx1, sy1)
-                            reusablePath.cubicTo(midX, sy1, midX, sy2, sx2, sy2)
-                            drawPath(
-                                path = reusablePath,
-                                color = GlossColors.EdgeStroke,
-                                style = Stroke(width = strokeWidth)
+                        Path().apply {
+                            moveTo(cubic.startX, cubic.startY)
+                            cubicTo(
+                                cubic.ctrl1X,
+                                cubic.ctrl1Y,
+                                cubic.ctrl2X,
+                                cubic.ctrl2Y,
+                                cubic.endX,
+                                cubic.endY
                             )
                         }
                     }
                 }
+                drawPath(
+                    path = edgePath,
+                    color = GlossColors.EdgeStroke,
+                    style = Stroke(width = strokeWidth)
+                )
+            }
+
+            fun drawEdgesForNode(node: MindMapNode) {
+                // Edge from node's parent -> node
+                val parentId = node.parentId
+                if (parentId != null && drawnEdgeChildren.add(node.id)) {
+                    val parent = snapshot.mindMapNodes[parentId]
+                    if (parent != null && !parent.collapsed) {
+                        drawTreeEdge(parent, node)
+                    }
+                }
+                // Edges from node -> its direct children
+                if (!node.collapsed) {
+                    val children = childrenByParentId[node.id]
+                    if (children != null) {
+                        for (child in children) {
+                            if (drawnEdgeChildren.add(child.id)) {
+                                drawTreeEdge(node, child)
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (visibleId in visibleNodeIds) {
+                val visibleNode = snapshot.mindMapNodes[visibleId] ?: continue
+                drawEdgesForNode(visibleNode)
+            }
+            if (activeDragNodeId != null && activeDragNodeId !in visibleNodeIds) {
+                snapshot.mindMapNodes[activeDragNodeId]?.let { drawEdgesForNode(it) }
             }
 
             if (showBacklinks) {
@@ -383,22 +447,63 @@ fun MindMapCanvas(
                     val dstW = nodeEstimatedSizes[dst.id]?.width ?: 240f
                     val dstH = nodeEstimatedSizes[dst.id]?.height ?: 96f
 
-                    val wx1 = src.x + srcW * 0.5f
-                    val wy1 = src.y + srcH * 0.5f
-                    val wx2 = dst.x + dstW * 0.5f
-                    val wy2 = dst.y + dstH * 0.5f
+                    val isDynamic = MindMapEdgeGeometry.isEdgeIncidentToNode(
+                        endpointAId = src.id,
+                        endpointBId = dst.id,
+                        targetNodeId = activeDragNodeId
+                    )
+                    val srcPos = if (isDynamic) {
+                        sharedDragState.effectiveWorldPosition(src.id, src.x, src.y)
+                    } else {
+                        WorldPoint(src.x, src.y)
+                    }
+                    val dstPos = if (isDynamic) {
+                        sharedDragState.effectiveWorldPosition(dst.id, dst.x, dst.y)
+                    } else {
+                        WorldPoint(dst.x, dst.y)
+                    }
+
+                    val wx1 = srcPos.x + srcW * 0.5f
+                    val wy1 = srcPos.y + srcH * 0.5f
+                    val wx2 = dstPos.x + dstW * 0.5f
+                    val wy2 = dstPos.y + dstH * 0.5f
                     if (!MindMapCameraMath.edgeIntersectsViewport(wx1, wy1, wx2, wy2, visibleWorld, 120f)) {
                         continue
                     }
 
-                    val p0 = Offset(wx1 * zoom + panX, wy1 * zoom + panY)
-                    val p1 = Offset(wx2 * zoom + panX, wy2 * zoom + panY)
-                    val ctrl = Offset((p0.x + p1.x) * 0.5f, minOf(p0.y, p1.y) - 64f * zoom)
-                    reusablePath.reset()
-                    reusablePath.moveTo(p0.x, p0.y)
-                    reusablePath.quadraticTo(ctrl.x, ctrl.y, p1.x, p1.y)
+                    val backlinkPath = if (isDynamic) {
+                        val quad = MindMapEdgeGeometry.computeBacklinkScreenQuad(
+                            srcPos = srcPos,
+                            srcWidth = srcW,
+                            srcHeight = srcH,
+                            dstPos = dstPos,
+                            dstWidth = dstW,
+                            dstHeight = dstH,
+                            camera = camSnapshot
+                        )
+                        reusablePath.reset()
+                        reusablePath.moveTo(quad.startX, quad.startY)
+                        reusablePath.quadraticTo(quad.ctrlX, quad.ctrlY, quad.endX, quad.endY)
+                        reusablePath
+                    } else {
+                        edgePathCache.backlinkPaths.getOrPut(link.id) {
+                            val quad = MindMapEdgeGeometry.computeBacklinkScreenQuad(
+                                srcPos = srcPos,
+                                srcWidth = srcW,
+                                srcHeight = srcH,
+                                dstPos = dstPos,
+                                dstWidth = dstW,
+                                dstHeight = dstH,
+                                camera = camSnapshot
+                            )
+                            Path().apply {
+                                moveTo(quad.startX, quad.startY)
+                                quadraticTo(quad.ctrlX, quad.ctrlY, quad.endX, quad.endY)
+                            }
+                        }
+                    }
                     drawPath(
-                        path = reusablePath,
+                        path = backlinkPath,
                         color = GlossColors.Accent.copy(alpha = 0.72f),
                         style = Stroke(width = 1.6f, pathEffect = dashEffect)
                     )
@@ -449,6 +554,7 @@ fun MindMapCanvas(
                         isTextureResident = residentNodeIds == null || node.id in residentNodeIds!!,
                         viewportSizeProvider = { viewportSize },
                         camera = camera,
+                        sharedDragState = sharedDragState,
                         livePreview = liveRegionPreviews[card.id],
                         textureCache = textureCache,
                         textureVersionByHash = textureVersionByHash,
@@ -577,6 +683,7 @@ private fun MindMapCardNodeItem(
     isTextureResident: Boolean,
     viewportSizeProvider: () -> IntSize,
     camera: MindMapCameraState,
+    sharedDragState: MindMapSharedDragState,
     livePreview: LiveRegionPreview?,
     textureCache: RegionBitmapTextureCache?,
     textureVersionByHash: Map<String, Long>,
@@ -609,6 +716,7 @@ private fun MindMapCardNodeItem(
                 origWorldPositionProvider = { latestNode.x to latestNode.y },
                 camera = camera,
                 visualState = holdVisualState,
+                sharedDragState = sharedDragState,
                 hapticFeedback = hapticFeedback,
                 coroutineScope = coroutineScope,
                 density = density,
@@ -616,6 +724,8 @@ private fun MindMapCardNodeItem(
                 onCommitMove = { id, finalX, finalY -> latestOnMove(id, finalX, finalY) }
             )
             .graphicsLayer {
+                val dragOffsetX = sharedDragState.effectiveWorldOffsetX(node.id, node.x)
+                val dragOffsetY = sharedDragState.effectiveWorldOffsetY(node.id, node.y)
                 val vp = viewportSizeProvider()
                 val visibleWorld = MindMapCameraMath.computeVisibleWorldRect(
                     camera = camera.snapshot(),
@@ -623,15 +733,15 @@ private fun MindMapCardNodeItem(
                     viewportHeightPx = vp.height.toFloat().coerceAtLeast(1f)
                 )
                 val inView = MindMapCameraMath.intersectsViewport(
-                    nodeX = node.x + holdVisualState.dragOffsetWorldX,
-                    nodeY = node.y + holdVisualState.dragOffsetWorldY,
+                    nodeX = node.x + dragOffsetX,
+                    nodeY = node.y + dragOffsetY,
                     nodeWidth = estimatedWidthWorld,
                     nodeHeight = estimatedHeightWorld,
                     visibleWorld = visibleWorld
                 )
                 alpha = if (inView || holdVisualState.isDragging) effectiveAlpha else 0f
-                translationX = holdVisualState.dragOffsetWorldX
-                translationY = holdVisualState.dragOffsetWorldY
+                translationX = dragOffsetX
+                translationY = dragOffsetY
                 val liftScale = if (holdVisualState.isDragging) {
                     CardHoldDragConstants.CARD_DRAG_LIFT_SCALE
                 } else {
@@ -863,3 +973,47 @@ private fun MindMapCardNodeItem(
         }
     }
 }
+
+/**
+ * Caches screen-space static edge `Path`s keyed by `(camera, snapshot, sizes)` so that during
+ * card dragging (when the camera is stationary), unaffected static tree edges and backlinks
+ * reuse their cached `Path` directly while only edges incident to `draggingNodeId` recompute.
+ */
+private class MindMapEdgePathCache {
+    private var cachedPanX: Float = Float.NaN
+    private var cachedPanY: Float = Float.NaN
+    private var cachedZoom: Float = Float.NaN
+    private var cachedNodesRef: Any? = null
+    private var cachedLinksRef: Any? = null
+    private var cachedSizesRef: Any? = null
+
+    val treeEdgePaths = HashMap<String, Path>()
+    val backlinkPaths = HashMap<String, Path>()
+
+    fun ensureFreshForStaticEdges(
+        panX: Float,
+        panY: Float,
+        zoom: Float,
+        nodesRef: Any,
+        linksRef: Any,
+        sizesRef: Any
+    ) {
+        if (cachedPanX != panX ||
+            cachedPanY != panY ||
+            cachedZoom != zoom ||
+            cachedNodesRef !== nodesRef ||
+            cachedLinksRef !== linksRef ||
+            cachedSizesRef !== sizesRef
+        ) {
+            treeEdgePaths.clear()
+            backlinkPaths.clear()
+            cachedPanX = panX
+            cachedPanY = panY
+            cachedZoom = zoom
+            cachedNodesRef = nodesRef
+            cachedLinksRef = linksRef
+            cachedSizesRef = sizesRef
+        }
+    }
+}
+

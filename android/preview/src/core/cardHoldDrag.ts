@@ -260,3 +260,92 @@ export class CardHoldDragStateMachine {
     };
   }
 }
+
+export interface EdgeWorldPoint {
+  x: number;
+  y: number;
+}
+
+export interface TreeEdgeCubic {
+  startX: number;
+  startY: number;
+  ctrl1X: number;
+  ctrl1Y: number;
+  ctrl2X: number;
+  ctrl2Y: number;
+  endX: number;
+  endY: number;
+}
+
+export interface BacklinkEdgeQuad {
+  startX: number;
+  startY: number;
+  ctrlX: number;
+  ctrlY: number;
+  endX: number;
+  endY: number;
+}
+
+export function effectiveNodePosition(
+  nodeId: string,
+  baseX: number,
+  baseY: number,
+  draggingNodeId: string | null,
+  dragWorldDx: number,
+  dragWorldDy: number
+): EdgeWorldPoint {
+  if (draggingNodeId !== null && nodeId === draggingNodeId) {
+    return { x: baseX + dragWorldDx, y: baseY + dragWorldDy };
+  }
+  return { x: baseX, y: baseY };
+}
+
+export function isEdgeIncidentToNode(
+  endpointAId: string,
+  endpointBId: string,
+  targetNodeId: string | null
+): boolean {
+  return targetNodeId !== null && (endpointAId === targetNodeId || endpointBId === targetNodeId);
+}
+
+export function computeTreeEdgeWorldCubic(
+  parentPos: EdgeWorldPoint,
+  parentWidth: number,
+  parentHeight: number,
+  childPos: EdgeWorldPoint,
+  childHeight: number
+): TreeEdgeCubic {
+  const startX = parentPos.x + parentWidth;
+  const startY = parentPos.y + parentHeight * 0.5;
+  const endX = childPos.x;
+  const endY = childPos.y + childHeight * 0.5;
+  const midX = (startX + endX) * 0.5;
+  return {
+    startX,
+    startY,
+    ctrl1X: midX,
+    ctrl1Y: startY,
+    ctrl2X: midX,
+    ctrl2Y: endY,
+    endX,
+    endY,
+  };
+}
+
+export function computeBacklinkWorldQuad(
+  srcPos: EdgeWorldPoint,
+  srcWidth: number,
+  srcHeight: number,
+  dstPos: EdgeWorldPoint,
+  dstWidth: number,
+  dstHeight: number
+): BacklinkEdgeQuad {
+  const startX = srcPos.x + srcWidth * 0.5;
+  const startY = srcPos.y + srcHeight * 0.5;
+  const endX = dstPos.x + dstWidth * 0.5;
+  const endY = dstPos.y + dstHeight * 0.5;
+  const ctrlX = (startX + endX) * 0.5;
+  const ctrlY = Math.min(startY, endY) - 68;
+  return { startX, startY, ctrlX, ctrlY, endX, endY };
+}
+

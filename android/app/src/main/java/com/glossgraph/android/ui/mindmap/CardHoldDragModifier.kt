@@ -15,6 +15,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -49,16 +50,122 @@ class CardHoldVisualState {
 }
 
 /**
+ * Canvas-wide lightweight draw-phase drag state shared between the card `graphicsLayer` layer
+ * and the edge `Canvas` layer.
+ *
+ * Read exclusively inside Draw / `graphicsLayer` phases so `PointerMove` updates at 60/120FPS
+ * trigger ZERO node recompositions while keeping tree edges and backlinks pixel-locked to cards.
+ */
+@Stable
+class MindMapSharedDragState {
+    var draggingNodeId: String? by mutableStateOf(null)
+        internal set
+
+    var dragWorldDx: Float by mutableFloatStateOf(0f)
+        internal set
+
+    var dragWorldDy: Float by mutableFloatStateOf(0f)
+        internal set
+
+    var pendingCommitNodeId: String? by mutableStateOf(null)
+        internal set
+
+    var pendingFinalWorldX: Float by mutableFloatStateOf(0f)
+        internal set
+
+    var pendingFinalWorldY: Float by mutableFloatStateOf(0f)
+        internal set
+
+    fun startDrag(nodeId: String) {
+        pendingCommitNodeId = null
+        draggingNodeId = nodeId
+        dragWorldDx = 0f
+        dragWorldDy = 0f
+    }
+
+    fun updateDragDelta(nodeId: String, worldDx: Float, worldDy: Float) {
+        if (draggingNodeId != nodeId) {
+            draggingNodeId = nodeId
+        }
+        dragWorldDx = worldDx
+        dragWorldDy = worldDy
+    }
+
+    /**
+     * Transitions from active drag to pending-commit final world coordinates atomically so
+     * neither the card nor its incident edges flicker back for 1 frame before snapshot recomposition.
+     */
+    fun markCommitted(nodeId: String, finalWorldX: Float, finalWorldY: Float) {
+        pendingCommitNodeId = nodeId
+        pendingFinalWorldX = finalWorldX
+        pendingFinalWorldY = finalWorldY
+        if (draggingNodeId == nodeId) {
+            draggingNodeId = null
+            dragWorldDx = 0f
+            dragWorldDy = 0f
+        }
+    }
+
+    fun clearPendingCommitIfApplied(nodeId: String, snapshotX: Float, snapshotY: Float) {
+        if (pendingCommitNodeId == nodeId &&
+            abs(snapshotX - pendingFinalWorldX) < 0.5f &&
+            abs(snapshotY - pendingFinalWorldY) < 0.5f
+        ) {
+            pendingCommitNodeId = null
+        }
+    }
+
+    fun clear(nodeId: String? = null) {
+        if (nodeId == null || draggingNodeId == nodeId) {
+            draggingNodeId = null
+            dragWorldDx = 0f
+            dragWorldDy = 0f
+        }
+        if (nodeId == null || pendingCommitNodeId == nodeId) {
+            pendingCommitNodeId = null
+        }
+    }
+
+    fun activeEdgeFollowNodeId(): String? = draggingNodeId ?: pendingCommitNodeId
+
+    fun effectiveWorldOffsetX(nodeId: String, baseX: Float): Float = when {
+        draggingNodeId == nodeId -> dragWorldDx
+        pendingCommitNodeId == nodeId -> pendingFinalWorldX - baseX
+        else -> 0f
+    }
+
+    fun effectiveWorldOffsetY(nodeId: String, baseY: Float): Float = when {
+        draggingNodeId == nodeId -> dragWorldDy
+        pendingCommitNodeId == nodeId -> pendingFinalWorldY - baseY
+        else -> 0f
+    }
+
+    fun effectiveWorldPosition(nodeId: String, baseX: Float, baseY: Float): WorldPoint =
+        MindMapEdgeGeometry.effectiveNodePositionWithPendingCommit(
+            nodeId = nodeId,
+            baseX = baseX,
+            baseY = baseY,
+            draggingNodeId = draggingNodeId,
+            dragWorldDx = dragWorldDx,
+            dragWorldDy = dragWorldDy,
+            pendingCommitNodeId = pendingCommitNodeId,
+            pendingFinalX = pendingFinalWorldX,
+            pendingFinalY = pendingFinalWorldY
+        )
+}
+
+/**
  * Compose gesture modifier wired to [CardHoldDragStateMachine]:
- * - MUST be placed BEFORE `.graphicsLayer { translationX = visualState.dragOffsetWorldX; ... }`
+ * - MUST be placed BEFORE `.graphicsLayer { translationX = ... }`
  *   so pointer coordinates stay in the card's stationary local world frame (zero oscillation).
  * - During the `0..500ms` holding phase, pointer events are NOT consumed so the parent
  *   `MindMapGestureModifier` seamlessly takes over single-finger canvas pan (move > touchSlop)
  *   or two-finger pinch zoom (2nd pointer down) without stutter or jump.
  * - At `500ms`, triggers [HapticFeedbackType.LongPress], elevates the card (`scale = 1.04f`),
- *   and consumes pointer events exclusively for zero-recomposition GPU card dragging.
- * - On `PointerUp`: commits final world coordinates once.
- * - On `PointerCancel`: losslessly rolls back `visualState` to original position with zero DB writes.
+ *   and publishes `(draggingNodeId, dragWorldDx, dragWorldDy)` to [sharedDragState] for
+ *   zero-recomposition GPU card + edge Canvas synchronization.
+ * - On `PointerUp`: atomically commits final world coordinates without 1-frame flicker.
+ * - On `PointerCancel`: losslessly rolls back both card visualState and sharedDragState.
  */
 fun Modifier.cardHoldToDrag(
     nodeId: String,
@@ -67,6 +174,7 @@ fun Modifier.cardHoldToDrag(
     origWorldPositionProvider: () -> Pair<Float, Float>,
     camera: MindMapCameraState,
     visualState: CardHoldVisualState,
+    sharedDragState: MindMapSharedDragState,
     hapticFeedback: HapticFeedback,
     coroutineScope: CoroutineScope,
     density: Density,
@@ -115,6 +223,7 @@ fun Modifier.cardHoldToDrag(
                         visualState.isDragging = true
                         visualState.dragOffsetWorldX = 0f
                         visualState.dragOffsetWorldY = 0f
+                        sharedDragState.startDrag(nodeId)
                         hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
                         break
                     }
@@ -137,6 +246,7 @@ fun Modifier.cardHoldToDrag(
                     holdTickerJob?.cancel()
                     holdTickerJob = null
                     stateMachine.onPointerCancel()
+                    sharedDragState.clear(nodeId)
                     visualState.reset()
                     break
                 }
@@ -146,6 +256,7 @@ fun Modifier.cardHoldToDrag(
                     holdTickerJob?.cancel()
                     holdTickerJob = null
                     stateMachine.onAdditionalPointerDown()
+                    sharedDragState.clear(nodeId)
                     visualState.reset()
                     break
                 }
@@ -158,17 +269,25 @@ fun Modifier.cardHoldToDrag(
                         stateMachine.phase is CardHoldDragPhase.Dragging
                     if (wasCancelledBySystem) {
                         stateMachine.onPointerCancel()
+                        sharedDragState.clear(nodeId)
                         visualState.reset()
                     } else {
                         when (val upEffect = stateMachine.onPointerUp(firstDown.id.value)) {
                             is CardHoldDragEffect.TapSelect -> {
                                 primaryChange.consume()
+                                sharedDragState.clear(nodeId)
                                 visualState.reset()
                                 onTapNode()
                             }
 
                             is CardHoldDragEffect.CommitMove -> {
                                 primaryChange.consume()
+                                // Atomically hand off final coordinates before snapshot recomposes (0-flicker)
+                                sharedDragState.markCommitted(
+                                    nodeId = upEffect.nodeId,
+                                    finalWorldX = upEffect.finalWorldX,
+                                    finalWorldY = upEffect.finalWorldY
+                                )
                                 visualState.reset()
                                 onCommitMove(
                                     upEffect.nodeId,
@@ -178,6 +297,7 @@ fun Modifier.cardHoldToDrag(
                             }
 
                             else -> {
+                                sharedDragState.clear(nodeId)
                                 visualState.reset()
                             }
                         }
@@ -203,6 +323,7 @@ fun Modifier.cardHoldToDrag(
                     is CardHoldDragEffect.HandOffToCanvasPan -> {
                         holdTickerJob?.cancel()
                         holdTickerJob = null
+                        sharedDragState.clear(nodeId)
                         visualState.reset()
                         // Do NOT consume primaryChange: canvas gesture takes over seamlessly.
                         break
@@ -219,6 +340,7 @@ fun Modifier.cardHoldToDrag(
                         visualState.isDragging = true
                         visualState.dragOffsetWorldX = 0f
                         visualState.dragOffsetWorldY = 0f
+                        sharedDragState.startDrag(nodeId)
                         hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
                         primaryChange.consume()
                     }
@@ -227,6 +349,11 @@ fun Modifier.cardHoldToDrag(
                         primaryChange.consume()
                         visualState.dragOffsetWorldX = moveEffect.dragWorldDx
                         visualState.dragOffsetWorldY = moveEffect.dragWorldDy
+                        sharedDragState.updateDragDelta(
+                            nodeId = moveEffect.nodeId,
+                            worldDx = moveEffect.dragWorldDx,
+                            worldDy = moveEffect.dragWorldDy
+                        )
                     }
 
                     else -> Unit
@@ -236,8 +363,12 @@ fun Modifier.cardHoldToDrag(
             holdTickerJob?.cancel()
             if (stateMachine.phase is CardHoldDragPhase.Dragging) {
                 stateMachine.onPointerCancel()
+                sharedDragState.clear(nodeId)
             } else {
                 stateMachine.reset()
+                if (sharedDragState.draggingNodeId == nodeId) {
+                    sharedDragState.clear(nodeId)
+                }
             }
             visualState.reset()
         }
